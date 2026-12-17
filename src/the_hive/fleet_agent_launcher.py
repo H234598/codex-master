@@ -393,6 +393,7 @@ def _validate_v2_launch_inputs(
         principal.cgroup_ino,
         envelope.executable,
         envelope.home_preparation.directory,
+        principal_id=principal.agent_id if expected.principal_id is not None else None,
     )
     if observed != expected:
         _fail("agent start launch binding drifted")

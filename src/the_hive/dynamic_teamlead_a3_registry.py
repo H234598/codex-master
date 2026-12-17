@@ -5,7 +5,8 @@ import re
 import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from functools import partial
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Protocol, TypeGuard
@@ -17,10 +18,12 @@ from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
     MAX_GENERATION,
+    FleetDynamicWorkerPrincipalV2,
     FleetSnapshotV2,
     fleet_document,
     is_dynamic_teamlead_sol_model,
     normalize_fleet_document,
+    worker_registry_intent_matches,
 )
 from the_hive.fleet_registry_v2_migration import (
     RegistryV2MigrationError,
@@ -31,8 +34,11 @@ from the_hive.fleet_root_runtime_host import (
     FleetRootRuntimeHostError,
     RootQuiescenceWindow,
 )
-from the_hive.hive.state import HiveStateError, HiveStateStore, _ExistingReadContext
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES, HiveStateError, HiveStateStore, _ExistingReadContext
 from the_hive.hive.types import validate_identifier
+from the_hive.worker_spawn_ledger import CompensationStatusV1, SpawnPhase
+from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state
+from the_hive.worktree_lifecycle import WorkerUseCompletion
 
 
 _REGISTRY_PATH = PurePosixPath("registry.json")
@@ -554,6 +560,123 @@ class RootFleetV2RegistryStore:
     def commit_snapshot(
         self, snapshot: FleetSnapshotV2, *, expected_generation: int
     ) -> FleetSnapshotV2:
+        return self._commit_snapshot(snapshot, expected_generation=expected_generation)
+
+    def worker_port(self, principal_id: str):
+        """Bind the existing coordinator CAS port to one mutable Worker row."""
+        from the_hive.dynamic_worker_coordinator import _DynamicWorkerRegistryPortV1
+
+        validate_identifier(principal_id)
+        if not principal_id.startswith("dw-"):
+            raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
+        return _DynamicWorkerRegistryPortV1(
+            self.load, partial(self._commit_snapshot, worker_principal_id=principal_id),
+        )
+
+    def _require_worker_registry_transition(
+        self, current: FleetSnapshotV2, candidate: FleetSnapshotV2, principal_id: str,
+    ) -> None:
+        before = next((row for row in current.runtime_principals if row.principal_id == principal_id), None)
+        after = next((row for row in candidate.runtime_principals if row.principal_id == principal_id), None)
+        worker = after if before is None else before
+        if (
+            (before is None) == (after is None)
+            or type(worker) is not FleetDynamicWorkerPrincipalV2
+            or replace(
+                current, generation=candidate.generation,
+                runtime_principals=tuple(row for row in current.runtime_principals if row != worker),
+            ) != replace(candidate, runtime_principals=tuple(row for row in candidate.runtime_principals if row != worker))
+        ):
+            raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
+
+        ledger = _decode_state(self._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES))
+        ticket = next((item for item in ledger.tickets if item.ticket_id == worker.ticket_id), None)
+        intent = next((item for item in ledger.registry_intents if item.ticket_id == worker.ticket_id), None)
+        failure = next((item for item in ledger.failure_journals if item.ticket_id == worker.ticket_id), None)
+        if (
+            ticket is None
+            or intent is None
+            or not worker_registry_intent_matches(worker, ticket, intent)
+            or (
+                before is None
+                and (ticket.phase is not SpawnPhase.HOME_COMMITTED or failure is not None)
+            )
+            or (
+                before is not None
+                and (
+                    ticket.phase not in (SpawnPhase.HOME_COMMITTED, SpawnPhase.REGISTRY_RESERVED)
+                    or failure is None
+                    or failure.compensation_status is not CompensationStatusV1.REGISTRY_RELEASE_PENDING
+                )
+            )
+        ):
+            raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
+
+    def _commit_snapshot(
+        self, snapshot: FleetSnapshotV2, *, expected_generation: int,
+        worker_principal_id: str | None = None,
+    ) -> FleetSnapshotV2:
+        encoded = self._encode_pool_update(snapshot, expected_generation)
+        try:
+            with self._state.existing_pinned_locked(self._lock_identity, exclusive=True):
+                current = _decode_pool_snapshot(self._read_bytes())
+                if current.generation != expected_generation:
+                    raise RootFleetV2RegistryError("fleet_v2_registry_generation_conflict")
+                if worker_principal_id is not None:
+                    self._require_worker_registry_transition(current, snapshot, worker_principal_id)
+                return self._publish_pool_update_locked(encoded)
+        except RootFleetV2RegistryError:
+            raise
+        except Exception:
+            raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
+
+    def retire_completed_worker(
+        self, worker: FleetDynamicWorkerPrincipalV2, completion: WorkerUseCompletion,
+    ) -> None:
+        """Release one stopped Worker after the lifecycle owner returned its project."""
+        if (
+            type(worker) is not FleetDynamicWorkerPrincipalV2
+            or type(completion) is not WorkerUseCompletion
+            or not completion.confirms(completion.lease)
+            or completion.lease.principal_id != worker.principal_id
+        ):
+            raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
+        try:
+            with self._state.existing_pinned_locked(self._lock_identity, exclusive=True):
+                current = _decode_pool_snapshot(self._read_bytes())
+                ledger = _decode_state(
+                    self._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
+                )
+                ticket = next((item for item in ledger.tickets if item.ticket_id == worker.ticket_id), None)
+                intent = next((item for item in ledger.registry_intents if item.ticket_id == worker.ticket_id), None)
+                if (
+                    ticket is None
+                    or ticket.phase is not SpawnPhase.STOPPED
+                    or completion.lease.assignment_id != ticket.work_package_id
+                    or intent is None
+                    or not worker_registry_intent_matches(worker, ticket, intent)
+                    or any(item.ticket_id == worker.ticket_id for item in ledger.failure_journals)
+                ):
+                    raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
+                row = next(
+                    (item for item in current.runtime_principals if item.principal_id == worker.principal_id), None,
+                )
+                if row is None:
+                    return
+                if row != worker:
+                    raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
+                candidate = replace(
+                    current, generation=current.generation + 1,
+                    runtime_principals=tuple(item for item in current.runtime_principals if item != row),
+                )
+                self._publish_pool_update_locked(self._encode_pool_update(candidate, current.generation))
+        except RootFleetV2RegistryError:
+            raise
+        except Exception:
+            raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
+
+    @staticmethod
+    def _encode_pool_update(snapshot: FleetSnapshotV2, expected_generation: int) -> bytes:
         try:
             if (
                 type(expected_generation) is not int
@@ -574,36 +697,22 @@ class RootFleetV2RegistryStore:
             ).encode("utf-8")
             if _decode_pool_snapshot(encoded) != snapshot:
                 raise ValueError
+            return encoded
         except Exception:
             raise RootFleetV2RegistryError(
                 "fleet_v2_registry_candidate_invalid"
             ) from None
 
-        publication_attempted = False
+    def _publish_pool_update_locked(self, encoded: bytes) -> FleetSnapshotV2:
+        self._state._verify_held_existing_locks()
         try:
-            with self._state.existing_pinned_locked(
-                self._lock_identity, exclusive=True
-            ):
-                current = _decode_pool_snapshot(self._read_bytes())
-                if current.generation != expected_generation:
-                    raise RootFleetV2RegistryError(
-                        "fleet_v2_registry_generation_conflict"
-                    )
-                self._state._verify_held_existing_locks()
-                publication_attempted = True
-                self._state.replace_private_bytes(_REGISTRY_PATH, encoded)
-                stored = self._read_bytes()
-                if stored != encoded:
-                    raise ValueError
-                return _decode_pool_snapshot(stored)
-        except Exception as exc:
-            if publication_attempted:
-                raise RootFleetV2RegistryError(
-                    "fleet_v2_registry_write_unconfirmed"
-                ) from None
-            if type(exc) is RootFleetV2RegistryError:
-                raise
-            raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
+            self._state.replace_private_bytes(_REGISTRY_PATH, encoded)
+            stored = self._read_bytes()
+            if stored != encoded:
+                raise ValueError
+            return _decode_pool_snapshot(stored)
+        except Exception:
+            raise RootFleetV2RegistryError("fleet_v2_registry_write_unconfirmed") from None
 
 
 class FleetV2RegistryOperations(DynamicTeamleadRegistryOperations):

@@ -2,13 +2,16 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 import fcntl
 from hashlib import sha256
+from io import BytesIO
 import json
 import os
+from secrets import token_hex
 import stat
+from zipfile import ZipFile
 
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
@@ -25,14 +28,17 @@ from the_hive.dynamic_teamlead_a3_registry import (
 )
 from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
+    _STATE_DIRECTORY_BACKING_ID,
     _StagedV1CanaryAuth,
 )
-from the_hive.fleet_agent_launcher import _check_v2_program
+from the_hive.fleet_agent_launcher import _check_v2_program, _check_v2_staged_auth_file
 from the_hive.fleet_control_release_v2 import (
+    WORKER_OPENAI_AGENT_OVERLAY,
     ReleasePayloadSourceV2,
     encode_control_release_v2,
+    verify_systemd_units_payload,
 )
-from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent
+from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent, _systemctl
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS as _INSTALL_DIRECTORY_FLAGS,
     _ControlReleaseHostAsset,
@@ -44,17 +50,19 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _open_at,
     _read_host_asset_pin,
 )
-from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
+from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
 from the_hive.fleet_home_broker_selection_v2 import (
     _lease_legacy_source,
     _regular_pool_base_bytes,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
     _v1_stage_scope,
+    require_worker_project_start,
 )
 from the_hive.fleet_registry import MAX_DOCUMENT_BYTES, FleetSnapshot, FleetSnapshotV2
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
+    _unit_is_quiescent,
     qualify_openai_canary_boot_units,
     qualify_v1_gateway_boot_units,
 )
@@ -62,7 +70,9 @@ from the_hive.fleet_legacy_admission_fence import (
     LegacyAdmissionFenceError,
     lease_legacy_admission_fence,
 )
-from the_hive.fleet_v1_admission_mount import LegacyAdmissionMountError, publish_admission_mount
+from the_hive.fleet_v1_admission_mount import (
+    LegacyAdmissionMountError, publish_admission_mount, publish_worker_project_mount, remove_worker_project_mount,
+)
 from the_hive.fleet_v1_boot_preparation import (
     RegularV1Preparation,
     _SELINUX_CONTEXT,
@@ -76,7 +86,17 @@ from the_hive.fleet_v1_boot_preparation import (
 )
 from the_hive.usage_snapshot import UsageEvidenceV2, _check_pool_start_directory, current_account_quota
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
+from the_hive.fleet_worker_project_permissions import (
+    require_prepared_worker_source, require_worker_return_binding, restore_worker_project_source,
+)
+from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
+from the_hive.runtime_process import worker_service_unit_snapshot
+from the_hive.worker_spawn_ledger import FenceEpoch, SpawnPhase, WorkerPermissionReceipt, WorkerSpawnTicketV2
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
+from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
+
+
+_WORKER_HOME_PARENT = "/var/lib/private"
 
 
 @contextmanager
@@ -498,6 +518,8 @@ def _qualify_installed_v1(
             *drop_ins,
             *(unit.fragment for unit in (*relay, *gateway)),
         }
+        if queen_mcp_peer is None:
+            paths.update(root._WORKER_OPENAI_RELAY_PATHS & pins.keys())
         inputs = {
             "schema_version": 1,
             "participants": {
@@ -669,6 +691,326 @@ def _replace_regular_preparation(
         if published.identity != staged.identity:
             root._fail("control2_regular_preparation_changed")
         return published
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _CommittedWorkerHome:
+    ticket_id: str
+    fence_epoch: FenceEpoch
+    boot_id: str
+    identity: _FilesystemIdentity
+    auth: _StagedV1CanaryAuth
+
+
+def _require_worker_home_parent(parent_fd: int) -> None:
+    parent = os.fstat(parent_fd)
+    if (
+        (os.geteuid(), os.getegid()) != (0, 0)
+        or os.readlink(f"/proc/self/fd/{parent_fd}") != _WORKER_HOME_PARENT
+        or (parent.st_uid, parent.st_gid, parent.st_mode) != (0, 0, stat.S_IFDIR | 0o700)
+    ):
+        root._fail("root_worker_home_scope_unverified")
+
+
+def _publish_installed_worker_slot_overlay(
+    pid1_root: int, parent_fd: int, registry: root.RootFleetV2RegistryStore,
+    binding: PendingStartBinding, home: _CommittedWorkerHome,
+    permissions: WorkerPermissionReceipt, systemd_archive: bytes, *, deadline_ns: int,
+) -> tuple[_ControlReleaseHostAssetPin, RegularV1Preparation]:
+    """Project the active release's signed drop-in onto one granted Worker slot."""
+    root._pid1_now(deadline_ns)
+    if (
+        os.geteuid() != 0
+        or os.getegid() != 0
+        or type(registry) is not root.RootFleetV2RegistryStore
+        or type(binding) is not PendingStartBinding
+        or type(binding.identity) is not root.BrokerIdentity
+        or type(home) is not _CommittedWorkerHome
+        or binding.logical_principal_id != binding.identity.agent_id
+        or not binding.logical_principal_id.startswith("dw-")
+        or binding.home != home.auth.home
+        or binding.identity.mcs_pair != home.auth.mcs_pair
+        or not os.path.samestat(os.fstat(pid1_root), os.stat("/proc/1/root"))
+    ):
+        root._fail("root_worker_unit_scope_unverified")
+    _require_worker_home_parent(parent_fd)
+    boot = root._read_pid1_unit_boot_id(pid1_root)
+    release_sha = sha256(encode_control_release_v2(binding.release)).hexdigest()
+    scope = read_regular_v1_preparation(pid1_root, boot_id=boot, release_sha256=release_sha)
+    if (
+        scope is None
+        or boot != home.boot_id
+        or tuple(scope.inputs["state_root_identity"]) != registry._state._root_identity
+        or tuple(scope.inputs["state_lock_identity"]) != registry._lock_identity
+        or scope.inputs["identity"]["mcs_pair"] == binding.identity.mcs_pair
+    ):
+        root._fail("root_worker_unit_scope_unverified")
+    parent = os.fstat(parent_fd)
+    parent_identity = root.DirectoryIdentity(parent.st_dev, parent.st_ino, parent.st_mode)
+    root._require_root_prepared_home(parent_fd, parent_identity, binding)
+    pair = binding.identity.mcs_pair
+    unit = root.agent_unit_name_for_mcs(pair)
+    members = verify_systemd_units_payload(binding.release, systemd_archive, include_worker_overlay=True)
+    member = next((item for item in members if item.relative_path == WORKER_OPENAI_AGENT_OVERLAY), None)
+    if member is None:
+        root._fail("root_worker_unit_scope_unverified")
+    with ZipFile(BytesIO(systemd_archive), allowZip64=False) as archive:
+        contents = archive.read(member.relative_path)
+    asset = _ControlReleaseHostAsset(
+        root._worker_openai_drop_in_path(unit),
+        ReleasePayloadSourceV2(member.relative_path, member.mode, contents),
+        b"system_u:object_r:systemd_unit_file_t:s0",
+    )
+    with registry._lease_current_snapshot() as snapshot:
+        worker = require_worker_project_start(
+            snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+            binding.logical_principal_id, permissions,
+        )
+        if (
+            binding.snapshot_generation != snapshot.generation
+            or binding.codex_selection != root.AgentStartCodexSelection(worker.model, worker.reasoning)
+            or home.ticket_id != worker.ticket_id
+            or home.fence_epoch.value != worker.ticket_fence_epoch
+            or worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
+        ):
+            root._fail("root_worker_unit_scope_unverified")
+        root._pid1_now(deadline_ns)
+        with _lease_parent(pid1_root, f"/etc/systemd/system/{unit}.d", (0, 0)) as (directory, name):
+            try:
+                os.mkdir(name, 0o755, dir_fd=directory)
+            except FileExistsError:
+                pass
+            (pin,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
+            os.fsync(directory)
+        reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
+        if reload_needed == b"yes\n":
+            _systemctl(deadline_ns, "daemon-reload")
+            reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
+        if (
+            reload_needed != b"no\n"
+            or worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
+            or _read_host_asset_pin(pid1_root, asset, (0, 0)) != pin
+        ):
+            root._fail("root_worker_unit_scope_unverified")
+    return pin, scope
+
+
+def prepare_installed_worker_start(
+    pid1_root: int, parent_fd: int, runtime_fd: int,
+    registry: root.RootFleetV2RegistryStore, manager: root._Pid1BootManager,
+    binding: PendingStartBinding, home: _CommittedWorkerHome,
+    lease: UseLease, permissions: WorkerPermissionReceipt, permission_bytes: bytes,
+    source_fd: int, systemd_archive: bytes, *, deadline_ns: int,
+) -> tuple[root._Pid1UnitViewAttestation, root.DirectoryIdentity]:
+    """Prepare the verified PID1 unit and project views for a granted Worker."""
+    if type(manager) is not root._Pid1BootManager:
+        root._fail("root_worker_unit_scope_unverified")
+    overlay, regular = _publish_installed_worker_slot_overlay(
+        pid1_root, parent_fd, registry, binding, home, permissions, systemd_archive,
+        deadline_ns=deadline_ns,
+    )
+    installed = root._installed_v1_file_pins(regular.inputs)
+    vendor = installed.get(root._FEDORA_SERVICE_DROP_IN)
+    drop_ins = (overlay,) if vendor is None else (vendor, overlay)
+    unit = OpenAICanaryInstalledUnit(
+        root.agent_unit_name_for_mcs(binding.identity.mcs_pair),
+        root._PRODUCT_UNIT_DIRECTORY + binding.release.agent_unit_template,
+        tuple(pin.target for pin in drop_ins),
+    )
+    if not _unit_is_quiescent(manager.unit_state(unit, deadline_ns), allow_failed=True):
+        root._fail("root_worker_unit_scope_unverified")
+    view = root._qualify_pid1_unit_view(
+        pid1_root_fd=pid1_root,
+        host=manager._observer._host,
+        runner_units=manager._observer._runner_units,
+        release=binding.release,
+        release_manifest=encode_control_release_v2(binding.release),
+        expected_manifest_sha256=regular.release_sha256,
+        systemd_units_payload=systemd_archive,
+        mcs_pair=binding.identity.mcs_pair,
+        approved_host_drop_ins=tuple(
+            root._Pid1UnitFileSpec(pin.target, pin.mode, pin.sha256, "host") for pin in drop_ins
+        ),
+        observed_fragment_path=unit.fragment,
+        observed_drop_in_paths=unit.drop_ins,
+        deadline_ns=deadline_ns,
+    )
+    if view.boot_id != home.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
+        root._fail("root_worker_unit_scope_unverified")
+    project = _publish_worker_project_views(
+        runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
+    )
+    return view, project
+
+
+def _commit_worker_home(
+    parent_fd: int, identity: root.BrokerIdentity,
+    ticket: WorkerSpawnTicketV2, reservation: WorkerRegistryReservationV2,
+    *, stage_auth: Callable[[int, root.DirectoryIdentity], _StagedV1CanaryAuth],
+    require_current: Callable[[], None],
+) -> _CommittedWorkerHome:
+    """Create one reserved Worker Home and publish it only after staging succeeds."""
+    if (
+        type(identity) is not root.BrokerIdentity
+        or type(ticket) is not WorkerSpawnTicketV2
+        or type(reservation) is not WorkerRegistryReservationV2
+        or ticket.phase is not SpawnPhase.PROJECTED
+        or ticket.ticket_id != reservation.resolution.ticket_id
+        or ticket.fence_epoch != reservation.ticket_fence_epoch
+        or ticket.ledger_revision.value != reservation.ticket_ledger_revision.value + 1
+        or ticket.lease_binding_reference != reservation._binding_reference()
+        or identity.agent_id != reservation.principal_id
+        or not identity.agent_id.startswith("dw-")
+    ):
+        root._fail("root_worker_home_scope_unverified")
+    _require_worker_home_parent(parent_fd)
+    mcs_pair = identity.mcs_pair
+    target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
+    require_current()
+    filesystem = LocalFleetHomeV2Filesystem()
+    if not filesystem._lstat_absent(parent_fd, target):
+        root._fail("root_worker_home_already_present")
+    stage = ".hive-worker-home-" + token_hex(16)
+    uid = gid = _STATE_DIRECTORY_BACKING_ID
+    home_fd = filesystem.mkdir_private_at(parent_fd, stage, uid, gid)
+    published = False
+    original = None
+    try:
+        original = filesystem.parent_identity(home_fd)
+        home = root.DirectoryIdentity(original.device, original.inode, original.mode)
+        label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+        os.setxattr(home_fd, "security.selinux", label + b"\0")
+        auth = stage_auth(home_fd, home)
+        if (
+            type(auth) is not _StagedV1CanaryAuth
+            or auth.home != home
+            or auth.mcs_pair != mcs_pair
+            or not filesystem._same_object(filesystem.identity_at(parent_fd, stage), original)
+            or os.getxattr(home_fd, "security.selinux").rstrip(b"\0") != label
+        ):
+            root._fail("root_worker_home_scope_unverified")
+        _check_v2_staged_auth_file(home_fd, auth.auth_sha256, mcs_pair, owner=(uid, gid))
+        filesystem.fsync_directory(home_fd)
+        require_current()
+        filesystem.rename_noreplace_at(parent_fd, stage, target)
+        published = True
+        filesystem.fsync_directory(parent_fd)
+        if not filesystem._same_object(filesystem.identity_at(parent_fd, target), original):
+            root._fail("root_worker_home_scope_unverified")
+        return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, root._control2_boot_id(), original, auth)
+    finally:
+        os.close(home_fd)
+        if not published and original is not None:
+            filesystem.remove_tree_at(parent_fd, stage, original, stage + ".retire", uid, gid)
+
+
+def _discard_worker_home(
+    parent_fd: int, ticket: WorkerSpawnTicketV2, committed: _CommittedWorkerHome,
+    *, require_current: Callable[[], None],
+) -> None:
+    """Compensate an unlaunched Home without touching any replacement."""
+    _require_worker_home_parent(parent_fd)
+    if (
+        type(ticket) is not WorkerSpawnTicketV2
+        or type(committed) is not _CommittedWorkerHome
+        or ticket.phase not in (SpawnPhase.PROJECTED, SpawnPhase.HOME_COMMITTED, SpawnPhase.REGISTRY_RESERVED)
+        or ticket.ticket_id != committed.ticket_id
+        or ticket.fence_epoch != committed.fence_epoch
+        or root._control2_boot_id() != committed.boot_id
+    ):
+        root._fail("root_worker_home_scope_unverified")
+    mcs_pair = committed.auth.mcs_pair
+    unit = root.agent_unit_name_for_mcs(mcs_pair)
+    target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
+    expected = committed.identity
+    grave = f".hive-worker-home-retire-{mcs_pair}-{expected.device:x}-{expected.inode:x}"
+    filesystem = LocalFleetHomeV2Filesystem()
+
+    def require_unused() -> None:
+        require_current()
+        if worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found")):
+            root._fail("root_worker_home_scope_unverified")
+
+    require_unused()
+    absent = filesystem._lstat_absent(parent_fd, target)
+    grave_absent = filesystem._lstat_absent(parent_fd, grave)
+    if absent and grave_absent:
+        if not filesystem._lstat_absent(parent_fd, grave + ".poison"):
+            root._fail("root_worker_home_scope_unverified")
+        return
+    if not absent:
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        with _open_at(parent_fd, target, flags) as home_fd:
+            if (
+                not grave_absent
+                or not filesystem._same_object(filesystem.parent_identity(home_fd), expected)
+                or os.listdir(home_fd) != ["auth.json"]
+            ):
+                root._fail("root_worker_home_scope_unverified")
+            _check_v2_staged_auth_file(home_fd, committed.auth.auth_sha256, mcs_pair, owner=(expected.uid, expected.gid))
+    require_unused()
+    filesystem.remove_tree_at(parent_fd, target, expected, grave, expected.uid, expected.gid)
+
+
+def _publish_worker_project_views(
+    runtime_fd: int, registry: root.RootFleetV2RegistryStore,
+    binding: PendingStartBinding, lease: UseLease, receipt: WorkerPermissionReceipt,
+    permission_bytes: bytes, source_fd: int,
+) -> root.DirectoryIdentity:
+    """Publish both views under the current Root Registry start grant."""
+    if (
+        type(registry) is not root.RootFleetV2RegistryStore
+        or type(binding) is not PendingStartBinding
+        or type(binding.identity) is not root.BrokerIdentity
+        or type(lease) is not UseLease
+        or binding.logical_principal_id != lease.principal_id
+        or binding.identity.agent_id != lease.principal_id
+    ):
+        root._fail("root_worker_project_start_unverified")
+    with registry._lease_current_snapshot() as snapshot:
+        worker = require_worker_project_start(
+            snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+            lease.principal_id, receipt,
+        )
+        if (
+            binding.snapshot_generation != snapshot.generation
+            or binding.codex_selection != root.AgentStartCodexSelection(worker.model, worker.reasoning)
+        ):
+            root._fail("root_worker_project_start_unverified")
+        mcs_pair = binding.identity.mcs_pair
+        source = require_prepared_worker_source(permission_bytes, lease, mcs_pair, receipt, source_fd)
+        source_mount = publish_worker_project_mount(runtime_fd, mcs_pair, source_fd, source)
+        try:
+            publish_worker_project_mount(runtime_fd, mcs_pair, source_fd, source, writable=True)
+        except ValueError as exc:
+            if source_mount is not None:
+                try:
+                    remove_worker_project_mount(runtime_fd, mcs_pair, source, expected_mount_id=source_mount)
+                except ValueError:
+                    exc.add_note("Worker source mount rollback could not be confirmed")
+            raise
+        return source
+
+
+def _return_worker_project_views(
+    runtime_fd: int, prepared: UseLease, bound: UseLease, receipt: WorkerPermissionReceipt,
+    permission_bytes: bytes, source_fd: int,
+    *, mcs_pair: str, worker_owner: tuple[int, int], now: int,
+) -> bool:
+    """Return a settled assignment while the Worktree owner holds its active lease."""
+    require_worker_return_binding(prepared, bound, mcs_pair)
+    RuntimeEndEvidence.observe(bound, now=now)
+
+    def retire_views(identity: root.DirectoryIdentity) -> None:
+        remove_worker_project_mount(runtime_fd, mcs_pair, identity, writable=True)
+        remove_worker_project_mount(runtime_fd, mcs_pair, identity)
+
+    restore_worker_project_source(
+        permission_bytes, prepared, mcs_pair, receipt, source_fd,
+        worker_owner=worker_owner, retire_views=retire_views,
+    )
+    RuntimeEndEvidence.observe(bound, now=now)
+    return True
 
 
 def publish_installed_v1_review(

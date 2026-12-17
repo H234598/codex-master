@@ -38,6 +38,8 @@ from the_hive.worker_spawn_ledger import (
     FenceEpoch,
     Generation,
     LeaseBindingConsumerInputV1,
+    WorkerRegistryIntentV1,
+    WorkerSpawnTicketV2,
 )
 
 MAX_DOCUMENT_BYTES = 1024 * 1024
@@ -1707,6 +1709,20 @@ def _dynamic_worker_from_reservation(
 
 def worker_registry_reservation_digest(reservation: WorkerRegistryReservationV2) -> str:
     return worker_registry_row_digest(_dynamic_worker_from_reservation(reservation))
+
+
+def worker_registry_intent_matches(
+    worker: FleetDynamicWorkerPrincipalV2,
+    ticket: WorkerSpawnTicketV2,
+    intent: WorkerRegistryIntentV1,
+) -> bool:
+    return (
+        ticket.ticket_id == worker.ticket_id == intent.ticket_id
+        and intent.principal_digest == worker_registry_row_digest(worker)
+        and ticket.lease_binding_reference == worker.lease_binding_reference
+        and ticket.fence_epoch.value == worker.ticket_fence_epoch
+        and ticket.resolution_decision_digest == worker.resolution_decision_digest
+    )
 
 
 class _DynamicWorkerRegistryOperationV2:

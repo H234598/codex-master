@@ -25,7 +25,12 @@ from the_hive.dynamic_pool import (
     account_pool_binding_from_payload,
     account_pool_binding_payload,
 )
-from the_hive.hive.authority import AuthorityEngine, AuthorityError, DelegationGrant
+from the_hive.hive.authority import (
+    AuthorityEngine,
+    AuthorityError,
+    AuthorityRequest,
+    DelegationGrant,
+)
 from the_hive.hive.control_plane_store import HiveControlPlaneStore
 from the_hive.hive.dispatch import (
     AssignmentIntent,
@@ -40,7 +45,12 @@ from the_hive.runtime_process import BoundedProcessResult, ProducerHold
 from the_hive.selection import SelectionBand, SelectionResult
 from the_hive.selection_service import MAX_EXECUTION_ATTEMPTS
 from the_hive.usage_snapshot import UsageEvidenceV2
-from the_hive.hive.principals import ExecutionBinding, Principal, PrincipalRegistry
+from the_hive.hive.principals import (
+    ExecutionBinding,
+    Principal,
+    PrincipalError,
+    PrincipalRegistry,
+)
 from the_hive.hive.repositories import RepositoryError, RepositoryRegistry
 
 
@@ -500,6 +510,38 @@ class HiveWorkDispatcher:
         if workpackage.state not in {"planned", "ready", "queued", "admission_planned"}:
             raise HiveWorkDispatcherError("leadership_workpackage_not_admissible")
         return workpackage
+
+    def authorize_worker_workpackage(
+        self,
+        *,
+        authority: AuthorityEngine,
+        teamlead_id: str,
+        repo_id: str,
+        workpackage_id: str,
+        expected_version: int,
+    ) -> tuple[WorkPackage, str]:
+        """Bind a direct Worker order to its Teamleiterin's current WorkPackage."""
+        package = self.leadership_workpackage(
+            workpackage_id=workpackage_id, expected_version=expected_version,
+        )
+        if package.owner_teamlead_principal_id != teamlead_id or package.state == "planned":
+            raise HiveWorkDispatcherError("worker_workpackage_not_assignable")
+        try:
+            actor = authority.context.principals.get(teamlead_id)
+            decision = authority.authorize(AuthorityRequest(
+                actor_principal_id=teamlead_id,
+                capability="hive.specialist.assign",
+                repo_id=repo_id,
+                dispatch_id=package.dispatch_id,
+                workpackage_id=package.workpackage_id,
+                scope=package.scope,
+                write_paths=package.write_paths,
+            ))
+        except (AuthorityError, PrincipalError) as exc:
+            raise HiveWorkDispatcherError("worker_workpackage_authority_unavailable") from exc
+        if actor.class_id not in {"teamleiterin", "teamlead"} or not decision.allowed:
+            raise HiveWorkDispatcherError("worker_workpackage_authority_denied")
+        return package, _digest({"repo_id": repo_id, "workpackage": _workpackage_payload(package)})
 
     def append_leadership_prepare(
         self, record: Mapping[str, object], *, now: datetime

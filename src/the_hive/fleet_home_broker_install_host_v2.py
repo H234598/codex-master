@@ -81,6 +81,11 @@ _TEMPORARY = re.compile(r"\.the-hive-v2-[0-9a-f]{32}")
 _ROLLBACK_SUFFIX = ".rollback"
 _AGENT_TEMPLATE = "the-hive-agent@.service"
 _AGENT_INSTANCES = "the-hive-agent@*.service"
+_WORKER_RELAY_INSTANCES = (
+    "the-hive-worker-openai-relay@*.socket",
+    "the-hive-worker-openai-relay@*.service",
+    "the-hive-worker-openai-namespace@*.service",
+)
 _MASKED_UNITS = (
     "the-hive-home-broker.service",
     "the-hive-home-broker.socket",
@@ -230,12 +235,17 @@ def _check_systemd_inactivity(canary_mcs_pair: str) -> None:
     if seen != set(expected):
         raise _InstallStageError("host_asset_units_not_quiescent")
 
-    patterns = (*_MASKED_UNITS, _AGENT_INSTANCES)
+    patterns = (*_MASKED_UNITS, _AGENT_INSTANCES, *_WORKER_RELAY_INSTANCES)
     loaded = _systemctl(
         deadline, "list-units", "--all", "--plain", "--no-legend", "--", *patterns
     )
     for line in loaded.decode("ascii").splitlines():
-        if line.split(maxsplit=4)[1:4] != ["masked", "inactive", "dead"]:
+        fields = line.split(maxsplit=4)
+        if fields[0].startswith("the-hive-worker-openai-") and (
+            fields[1:4] == ["loaded", "inactive", "dead"]
+        ):
+            continue
+        if fields[1:4] != ["masked", "inactive", "dead"]:
             raise _InstallStageError("host_asset_units_not_quiescent")
     if _systemctl(deadline, "list-jobs", "--no-legend", "--", *patterns).strip():
         raise _InstallStageError("host_asset_units_not_quiescent")

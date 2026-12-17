@@ -1,10 +1,15 @@
-"""Publish the already pinned legacy lock in the root-owned boot runtime."""
+"""Validate bounded project and legacy lock views in the root-owned boot runtime."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import ctypes
 import os
 import stat
 
 from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError, LocalFleetHomeV2Filesystem
+from the_hive.fleet_home_broker_protocol import DirectoryIdentity, agent_unit_name_for_mcs
+from the_hive.fleet_home_broker_system import DIRECTORY_PATH
+from the_hive.hive.repositories import _mount_table
 
 
 _LEGACY_ADMISSION_FILE = "legacy-admission.lock"
@@ -18,10 +23,49 @@ _MOUNT_ATTR_NODEV = 0x04
 _MOUNT_ATTR_NOEXEC = 0x08
 _UMOUNT_NOFOLLOW = 8
 _PATH_FLAGS = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+_PROTECTED_VIEW_FLAGS = {"nosuid", "nodev", "noexec"}
+_WORKER_PLACEHOLDER_MODE = stat.S_IFDIR | 0o500
 
 
 class LegacyAdmissionMountError(ValueError):
     """The root-owned legacy admission mount could not be verified."""
+
+
+@contextmanager
+def lease_worker_project_mount(
+    runtime_fd: int, mcs_pair: str, expected: DirectoryIdentity, *, writable: bool = False,
+) -> Iterator[int]:
+    """Borrow the exact Worker worktree with the mount permissions of its destination."""
+    agent_unit_name_for_mcs(mcs_pair)
+    name = f"worker-{'view' if writable else 'source'}-{mcs_pair}"
+    expected_mode = "rw" if writable else "ro"
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    try:
+        descriptor = os.open(name, flags, dir_fd=runtime_fd)
+    except OSError:
+        raise ValueError("root_worker_project_mount_unverified") from None
+    try:
+        try:
+            found = os.fstat(descriptor)
+            parent_id = LocalFleetHomeV2Filesystem.mount_id(runtime_fd)
+            mount = LocalFleetHomeV2Filesystem.mount_id(descriptor)
+            row = _mount_table()[mount]
+            label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+            if (
+                mount == parent_id
+                or int(row[1]) != parent_id
+                or row[4] != f"{DIRECTORY_PATH}/{name}"
+                or expected_mode not in row[5]
+                or not _PROTECTED_VIEW_FLAGS.issubset(row[5])
+                or DirectoryIdentity(found.st_dev, found.st_ino, found.st_mode) != expected
+                or os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != label
+            ):
+                raise ValueError("root_worker_project_mount_unverified")
+        except (OSError, KeyError, ValueError, FleetHomeV2CutoverError):
+            raise ValueError("root_worker_project_mount_unverified") from None
+        yield descriptor
+    finally:
+        os.close(descriptor)
 
 
 class _MountAttributes(ctypes.Structure):
@@ -46,6 +90,15 @@ def _pid1_runtime(runtime_fd: int) -> None:
         raise LegacyAdmissionMountError("legacy_admission_mount_unverified")
 
 
+def _require_worker_runtime(runtime_fd: int) -> None:
+    _pid1_runtime(runtime_fd)
+    if (
+        os.readlink(f"/proc/self/fd/{runtime_fd}") != DIRECTORY_PATH
+        or not os.path.samestat(os.fstat(runtime_fd), os.stat(DIRECTORY_PATH, follow_symlinks=False))
+    ):
+        raise LegacyAdmissionMountError("root_worker_project_mount_unverified")
+
+
 def _legacy_file(info: os.stat_result, expected: tuple[int, int, int, int]) -> bool:
     return (
         info.st_mode == (stat.S_IFREG | 0o600)
@@ -61,6 +114,10 @@ def _placeholder(info: os.stat_result) -> bool:
         and info.st_nlink == 1
         and info.st_size == 0
     )
+
+
+def _worker_placeholder(info: os.stat_result) -> bool:
+    return (info.st_uid, info.st_gid, info.st_mode) == (0, 0, _WORKER_PLACEHOLDER_MODE)
 
 
 def _verify_target(
@@ -85,26 +142,111 @@ def _require_kernel_success(result: int) -> int:
     return result
 
 
-def _bind_read_only(source_fd: int, target_fd: int) -> None:
+def _bind_project_view(source_fd: int, target_fd: int, *, writable: bool = False) -> int:
     kernel = ctypes.CDLL(None, use_errno=True)
     detached = _require_kernel_success(
         kernel.open_tree(source_fd, b"", _AT_EMPTY_PATH | _OPEN_TREE_CLONE | os.O_CLOEXEC)
     )
     try:
-        attributes = _MountAttributes(
-            _MOUNT_ATTR_READONLY | _MOUNT_ATTR_NOSUID | _MOUNT_ATTR_NODEV | _MOUNT_ATTR_NOEXEC,
-            0, 0, 0,
-        )
+        flags = _MOUNT_ATTR_NOSUID | _MOUNT_ATTR_NODEV | _MOUNT_ATTR_NOEXEC
+        if not writable:
+            flags |= _MOUNT_ATTR_READONLY
+        attributes = _MountAttributes(flags, 0, 0, 0)
         _require_kernel_success(
             kernel.mount_setattr(
                 detached, b"", _AT_EMPTY_PATH, ctypes.byref(attributes), ctypes.sizeof(attributes)
             )
         )
+        mount_id = LocalFleetHomeV2Filesystem.mount_id(detached)
         _require_kernel_success(
             kernel.move_mount(detached, b"", target_fd, b"", _MOVE_MOUNT_BOTH_EMPTY_PATHS)
         )
+        return mount_id
     finally:
         os.close(detached)
+
+
+def publish_worker_project_mount(
+    runtime_fd: int, mcs_pair: str, source_fd: int, expected: DirectoryIdentity, *, writable: bool = False,
+) -> int | None:
+    """Publish a verified view and return the mount ID of a newly attached view."""
+    agent_unit_name_for_mcs(mcs_pair)
+    name = f"worker-{'view' if writable else 'source'}-{mcs_pair}"
+    published_mount_id = None
+    try:
+        _require_worker_runtime(runtime_fd)
+        source = os.fstat(source_fd)
+        label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+        if (
+            DirectoryIdentity(source.st_dev, source.st_ino, source.st_mode) != expected
+            or not stat.S_ISDIR(source.st_mode)
+            or os.getxattr(source_fd, "security.selinux").rstrip(b"\0") != label
+            or (writable and os.fstatvfs(source_fd).f_flag & os.ST_RDONLY)
+        ):
+            raise ValueError("root_worker_project_mount_unverified")
+        try:
+            os.mkdir(name, 0o500, dir_fd=runtime_fd)
+        except FileExistsError:
+            pass
+        target = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_DIRECTORY, dir_fd=runtime_fd)
+        try:
+            if LocalFleetHomeV2Filesystem.mount_id(target) == LocalFleetHomeV2Filesystem.mount_id(runtime_fd):
+                placeholder = os.fstat(target)
+                if not _worker_placeholder(placeholder) or os.listdir(target):
+                    raise ValueError("root_worker_project_mount_unverified")
+                published_mount_id = _bind_project_view(source_fd, target, writable=writable)
+        finally:
+            os.close(target)
+        with lease_worker_project_mount(runtime_fd, mcs_pair, expected, writable=writable) as mounted:
+            if published_mount_id is not None and LocalFleetHomeV2Filesystem.mount_id(mounted) != published_mount_id:
+                raise ValueError("root_worker_project_mount_unverified")
+            os.fsync(runtime_fd)
+    except (OSError, AttributeError, FleetHomeV2CutoverError, ValueError):
+        failure = ValueError("root_worker_project_mount_unverified")
+        if published_mount_id is not None:
+            try:
+                remove_worker_project_mount(
+                    runtime_fd, mcs_pair, expected, writable=writable, expected_mount_id=published_mount_id,
+                )
+            except ValueError:
+                failure.add_note("Worker project mount rollback could not be confirmed")
+        raise failure from None
+    return published_mount_id
+
+
+def remove_worker_project_mount(
+    runtime_fd: int, mcs_pair: str, expected: DirectoryIdentity, *,
+    writable: bool = False, expected_mount_id: int | None = None,
+) -> None:
+    """Remove only the mount for the settled Worker assignment."""
+    agent_unit_name_for_mcs(mcs_pair)
+    name = f"worker-{'view' if writable else 'source'}-{mcs_pair}"
+    try:
+        _require_worker_runtime(runtime_fd)
+        try:
+            target = os.open(name, _PATH_FLAGS | os.O_DIRECTORY, dir_fd=runtime_fd)
+        except FileNotFoundError:
+            return
+        try:
+            mounted = LocalFleetHomeV2Filesystem.mount_id(target) != LocalFleetHomeV2Filesystem.mount_id(runtime_fd)
+        finally:
+            os.close(target)
+        if expected_mount_id is not None and not mounted:
+            return
+        if mounted:
+            with lease_worker_project_mount(runtime_fd, mcs_pair, expected, writable=writable) as verified:
+                if expected_mount_id is not None and LocalFleetHomeV2Filesystem.mount_id(verified) != expected_mount_id:
+                    raise ValueError("root_worker_project_mount_unverified")
+            kernel = ctypes.CDLL(None, use_errno=True)
+            path = os.fsencode(f"/proc/self/fd/{runtime_fd}/{name}")
+            _require_kernel_success(kernel.umount2(path, _UMOUNT_NOFOLLOW))
+        placeholder = os.stat(name, dir_fd=runtime_fd, follow_symlinks=False)
+        if not _worker_placeholder(placeholder):
+            raise ValueError("root_worker_project_mount_unverified")
+        os.rmdir(name, dir_fd=runtime_fd)
+        os.fsync(runtime_fd)
+    except (OSError, AttributeError, FleetHomeV2CutoverError, LegacyAdmissionMountError):
+        raise ValueError("root_worker_project_mount_unverified") from None
 
 
 def publish_admission_mount(
@@ -129,7 +271,7 @@ def publish_admission_mount(
             target = os.open(_LEGACY_ADMISSION_FILE, _PATH_FLAGS, dir_fd=runtime_fd)
         try:
             if not _verify_target(runtime_fd, target, expected):
-                _bind_read_only(source_fd, target)
+                _bind_project_view(source_fd, target)
         finally:
             os.close(target)
         current = os.open(_LEGACY_ADMISSION_FILE, _PATH_FLAGS, dir_fd=runtime_fd)

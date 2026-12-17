@@ -616,62 +616,17 @@ def _native_assignment_write_roots(
     project_fd: int | None = None,
     project_identity: tuple[int, int] | None = None,
 ) -> tuple[tuple[str, int, int, str], ...]:
-    """Resolve exact write roots relative to one opened, verified worktree."""
-    import errno
+    from the_hive.native_original import NativeBindingError, resolve_native_write_roots
 
-    if not declared_paths:
-        raise AgentError("native_assignment_filesystem_scope_missing")
-    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    roots: list[tuple[str, int, int, str]] = []
     try:
-        fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
-        try:
-            base = os.fstat(fd)
-            if (
-                project_identity is not None
-                and (base.st_dev, base.st_ino) != project_identity
-            ):
-                raise AgentError("native_assignment_worktree_changed")
-            for raw in declared_paths:
-                relative = PurePosixPath(raw)
-                path = cwd / relative
-                if (
-                    not raw
-                    or not raw.isprintable()
-                    or relative.is_absolute()
-                    or ".." in relative.parts
-                    or relative.as_posix() != raw
-                    or any(character in str(path) for character in "*?[]")
-                ):
-                    raise AgentError("native_assignment_filesystem_path_invalid")
-                current = os.dup(fd)
-                try:
-                    for index, part in enumerate(relative.parts):
-                        component_flags = (
-                            flags
-                            if index + 1 < len(relative.parts)
-                            else flags & ~os.O_DIRECTORY
-                        )
-                        child = os.open(part, component_flags, dir_fd=current)
-                        os.close(current)
-                        current = child
-                    opened = os.fstat(current)
-                    if stat_module.S_ISDIR(opened.st_mode):
-                        kind = "directory"
-                    elif stat_module.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
-                        kind = "file"
-                    else:
-                        raise AgentError("native_assignment_filesystem_target_type")
-                    roots.append((str(path), opened.st_dev, opened.st_ino, kind))
-                finally:
-                    os.close(current)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
-            raise AgentError("native_assignment_filesystem_directory_required") from exc
-        raise AgentError("native_assignment_filesystem_path_unavailable") from exc
-    return tuple(dict.fromkeys(roots))
+        return resolve_native_write_roots(
+            cwd,
+            declared_paths,
+            project_fd=project_fd,
+            project_identity=project_identity,
+        )
+    except NativeBindingError as exc:
+        raise AgentError(str(exc)) from exc
 
 
 def _native_assignment_scope_args(
@@ -682,17 +637,29 @@ def _native_assignment_scope_args(
     roots: tuple[tuple[str, int, int, str], ...] | None = None,
 ) -> list[str]:
     """Translate the admitted write scope without widening a filesystem grant."""
+    from the_hive.native_original import (
+        NATIVE_WRITE_PERMISSION_BASE,
+        NATIVE_WRITE_PERMISSION_PROFILE,
+        NativeBindingError,
+        native_write_filesystem,
+    )
+
     observed = _native_assignment_write_roots(cwd, declared_paths)
     if roots is not None and roots != observed:
         raise AgentError("native_assignment_write_roots_changed")
+    try:
+        filesystem = native_write_filesystem(observed)
+    except NativeBindingError as exc:
+        raise AgentError("native_assignment_write_roots_unrepresentable") from exc
     grants = [
-        f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _, _ in observed
+        f"{json.dumps(path, ensure_ascii=False)}={json.dumps(access)}"
+        for path, access in filesystem.items()
     ]
     suffix = ["--yolo", "-s", "danger-full-access", "--search"]
     if legacy_args[-len(suffix) :] != suffix:
         raise AgentError("native_assignment_filesystem_argv_unrecognized")
-    permissions = 'permissions={hive-assignment={extends=":read-only",filesystem={'
-    permissions += ",".join(dict.fromkeys(grants)) + "}}}"
+    permissions = f'permissions={{{NATIVE_WRITE_PERMISSION_PROFILE}={{extends="{NATIVE_WRITE_PERMISSION_BASE}",filesystem={{'
+    permissions += ",".join(grants) + "}}}"
     return [
         *legacy_args[: -len(suffix)],
         "--search",
@@ -701,7 +668,7 @@ def _native_assignment_scope_args(
         "-c",
         'cli_auth_credentials_store="file"',
         "-c",
-        'default_permissions="hive-assignment"',
+        f'default_permissions="{NATIVE_WRITE_PERMISSION_PROFILE}"',
         "-c",
         permissions,
         "-c",

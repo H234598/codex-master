@@ -496,6 +496,8 @@ class CodexUsageCredentialAuthority:
                 MAX_BINDING_KEY_BYTES,
             )
             value = os.pread(self._binding_key_fd, MAX_BINDING_KEY_BYTES + 1, 0)
+            # A same-size rewrite can share the previous file timestamps.
+            confirmed = os.pread(self._binding_key_fd, MAX_BINDING_KEY_BYTES + 1, 0)
             after = _file_metadata(
                 os.fstat(self._binding_key_fd),
                 self._expected_uid,
@@ -506,7 +508,11 @@ class CodexUsageCredentialAuthority:
             raise
         except Exception:
             _fail("credential_unavailable")
-        if before != after or len(value) != before[6]:
+        if (
+            before != after
+            or len(value) != before[6]
+            or not hmac.compare_digest(value, confirmed)
+        ):
             _fail("credential_layout_drifted")
         return value
 
@@ -685,12 +691,45 @@ class CodexUsageCredentialAuthority:
     ) -> _StagedV1CanaryAuth:
         """Stage GPT1 access without refresh authority in the caller's exclusive Home stage."""
         _validate_openai_profile_batch((qualification,))
+        if qualification.profile_id != "GPT1" or qualification.active_canary is not True:
+            _fail("invalid_credential_qualification")
+        return self._materialize_managed_auth(
+            qualification, expected_binding, home_fd, home_identity, mcs_pair=mcs_pair,
+        )
+
+    def _materialize_worker_auth(
+        self,
+        qualification: _OpenAIProfileQualificationInput,
+        profile: ProfileCredentialBinding,
+        home_fd: int,
+        home_identity: DirectoryIdentity,
+        *,
+        mcs_pair: str,
+    ) -> _StagedV1CanaryAuth:
+        """Stage access for the profile selected by the Worker account owner."""
+        _validate_openai_profile_batch((qualification,))
+        if (
+            type(profile) is not ProfileCredentialBinding
+            or qualification.profile_id != profile.profile_id
+        ):
+            _fail("invalid_credential_qualification")
+        return self._materialize_managed_auth(
+            qualification, profile.binding_id, home_fd, home_identity, mcs_pair=mcs_pair,
+        )
+
+    def _materialize_managed_auth(
+        self,
+        qualification: _OpenAIProfileQualificationInput,
+        expected_binding: str,
+        home_fd: int,
+        home_identity: DirectoryIdentity,
+        *,
+        mcs_pair: str,
+    ) -> _StagedV1CanaryAuth:
         expected_binding = _binding_id(expected_binding)
         if (
             type(self) is not CodexUsageCredentialAuthority
             or os.geteuid() != 0
-            or qualification.profile_id != "GPT1"
-            or qualification.active_canary is not True
             or type(home_identity) is not DirectoryIdentity
         ):
             _fail("invalid_credential_qualification")

@@ -28,6 +28,7 @@ from the_hive.fleet_control_release_v2 import (
     _ROLE_ARCHIVE_LIMIT,
     _CANARY_HELPER_MODES,
     _CANARY_SYSTEMD_MODES,
+    _WORKER_SYSTEMD_MODES,
 )
 from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
 from the_hive.fleet_home_v2_cutover import (
@@ -107,6 +108,11 @@ def _project_control_release_host_assets(
         agent = agent_unit_name_for_mcs(canary_mcs_pair)
     except ValueError:
         raise _InstallStageError("stage_canary_instance_invalid") from None
+    unit_modes = (
+        _WORKER_SYSTEMD_MODES
+        if "the-hive-worker-openai-relay@.socket" in tree[("systemd", "system")]
+        else _CANARY_SYSTEMD_MODES
+    )
     source_targets = {
         **{
             path: "/usr/libexec/" + path.rsplit("/", 1)[1]
@@ -114,7 +120,7 @@ def _project_control_release_host_assets(
         },
         **{
             path: "/usr/lib/systemd/system/" + path.rsplit("/", 1)[1]
-            for path in _CANARY_SYSTEMD_MODES
+            for path in unit_modes
             if path.startswith("systemd/system/")
         },
         "systemd/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf": "/usr/share/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf",
@@ -128,7 +134,7 @@ def _project_control_release_host_assets(
         for path, target in source_targets.items():
             *parent, name = path.split("/")
             member = tree[tuple(parent)][name]
-            expected_mode = (_CANARY_HELPER_MODES | _CANARY_SYSTEMD_MODES)[path]
+            expected_mode = (_CANARY_HELPER_MODES | unit_modes)[path]
             if (
                 type(member) is not ReleasePayloadSourceV2
                 or member.relative_path != path

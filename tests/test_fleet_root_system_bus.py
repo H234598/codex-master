@@ -6158,6 +6158,44 @@ def test_owner_unit_view_carries_verified_manifest_files_and_runner_binding(
     os.fstat(files.root)
 
 
+@pytest.mark.parametrize("overlay", ("signed", "modified", "absent_from_release"))
+def test_owner_unit_view_requires_signed_worker_overlay(owner_unit_view_inputs, tmp_path, overlay):
+    from the_hive.fleet_control_release_v2 import WORKER_OPENAI_AGENT_OVERLAY, _WORKER_SYSTEMD_MODES
+    from test_fleet_control_release_v2 import UNIT_MEMBERS, _systemd_fixture
+
+    _, _, release, inputs = owner_unit_view_inputs
+    unit = system_bus.agent_unit_name_for_mcs(PID1_AGENT_MCS)
+    path = system_bus._worker_openai_drop_in_path(unit)
+    contents = b"[Service]\nPrivateNetwork=yes\n"
+    if overlay != "absent_from_release":
+        entries = dict(UNIT_MEMBERS)
+        entries[WORKER_OPENAI_AGENT_OVERLAY] = contents
+        raw = _systemd_fixture(
+            entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_SYSTEMD_MODES)),
+        )
+        release = replace(
+            release,
+            payloads=(
+                *release.payloads[:-1],
+                replace(release.payloads[-1], sha256=hashlib.sha256(raw).hexdigest()),
+            ),
+        )
+        inputs = {**inputs, **_owner_view_manifest(release), "systemd_units_payload": raw}
+    if overlay == "modified":
+        contents = b"[Service]\nPrivateNetwork=no\n"
+    target = tmp_path / path.lstrip("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(contents)
+    target.chmod(0o644)
+    spec = system_bus._Pid1UnitFileSpec(path, 0o644, hashlib.sha256(contents).hexdigest(), "host")
+    options = dict(approved_host_drop_ins=(spec,), observed_drop_in_paths=(path,))
+    if overlay == "signed":
+        assert _issue_owner_unit_view(inputs, **options).profile.drop_ins == (spec,)
+    else:
+        with pytest.raises(RootSystemBusError, match="pid1_worker_openai_overlay_unverified"):
+            _issue_owner_unit_view(inputs, **options)
+
+
 @pytest.mark.parametrize(
     "defect",
     [

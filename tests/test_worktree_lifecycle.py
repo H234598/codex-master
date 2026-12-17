@@ -4,6 +4,7 @@ import multiprocessing
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import asdict, replace
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -17,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from the_hive.hive.state import HiveStateStore
+from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
 from the_hive import runtime_process
@@ -31,7 +33,7 @@ from the_hive.worktree_lifecycle import (
     WorktreeLifecycleStore,
 )
 from the_hive import worktree_lifecycle as lifecycle_module
-from the_hive.native_original import NativeOriginal
+from the_hive.native_original import NativeBindingError, NativeOriginal
 from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture
 
 
@@ -67,6 +69,149 @@ def _register_origin(
         base_ref=None,
     )
     store._record_created_worktree(binding, attestation)
+
+
+@pytest.fixture
+def worker_project_owner(tmp_path):
+    fixture = create_owner_fixture(tmp_path)
+    try:
+        with fixture.bindings():
+            yield fixture
+    finally:
+        fixture.close()
+
+
+@pytest.mark.parametrize("drift", [None, "second_use", "other_assignment", "write_type", "no_origin", "old_owner"])
+def test_worker_project_view_joins_current_registered_use_and_write_scope(tmp_path, worker_project_owner, drift):
+    binding = worker_project_owner.binding
+    owner = worker_project_owner.store
+    scope_store = HeadlessWriteScopeStore(tmp_path / "worker-scope")
+    principal = "dw-" + "7" * 32
+    source = binding.canonical_source_path
+    repository = worker_project_owner.attestation.repository_root
+    attestation = scope_store.create(
+        principal, repository, source, base_ref=None, managed_worktree_root=source.parent,
+    )
+    if drift != "no_origin":
+        owner._record_created_worktree(binding, attestation)
+    scope = scope_store.bind(
+        principal, repository, ["baseline.txt"], assignment_id="assignment-1", provider_generation=4,
+    )
+    lease = owner.begin_use(
+        binding, principal_id=principal, session_id="worker-session",
+        assignment_id="assignment-2" if drift == "other_assignment" else "assignment-1", now=1,
+    )
+    if drift == "second_use":
+        owner.begin_use(binding, principal_id="other-principal", session_id="other-session", assignment_id="other", now=1)
+    if drift == "old_owner":
+        lease = replace(lease, owner_process=replace(lease.owner_process, pid=lease.owner_process.pid + 1))
+    approved_file = source / "baseline.txt"
+    if drift == "write_type":
+        approved_file.rename(source / "previous-baseline.txt")
+        approved_file.mkdir()
+
+    view = NativeWorkerWorkspace.lease_project_view(owner, lease, scope_store, scope)
+    if drift in {"second_use", "no_origin", "old_owner"}:
+        with pytest.raises(WorktreeLifecycleError, match="worker_project_use_"), view:
+            pytest.fail("unavailable worktree was offered to the Worker")
+    elif drift in {"other_assignment", "write_type"}:
+        with pytest.raises(NativeBindingError, match="native_worker_project_"), view:
+            pytest.fail("changed Worker assignment was offered to the launcher")
+    else:
+        with view as (identity, workspace):
+            file_info = approved_file.stat()
+            assert (identity.dev, identity.ino) == (binding.device, binding.inode)
+            assert workspace.source == source
+            assert workspace.write_roots == (
+                ("/run/the-hive-worker-project/baseline.txt", file_info.st_dev, file_info.st_ino, "file"),
+            )
+
+
+def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
+    tmp_path, worker_project_owner, monkeypatch,
+):
+    from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
+    from the_hive.fleet_home_broker_linux import PidfdIdentity
+    from the_hive.fleet_home_broker_protocol import WORKER_WORKSPACE_PATH, agent_unit_name_for_mcs
+
+    fixture = worker_project_owner
+    binding, owner = fixture.binding, fixture.store
+    owner._record_created_worktree(binding, fixture.attestation)
+    lease = owner.begin_use(
+        binding, principal_id="dw-" + "7" * 32, session_id="worker-session",
+        assignment_id="assignment-1", now=1,
+    )
+    unit = agent_unit_name_for_mcs("c1,c9")
+    control_group = f"/system.slice/{unit}"
+    group = tmp_path / "cgroups" / control_group.lstrip("/")
+    group.mkdir(parents=True)
+    (group / "cgroup.events").write_bytes(b"populated 1\n")
+    (group / "cgroup.procs").write_bytes(b"879\n")
+    identity = group.stat()
+    invocation, start, pid = "a" * 32, 87, 879
+    post = Pid1PostStart(unit, invocation, identity.st_dev, identity.st_ino, 1, 1, 65534, 65534, PidfdIdentity(pid, start))
+    boot = lifecycle_module._boot_id()
+    process = lifecycle_module.RuntimeProcessIdentity(
+        pid, start, boot, pid, hashlib.sha256(f"0::{control_group}\n".encode()).hexdigest(),
+    )
+    monkeypatch.setattr(lifecycle_module, "_runtime_process_identity", lambda pid: process)
+    monkeypatch.setattr(runtime_process, "_scratch_pid_identity", lambda pid, fd: (start, boot))
+    monkeypatch.setattr(runtime_process, "_CGROUP_ROOT", tmp_path / "cgroups")
+    systemd = [control_group, invocation, "loaded"]
+    monkeypatch.setattr(runtime_process, "worker_service_unit_snapshot", lambda unit: tuple(systemd))
+    physical = os.stat
+
+    def observe_stat(path, *args, **kwargs):
+        if path == f"/proc/{pid}/root{WORKER_WORKSPACE_PATH}":
+            path = binding.canonical_source_path
+        return physical(path, *args, **kwargs)
+
+    monkeypatch.setattr(lifecycle_module.os, "stat", observe_stat)
+    group_fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with pytest.raises(WorktreeLifecycleError, match="runtime_binding_evidence_mismatch"):
+            owner.bind_worker_runtime(lease, replace(post, cgroup_ino=post.cgroup_ino + 1), 8, group_fd, now=2)
+        assert owner.active_use_for_assignment(lease.assignment_id) == lease
+        bound = owner.bind_worker_runtime(lease, post, 8, group_fd, now=2)
+    finally:
+        os.close(group_fd)
+    reopened = WorktreeLifecycleStore(owner._state)
+    assert reopened.active_use_for_assignment(lease.assignment_id) == bound
+    assert isinstance(bound.runtime_scope, runtime_process.WorkerServiceScopeIdentity)
+    assert bound.fence > lease.fence
+
+    with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
+        RuntimeEndEvidence.observe(bound, now=3)
+    (group / "cgroup.events").write_bytes(b"populated 0\n")
+    (group / "cgroup.procs").write_bytes(b"")
+    systemd[1] = "b" * 32
+    with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
+        RuntimeEndEvidence.observe(bound, now=3)
+    systemd[1] = invocation
+    monkeypatch.setattr(lifecycle_module, "_process_is_active", lambda identity: False)
+    end = RuntimeEndEvidence.observe(bound, now=3)
+    with pytest.raises(WorktreeLifecycleError, match="worker_project_return_unverified"):
+        reopened.end_use(bound, end, now=3)
+    systemd[1] = "b" * 32
+    restore = Mock(return_value=True)
+    with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
+        reopened.finish_worker_use(bound, now=3, restore=restore)
+    restore.assert_not_called()
+    assert reopened.active_use_for_assignment(lease.assignment_id) == bound
+    systemd[1] = invocation
+    with pytest.raises(WorktreeLifecycleError, match="worker_project_return_unverified"):
+        reopened.finish_worker_use(bound, now=3, restore=lambda descriptor: False)
+    assert reopened.active_use_for_assignment(lease.assignment_id) == bound
+
+    def restore_project(descriptor):
+        source = os.fstat(descriptor)
+        assert (source.st_dev, source.st_ino) == (binding.device, binding.inode)
+        return True
+
+    completion = reopened.finish_worker_use(bound, now=3, restore=restore_project)
+    assert completion.confirms(bound)
+    assert not completion.confirms(lease)
+    assert reopened.active_use_for_assignment(lease.assignment_id) is None
 
 
 def _persist_joined_native_use(
@@ -500,7 +645,7 @@ def test_native_admission_join_persists_both_independent_lease_ids_and_fence(
         "pin_resume_service_coverage": "unissued",
     }
     tree = {"active_uses": [lifecycle_module._lease_payload(lease)]}
-    document = {"revision": 8, "native_references": [{"reference_id": "native.test"}],
+    document = {"revision": 8, "native_references": [{"reference_id": "native.test", "created_at": 2}],
                 "native_associations": {"native.test": row}}
     store = WorktreeLifecycleStore.__new__(WorktreeLifecycleStore)
     store._owner_entry = lambda **_kwargs: nullcontext()

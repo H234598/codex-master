@@ -761,6 +761,34 @@ def test_g5_scope_reference_requires_same_invocation_and_empty_bound_cgroup(
     assert runtime_process.g5_scope_is_empty(identity)
 
 
+def test_worker_service_scope_reconciles_only_the_idle_system_unit(monkeypatch, tmp_path: Path) -> None:
+    import the_hive.runtime_process as runtime
+    from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
+
+    unit = agent_unit_name_for_mcs("c1,c9")
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    scope = runtime.WorkerServiceScopeIdentity(
+        unit, f"/system.slice/{unit}", "a" * 32, 1, 2, boot,
+    )
+    props = dict(
+        LoadState="loaded", ActiveState="inactive", ControlGroup="",
+        InvocationID="", MainPID="0", Job="",
+    )
+
+    def fake_systemctl(args, *, system, **_kwargs):
+        assert system is True and args[-1] == unit
+        return "".join(f"{key}={value}\n" for key, value in props.items()).encode()
+
+    monkeypatch.setattr(runtime, "_systemctl", fake_systemctl)
+    monkeypatch.setattr(runtime, "_CGROUP_ROOT", tmp_path)
+    assert runtime.worker_service_scope_is_empty(scope)
+    props["Job"] = "29"
+    assert not runtime.worker_service_scope_is_empty(scope)
+    props["Job"] = ""
+    (tmp_path / scope.control_group.lstrip("/")).mkdir(parents=True)
+    assert not runtime.worker_service_scope_is_empty(scope)
+
+
 def test_g5_scope_identity_rejects_unbound_parent_and_noncanonical_components() -> None:
     import the_hive.runtime_process as runtime_process
 

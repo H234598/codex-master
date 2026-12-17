@@ -84,7 +84,8 @@ from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
     FleetDynamicWorkerPrincipalV2,
     FleetSnapshot,
-    worker_registry_row_digest,
+    FleetSnapshotV2,
+    worker_registry_intent_matches,
     build_inventory,
     normalize_fleet_document,
 )
@@ -93,7 +94,9 @@ from the_hive.fleet_registry_v2_migration import (
     RegistryV2MigrationError,
     _validated_prepared,
 )
-from the_hive.worker_spawn_ledger import SpawnPhase
+from the_hive.worker_spawn_ledger import (
+    SpawnPhase, WorkerPermissionReceipt, WorkerRegistryIntentV1, WorkerSpawnTicketV2,
+)
 from the_hive.worker_spawn_ledger_store import _decode_state
 from the_hive.fleet_root_runtime_host import (
     FleetRootRuntimeHost,
@@ -728,17 +731,55 @@ def _regular_pool_base_bytes(
     ledger = _decode_state(read_worker_ledger())
     intents = {intent.ticket_id: intent for intent in ledger.registry_intents if intent.principal_digest}
     tickets = {ticket.ticket_id: ticket for ticket in ledger.tickets}
-    if not intents or any(
-        worker.ticket_id not in intents
-        or intents[worker.ticket_id].principal_digest != worker_registry_row_digest(worker)
-        or tickets[worker.ticket_id].phase not in {
+    if not intents:
+        raise _InstallStageError(_V1_STAGE_ERROR)
+    for worker in workers:
+        ticket, _ = _require_worker_registry_intent(worker, tickets.get(worker.ticket_id), intents.get(worker.ticket_id))
+        if ticket.phase not in {
             SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED, SpawnPhase.RUNNING,
             SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED, SpawnPhase.STOPPED, SpawnPhase.QUARANTINED,
-        }
-        for worker in workers
+        }:
+            raise _InstallStageError(_V1_STAGE_ERROR)
+    return base
+
+
+def _require_worker_registry_intent(
+    worker: FleetDynamicWorkerPrincipalV2,
+    ticket: WorkerSpawnTicketV2 | None,
+    intent: WorkerRegistryIntentV1 | None,
+) -> tuple[WorkerSpawnTicketV2, WorkerRegistryIntentV1]:
+    if (
+        intent is None
+        or ticket is None
+        or not worker_registry_intent_matches(worker, ticket, intent)
     ):
         raise _InstallStageError(_V1_STAGE_ERROR)
-    return base
+    return ticket, intent
+
+
+def require_worker_project_start(
+    snapshot: FleetSnapshotV2,
+    ledger_bytes: bytes,
+    principal_id: str,
+    project_permissions: WorkerPermissionReceipt,
+) -> FleetDynamicWorkerPrincipalV2:
+    """Resolve the current Worker row and project receipt at the Root start boundary."""
+    worker = next(
+        (row for row in snapshot.runtime_principals
+         if type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == principal_id),
+        None,
+    )
+    if worker is None or not worker.enabled or type(project_permissions) is not WorkerPermissionReceipt:
+        raise _InstallStageError("root_worker_project_start_unverified")
+    ledger = _decode_state(ledger_bytes)
+    ticket, intent = _require_worker_registry_intent(
+        worker,
+        next((record for record in ledger.tickets if record.ticket_id == worker.ticket_id), None),
+        next((record for record in ledger.registry_intents if record.ticket_id == worker.ticket_id), None),
+    )
+    if ticket.phase is not SpawnPhase.START_GRANTED or intent.project_permissions != project_permissions:
+        raise _InstallStageError("root_worker_project_start_unverified")
+    return worker
 
 
 def _require_selected_v1_stage(

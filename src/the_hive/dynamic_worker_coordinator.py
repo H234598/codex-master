@@ -15,6 +15,7 @@ from the_hive.fleet_registry import (
 )
 from the_hive.runtime_account_allocator import (
     CapacityEvidence,
+    NoAccountReservation,
     RuntimeAccountAllocator,
     ValidatedAllocationTicket,
 )
@@ -34,6 +35,8 @@ from the_hive.worker_spawn_ledger import (
     VerifiedPrincipalV2,
     WorkerFailureCodeV1,
     WorkerFailureOriginV1,
+    WorkerPermissionReceipt,
+    WorkerProjectStartConfirmation,
     WorkerSpawnLedger,
     WorkerSpawnTicketV2,
     _RedactedNonSerializable,
@@ -61,9 +64,16 @@ class _DynamicWorkerProjectionPortV1(_RedactedNonSerializable):
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class WorkerStartProjection(_RedactedNonSerializable):
+    ticket: WorkerSpawnTicketV2
+    home_projection: object
+    project_permissions: WorkerPermissionReceipt
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _DynamicWorkerHomePortV1(_RedactedNonSerializable):
-    commit: Callable[[WorkerSpawnTicketV2, object, LeaseBindingConsumerInputV1], object]
-    cleanup: Callable[[object], None]
+    commit: Callable[[WorkerSpawnTicketV2, object, WorkerRegistryReservationV2], object]
+    cleanup: Callable[[WorkerSpawnTicketV2, object], None]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -78,6 +88,7 @@ class _PreStartAttemptV1(_RedactedNonSerializable):
     lease_binding: LeaseBindingConsumerInputV1
     reservation: WorkerRegistryReservationV2 | None = None
     projection_receipt: object | None = None
+    project_permissions: WorkerPermissionReceipt | None = None
     home_receipt: object | None = None
     registry_before: FleetSnapshotV2 | None = None
     registry_reserved: FleetSnapshotV2 | None = None
@@ -147,12 +158,19 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
                 principal for principal in reserved.runtime_principals
                 if type(principal) is FleetDynamicWorkerPrincipalV2 and principal.principal_id == self.principal_id
             )
-            if intent is None or intent.principal_digest != worker_registry_row_digest(worker):
+            if (
+                intent is None
+                or intent.principal_digest != worker_registry_row_digest(worker)
+                or intent.project_permissions != attempt.project_permissions
+            ):
                 return "registry_changed"
             self._receipt_states[id(receipt)] = "starting"
             return None
 
-    def advance_start(self, receipt: object, phase: SpawnPhase) -> bool:
+    def advance_start(
+        self, receipt: object, phase: SpawnPhase, *,
+        confirmation: WorkerProjectStartConfirmation | None = None,
+    ) -> bool:
         """Persist one start transition and keep the receipt bound to its ticket."""
         if (
             type(receipt) is not PreStartReceiptV1
@@ -163,6 +181,17 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
         ):
             raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
         attempt = receipt._attempt
+        if phase is SpawnPhase.RUNNING and attempt.project_permissions is not None:
+            if (
+                type(confirmation) is not WorkerProjectStartConfirmation
+                or attempt.reservation is None
+                or confirmation.principal_id != self.principal_id
+                or confirmation.lease_reference != attempt.reservation._binding_reference()
+                or confirmation.permissions != attempt.project_permissions
+            ):
+                raise DynamicWorkerCoordinatorDenied("worker project runtime confirmation denied")
+        elif confirmation is not None:
+            raise DynamicWorkerCoordinatorDenied("worker project runtime confirmation denied")
         ticket = attempt.ticket
         expected_phase = (
             SpawnPhase.REGISTRY_RESERVED if phase is SpawnPhase.START_GRANTED else SpawnPhase.START_GRANTED
@@ -173,6 +202,12 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
         reserved = attempt.registry_reserved
         if not _worker_start_registry_matches(reserved, live, self.principal_id):
             raise DynamicWorkerCoordinatorDenied("worker start registry changed")
+        intent = next(
+            (record for record in self.state_port.read().registry_intents if record.ticket_id == ticket.ticket_id),
+            None,
+        )
+        if intent is None or intent.project_permissions != attempt.project_permissions:
+            raise DynamicWorkerCoordinatorDenied("worker start project permissions changed")
 
         try:
             advanced = self.ledger.append_phase(
@@ -197,6 +232,44 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
         if not _worker_start_registry_matches(reserved, self.registry_port.read_snapshot(), self.principal_id):
             raise DynamicWorkerCoordinatorDenied("worker start registry changed")
         return True
+
+    def granted_worker(self, receipt: PreStartReceiptV1) -> FleetDynamicWorkerPrincipalV2:
+        """Project the exact Worker row from this coordinator's start grant."""
+        if (
+            type(receipt) is not PreStartReceiptV1
+            or receipt._port_token is not self._token
+            or self._receipt_states.get(id(receipt)) != "starting"
+        ):
+            raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
+        attempt = receipt._attempt
+        if (
+            attempt.ticket.phase is not SpawnPhase.START_GRANTED
+            or self.ledger.read(attempt.ticket.request_id) is not attempt.ticket
+        ):
+            raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
+        live = self.registry_port.read_snapshot()
+        if not _worker_start_registry_matches(attempt.registry_reserved, live, self.principal_id):
+            raise DynamicWorkerCoordinatorDenied("worker start registry changed")
+        worker = next(
+            principal for principal in live.runtime_principals
+            if type(principal) is FleetDynamicWorkerPrincipalV2 and principal.principal_id == self.principal_id
+        )
+        intent = next(
+            (record for record in self.state_port.read().registry_intents if record.ticket_id == attempt.ticket.ticket_id),
+            None,
+        )
+        if (
+            intent is None
+            or intent.principal_digest != worker_registry_row_digest(worker)
+            or intent.project_permissions != attempt.project_permissions
+        ):
+            raise DynamicWorkerCoordinatorDenied("worker start registry changed")
+        return worker
+
+    def granted_project_permissions(self, receipt: PreStartReceiptV1) -> WorkerPermissionReceipt | None:
+        """Return the persisted permissions reference only for the current start grant."""
+        self.granted_worker(receipt)
+        return receipt._attempt.project_permissions
 
     def compensate_not_started(self, receipt: object) -> dict[str, str]:
         return compensate_dynamic_worker_not_started(self, receipt)
@@ -306,6 +379,7 @@ def coordinate_dynamic_worker_pre_start(
         raise DynamicWorkerCoordinatorDenied("dynamic worker coordination denied")
 
     lease = None
+    allocation_started = False
     try:
         current = port.ledger.append_phase(
             current,
@@ -326,6 +400,7 @@ def coordinate_dynamic_worker_pre_start(
             raise DynamicWorkerCoordinatorDenied("allocation evidence denied")
         # A valid provider ticket may still belong to a different Worker.
         port.ledger._require_allocation_ticket(current, allocation_ticket, capacity_evidence)
+        allocation_started = True
         lease = port.allocator.allocate(allocation_ticket, capacity_evidence)
         lease_receipt = port.allocator.issue_lease_binding_receipt(
             lease, allocation_ticket, capacity_evidence
@@ -344,10 +419,21 @@ def coordinate_dynamic_worker_pre_start(
             teamlead=port.teamlead,
             lease_binding=lease_binding,
         )
-    except DynamicWorkerCoordinatorDenied:
-        raise
     except Exception as exc:
-        if lease is not None:
+        if current.phase is SpawnPhase.OFFER_VALIDATED and (
+            not allocation_started or type(exc) is NoAccountReservation
+        ):
+            try:
+                # Only close an offer when no provider reservation was made.
+                port.ledger.append_phase(
+                    current, SpawnPhase.DENIED,
+                    expected_revision=current.ledger_revision,
+                    expected_fence_epoch=current.fence_epoch,
+                    teamlead=port.teamlead,
+                )
+            except Exception:
+                exc.add_note("worker offer denial could not be confirmed")
+        elif lease is not None:
             try:
                 # The CAS may have persisted even when its caller did not
                 # receive confirmation. Release only after exact readback.
@@ -363,6 +449,8 @@ def coordinate_dynamic_worker_pre_start(
                         )
             except Exception:
                 exc.add_note("worker lease rollback could not be confirmed")
+        if isinstance(exc, DynamicWorkerCoordinatorDenied):
+            raise
         raise DynamicWorkerCoordinatorDenied(
             "dynamic worker coordination denied"
         ) from exc
@@ -378,11 +466,13 @@ def coordinate_dynamic_worker_pre_start(
             lease_binding=lease_binding,
         )
         object.__setattr__(attempt, "reservation", reservation)
-        object.__setattr__(
-            attempt,
-            "projection_receipt",
-            port.projection_port.project(current, resolution, lease_binding),
-        )
+        projection = port.projection_port.project(current, resolution, lease_binding)
+        if type(projection) is WorkerStartProjection:
+            if projection.ticket is not current or type(projection.project_permissions) is not WorkerPermissionReceipt:
+                raise DynamicWorkerCoordinatorDenied("worker project permissions receipt denied")
+            object.__setattr__(attempt, "project_permissions", projection.project_permissions)
+            projection = projection.home_projection
+        object.__setattr__(attempt, "projection_receipt", projection)
         current = port.ledger.append_phase(
             current,
             SpawnPhase.PROJECTED,
@@ -393,7 +483,7 @@ def coordinate_dynamic_worker_pre_start(
         object.__setattr__(attempt, "ticket", current)
         try:
             home_receipt = port.home_port.commit(
-                current, attempt.projection_receipt, lease_binding
+                current, attempt.projection_receipt, reservation
             )
         except Exception as exc:
             quarantine_dynamic_worker_unknown_or_started(
@@ -420,6 +510,7 @@ def coordinate_dynamic_worker_pre_start(
             expected_fence_epoch=current.fence_epoch,
             teamlead=port.teamlead,
             principal_digest=worker_registry_reservation_digest(reservation),
+            project_permissions=attempt.project_permissions,
         )
         object.__setattr__(attempt, "ticket", current)
         try:
@@ -544,6 +635,15 @@ def compensate_dynamic_worker_not_started(
     ):
         raise DynamicWorkerCoordinatorDenied("failure journal denied")
 
+    # Keep the reservation intact if the ledger cannot confirm the rollback.
+    try:
+        port.ledger._require_terminal_binding(current)
+    except SpawnDenied:
+        result = quarantine_dynamic_worker_unknown_or_started(
+            port, current, recovery_unknown=True
+        )
+        return {**result, "reason": "ROLLBACK_CAPSULE_UNAVAILABLE"}
+
     if attempt.registry_reserved is not None:
         try:
             snapshot = port.registry_port.read_snapshot()
@@ -596,7 +696,7 @@ def compensate_dynamic_worker_not_started(
     object.__setattr__(attempt, "ticket", current)
     if attempt.home_receipt is not None:
         try:
-            port.home_port.cleanup(attempt.home_receipt)
+            port.home_port.cleanup(current, attempt.home_receipt)
         except Exception:
             current = port.ledger.advance_compensation_status(
                 current,

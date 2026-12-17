@@ -6,6 +6,7 @@ import dataclasses
 from datetime import UTC, datetime, timedelta
 import importlib
 import json
+import os
 from pathlib import Path
 import pickle
 
@@ -43,6 +44,7 @@ from the_hive.worker_spawn_ledger import (
     VerifiedPrincipalV2,
     WorkerFailureCodeV1,
     WorkerFailureOriginV1,
+    WorkerPermissionReceipt,
     WorkerSpawnLedger,
 )
 
@@ -74,6 +76,14 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
     "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.advance_start": (
         "tests/test_worker_spawn_ledger_store.py::"
         "test_durable_worker_start_binds_the_grant_and_running_to_the_receipt"
+    ),
+    "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.granted_worker": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_granted_worker_requires_the_current_grant_and_registry"
+    ),
+    "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.granted_project_permissions": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_worker_start_uses_only_the_permission_receipt_persisted_for_its_reservation"
     ),
     "the_hive.dynamic_worker_coordinator._worker_start_registry_matches": (
         "tests/test_dynamic_worker_coordinator.py::"
@@ -270,7 +280,7 @@ class _Registry:
 class _Harness:
     module: object
     events: list[str]
-    backend: _LedgerBackend
+    backend: SpawnLedgerStatePort
     adapter: _Adapter
     allocator: RuntimeAccountAllocator
     registry: _Registry
@@ -345,10 +355,14 @@ def _central_selection():
 def _build_harness(
     *, registry: _Registry | None = None, request_id: str = "b5-3-request",
     principal_id: str = "dw-" + "7" * 32,
+    resume_requirement: bool = False,
+    teamlead_id: str = "teamlead-carla",
+    claim_assignment=None,
+    state_port: SpawnLedgerStatePort | None = None,
 ) -> _Harness:
     module = _coordinator()
     events: list[str] = []
-    backend = _LedgerBackend(events)
+    backend = _LedgerBackend(events) if state_port is None else state_port
     adapter = _Adapter(events)
     allocator = RuntimeAccountAllocator(adapter)
     ledger = WorkerSpawnLedger(
@@ -362,42 +376,45 @@ def _build_harness(
         authority_digest=_digest("a"),
     )
     teamlead = VerifiedPrincipalV2(
-        principal_id="teamlead-carla",
+        principal_id=teamlead_id,
         role=PrincipalRole.TEAMLEADER,
         authority_digest=_digest("b"),
     )
     decision, offer = _central_selection()
-    requested = ledger.publish_requested(
-        request_id=request_id,
-        requester=requester,
-        work_package_id="b5-3-package",
-        topic_digest=_digest("c"),
-        target_class_id="worker.research",
-        authorized_teamlead=teamlead,
-        resolution_decision_digest=canonical_resolution_decision_digest(decision),
-        resolution_generation=Generation(4),
-        policy_digest=_digest("d"),
-        policy_generation=Generation(9),
-        lifecycle=WorkerLifecycle.INVOCATION,
-        resume_requirement=False,
-        fence_epoch=FenceEpoch(6),
-    )
-    ticket = ledger.claim(
-        requested.request_id,
-        teamlead=teamlead,
-        expected_revision=requested.ledger_revision,
-    )
     evidence = WorkerResolutionEvidenceV2(
         decision=decision,
         offer=offer,
         offer_generation=offer.generation,
         capability_binding_digest=_digest("e"),
-        resolution_generation=ticket.resolution_generation,
-        policy_digest=ticket.policy_digest,
-        policy_generation=ticket.policy_generation,
-        ticket_fence_epoch=ticket.fence_epoch,
+        resolution_generation=Generation(4),
+        policy_digest=_digest("d"),
+        policy_generation=Generation(9),
+        ticket_fence_epoch=FenceEpoch(6),
     )
-    carrier = build_worker_resolution_carrier(ticket, evidence)
+    if claim_assignment is None:
+        requested = ledger.publish_requested(
+            request_id=request_id,
+            requester=requester,
+            work_package_id="b5-3-package",
+            topic_digest=_digest("c"),
+            target_class_id="worker.research",
+            authorized_teamlead=teamlead,
+            resolution_decision_digest=canonical_resolution_decision_digest(decision),
+            resolution_generation=evidence.resolution_generation,
+            policy_digest=evidence.policy_digest,
+            policy_generation=evidence.policy_generation,
+            lifecycle=WorkerLifecycle.INVOCATION,
+            resume_requirement=resume_requirement,
+            fence_epoch=evidence.ticket_fence_epoch,
+        )
+        ticket = ledger.claim(
+            requested.request_id,
+            teamlead=teamlead,
+            expected_revision=requested.ledger_revision,
+        )
+        carrier = build_worker_resolution_carrier(ticket, evidence)
+    else:
+        ticket, carrier = claim_assignment(ledger, teamlead, evidence)
     if registry is None:
         registry = _Registry(events)
     harness_box: list[_Harness] = []
@@ -448,16 +465,18 @@ def _build_harness(
             raise RuntimeError("secret projection error")
         return object()
 
-    def commit_home(projected, projection_receipt, lease_binding):
+    def commit_home(projected, projection_receipt, reservation):
         events.append("home:commit")
         assert projected.phase is SpawnPhase.PROJECTED
         assert projection_receipt is not None
-        assert lease_binding.lease is not None
+        assert reservation._binding_input().lease is not None
+        assert reservation.resolution.ticket_id == projected.ticket_id
         return object()
 
-    def cleanup_home(home_receipt):
+    def cleanup_home(ticket, home_receipt):
         events.append("home:cleanup")
         assert home_receipt is not None
+        assert ticket.phase in (SpawnPhase.PROJECTED, SpawnPhase.HOME_COMMITTED, SpawnPhase.REGISTRY_RESERVED)
         harness_box[0].home_cleanup_calls += 1
         if harness_box[0].home_cleanup_error:
             raise RuntimeError("secret home cleanup error")
@@ -507,6 +526,105 @@ def _build_harness(
 
 def _coordinate_success(harness: _Harness):
     return harness.port.coordinate(harness.ticket, harness.carrier)
+
+
+@pytest.mark.parametrize("scope_changed", [False, True])
+def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_changed):
+    from test_hive_work_dispatcher import (
+        _real_assignment_authority,
+        _task9_dispatcher,
+        _workpackage,
+    )
+    from the_hive.dynamic_worker_start import start_reserved_worker
+    from the_hive.hive.work_dispatcher import HiveWorkDispatcherError, _workpackage_payload
+    from the_hive.worker_resolution_carrier import WorkerResolutionCarrierDenied
+    from the_hive.worker_spawn_ledger import SpawnDenied
+
+    control, dispatcher = _task9_dispatcher(tmp_path)
+    authority, _ = _real_assignment_authority(tmp_path)
+    workpackage = _workpackage()
+    document = control.load_task9()
+    document["workpackages"] = [_workpackage_payload(workpackage)]
+    control.replace_task9(
+        document, expected_revision=document["revision"],
+        now=datetime.now(UTC),
+    )
+
+    def claim(ledger, teamlead, evidence):
+        order = {
+            "dispatcher": dispatcher,
+            "authority": authority,
+            "request_id": "spawn-order-one",
+            "repo_id": "codex-master",
+            "work_package_id": workpackage.workpackage_id,
+            "expected_version": workpackage.version,
+            "teamlead": teamlead,
+            "evidence": evidence,
+            "resume_requirement": False,
+        }
+        with pytest.raises(HiveWorkDispatcherError, match="stale_leadership_workpackage"):
+            ledger.claim_teamlead_assignment(**(order | {"expected_version": 1}))
+        with pytest.raises(HiveWorkDispatcherError, match="worker_workpackage_authority_denied"):
+            ledger.claim_teamlead_assignment(**(order | {"repo_id": "another-repository"}))
+        with pytest.raises(SpawnDenied, match="invalid teamlead authority"):
+            ledger.claim_teamlead_assignment(**(order | {
+                "teamlead": dataclasses.replace(teamlead, role=PrincipalRole.NON_LEADERSHIP),
+            }))
+        with pytest.raises(WorkerResolutionCarrierDenied):
+            ledger.claim_teamlead_assignment(**(order | {
+                "evidence": dataclasses.replace(evidence, offer_generation="stale"),
+            }))
+        assert len(ledger) == 0
+        ticket, carrier = ledger.claim_teamlead_assignment(**order)
+        with pytest.raises(SpawnDenied, match="request replay"):
+            ledger.claim_teamlead_assignment(**order)
+        return ticket, carrier
+
+    harness = _build_harness(
+        teamlead_id=workpackage.owner_teamlead_principal_id, claim_assignment=claim,
+    )
+    assert harness.ticket.work_package_id == workpackage.workpackage_id
+    assert harness.ticket.requester_principal_id == harness.teamlead.principal_id
+    pre_start = _coordinate_success(harness)
+    if scope_changed:
+        updated = dataclasses.replace(workpackage, write_paths=())
+        current = control.load_task9()
+        current["workpackages"] = [_workpackage_payload(updated)]
+        control.replace_task9(
+            current, expected_revision=current["revision"],
+            now=datetime.now(UTC),
+        )
+
+    def prepare(_receipt):
+        harness.ledger.require_current_teamlead_assignment(
+            _current_ticket(harness),
+            dispatcher=dispatcher,
+            authority=authority,
+            repo_id="codex-master",
+            expected_version=workpackage.version,
+            teamlead=harness.teamlead,
+        )
+        return True
+
+    launched = []
+
+    def execute(_receipt, worker):
+        launched.append(worker.principal_id)
+        return True
+
+    result = start_reserved_worker(
+        harness.port, pre_start, prepare=prepare, execute=execute,
+    )
+    if scope_changed:
+        assert result["status"] == "not_started"
+        assert launched == []
+        assert harness.adapter.releases == 1
+        assert harness.home_cleanup_calls == 1
+        assert harness.registry.snapshot.runtime_principals == ()
+    else:
+        assert result["status"] == "started"
+        assert launched == [harness.port.principal_id]
+        assert _current_ticket(harness).phase is SpawnPhase.RUNNING
 
 
 def _current_ticket(harness: _Harness):
@@ -573,6 +691,23 @@ def test_compensate_dynamic_worker_not_started_releases_exact_once_after_failure
         "ledger:compensation:COMPENSATED",
         "ledger:ROLLED_BACK",
     ]
+
+
+def test_compensation_keeps_reservation_when_required_capsule_is_missing() -> None:
+    harness = _build_harness(resume_requirement=True)
+    receipt = _coordinate_success(harness)
+    reserved = harness.registry.snapshot
+
+    outcome = harness.port.compensate_not_started(receipt)
+
+    assert outcome == {"status": "QUARANTINED", "reason": "ROLLBACK_CAPSULE_UNAVAILABLE"}
+    assert harness.registry.snapshot == reserved
+    assert harness.registry.cas_calls == 1
+    assert harness.home_cleanup_calls == 0
+    assert harness.adapter.releases == 0
+    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+    assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
+    assert _journal(harness).compensation_status is CompensationStatusV1.QUARANTINED
 
 
 def test_quarantine_dynamic_worker_unknown_or_started_has_zero_release_cleanup_or_retry() -> (
@@ -642,6 +777,26 @@ def test_b5_port_coordinate_returns_only_bound_prestart_receipt() -> None:
         harness.port.compensate_not_started(forged)
 
 
+def test_granted_worker_requires_the_current_grant_and_registry() -> None:
+    harness = _build_harness()
+    receipt = _coordinate_success(harness)
+    assert harness.port.claim_start(receipt) is None
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied, match="receipt denied"):
+        harness.port.granted_worker(receipt)
+
+    assert harness.port.advance_start(receipt, SpawnPhase.START_GRANTED)
+    (worker,) = harness.registry.snapshot.runtime_principals
+    assert harness.port.granted_worker(receipt) == worker
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied, match="receipt denied"):
+        harness.restart_port().granted_worker(receipt)
+
+    harness.registry.snapshot = dataclasses.replace(
+        harness.registry.snapshot, runtime_principals=(),
+    )
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied, match="registry changed"):
+        harness.port.granted_worker(receipt)
+
+
 def test_only_the_reservation_owner_can_claim_start_once() -> None:
     harness = _build_harness()
     receipt = _coordinate_success(harness)
@@ -651,9 +806,12 @@ def test_only_the_reservation_owner_can_claim_start_once() -> None:
     from the_hive.dynamic_worker_start import start_reserved_worker
 
     def unexpected(_receipt):
-        pytest.fail("start reached preparation or execution after registry drift")
+        pytest.fail("start reached preparation after registry drift")
 
-    assert start_reserved_worker(harness.port, receipt, prepare=unexpected, execute=unexpected) == {
+    def unexpected_launch(_receipt, _worker):
+        pytest.fail("start reached execution after registry drift")
+
+    assert start_reserved_worker(harness.port, receipt, prepare=unexpected, execute=unexpected_launch) == {
         "status": "denied", "reason": "dynamic_worker_start_registry_changed",
     }
     assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
@@ -669,6 +827,260 @@ def test_only_the_reservation_owner_can_claim_start_once() -> None:
     assert harness.port.claim_start(receipt) is None
     assert harness.port.claim_start(receipt) == "replay_denied"
     assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
+
+
+def test_worker_start_uses_only_the_permission_receipt_persisted_for_its_reservation():
+    from the_hive.worker_spawn_ledger_store import _decode_state, _encode_state
+
+    harness = _build_harness()
+    approved = WorkerPermissionReceipt("a" * 64, 413)
+    original = harness.projection_port.project
+
+    def project(ticket, resolution, lease):
+        return harness.module.WorkerStartProjection(ticket, original(ticket, resolution, lease), approved)
+
+    object.__setattr__(harness.projection_port, "project", project)
+    receipt = _coordinate_success(harness)
+    stored = harness.backend.read()
+    (intent,) = _decode_state(_encode_state(stored)).registry_intents
+    assert intent.project_permissions == approved
+    assert intent.ticket_id == _current_ticket(harness).ticket_id
+    assert intent.fence_epoch == _current_ticket(harness).fence_epoch
+
+    other = dataclasses.replace(intent, project_permissions=WorkerPermissionReceipt("b" * 64, 413))
+    harness.backend._state = dataclasses.replace(stored, registry_intents=(other,))
+    assert harness.port.claim_start(receipt) == "registry_changed"
+
+    harness.backend._state = stored
+    assert harness.port.claim_start(receipt) is None
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied, match="receipt denied"):
+        harness.port.granted_project_permissions(receipt)
+    assert harness.port.advance_start(receipt, SpawnPhase.START_GRANTED)
+    assert harness.port.granted_project_permissions(receipt) == approved
+
+    harness.backend._state = dataclasses.replace(harness.backend.read(), registry_intents=(other,))
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied, match="registry changed"):
+        harness.port.granted_project_permissions(receipt)
+
+
+def test_registered_project_permissions_are_applied_only_after_worker_start_grant(tmp_path, monkeypatch):
+    from lifecycle_owner_fixture import create_owner_fixture
+    from the_hive import fleet_worker_project_permissions as permissions
+    from the_hive.dynamic_worker_start import start_reserved_worker
+    from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
+    from the_hive.headless_write_scope import HeadlessWriteScopeStore
+    from the_hive.worker_spawn_ledger import WorkerProjectStartConfirmation
+
+    harness = _build_harness()
+    principal = harness.port.principal_id
+    fixture = create_owner_fixture(tmp_path)
+    owner = fixture.store
+    root = fixture.binding.canonical_source_path
+    artifact_path = root.parent.parent / "artifacts" / "worker-assignment"
+    artifact_path.mkdir(parents=True)
+    registry = fixture.runtime.repositories
+    repository = registry.get(fixture.config.repositories[0]["repo_id"])
+    scope_store = HeadlessWriteScopeStore(tmp_path / "worker-scope")
+    monkeypatch.setattr(permissions, "_LABEL", "user.hive_test_label")
+    for path in (root, *root.iterdir()):
+        os.setxattr(path, permissions._LABEL, b"old-label\0")
+    try:
+        with fixture.bindings(), owner.hold_owner_inputs():
+            attestation = scope_store.create(
+                principal, fixture.attestation.repository_root, root, base_ref=None,
+                managed_worktree_root=root.parent,
+            )
+            owner._record_created_worktree(fixture.binding, attestation)
+            scope = scope_store.bind(
+                principal, attestation.repository_root, ["baseline.txt"],
+                assignment_id="worker-assignment", provider_generation=4,
+            )
+            lease = owner.begin_use(
+                fixture.binding, principal_id=principal, session_id="worker-session",
+                assignment_id=scope.assignment_id, now=1,
+            )
+            with registry.storage_access(
+                repository.repo_id, common_git_identity=repository.common_git_identity.key,
+                expected_generation=registry.storage_generation,
+            ) as access:
+                location = access.location("artifacts", object_id="worker-assignment")
+                with NativeWorkerWorkspace.lease_project_view(owner, lease, scope_store, scope) as (_, workspace):
+                    permissions_receipt = workspace.persist_permissions(location, lease, 10012, "c1,c9")
+                original_projection = harness.projection_port.project
+
+                def project(ticket, resolution, account):
+                    return harness.module.WorkerStartProjection(
+                        ticket, original_projection(ticket, resolution, account), permissions_receipt,
+                    )
+
+                object.__setattr__(harness.projection_port, "project", project)
+                start = _coordinate_success(harness)
+                editable = root / "baseline.txt"
+
+                def view():
+                    return NativeWorkerWorkspace.lease_granted_project_view(
+                        owner, lease, scope_store, scope, coordinator=harness.port,
+                        start=start, location=location, mcs_pair="c1,c9",
+                    )
+
+                with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied), view():
+                    pytest.fail("the project was passed to launch before the start grant")
+                assert os.getxattr(editable, permissions._LABEL) == b"old-label\0"
+
+                def execute_project(grant, worker, approved):
+                    assert grant is start and worker.principal_id == principal and approved == permissions_receipt
+                    with view() as (identity, workspace, raw):
+                        assert (identity.dev, identity.ino) == (lease.binding.device, lease.binding.inode)
+                        assert workspace.source == root
+                        assert len(raw) == approved.size
+                        assert os.getxattr(editable, permissions._LABEL).endswith(b":c1,c9\0")
+                    return WorkerProjectStartConfirmation._issue(
+                        worker.principal_id, worker.lease_binding_reference, approved,
+                    )
+
+                result = start_reserved_worker(
+                    harness.port, start, prepare=lambda _receipt: True,
+                    execute_project=execute_project,
+                )
+                assert result["status"] == "started"
+                assert _current_ticket(harness).phase is SpawnPhase.RUNNING
+    finally:
+        fixture.close()
+
+
+def test_worker_project_projection_rejects_another_ticket_before_home_commit():
+    harness = _build_harness()
+    original = harness.projection_port.project
+
+    def project(ticket, resolution, lease):
+        return harness.module.WorkerStartProjection(
+            dataclasses.replace(ticket), original(ticket, resolution, lease),
+            WorkerPermissionReceipt("a" * 64, 413),
+        )
+
+    object.__setattr__(harness.projection_port, "project", project)
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(harness.ticket, harness.carrier)
+    assert harness.backend.read().registry_intents == ()
+    assert harness.registry.cas_calls == 0
+
+
+@pytest.mark.parametrize(
+    "collision", ("none", "present", "during_stage", "rollback", "rollback_active", "rollback_replaced"),
+)
+def test_worker_home_commit_preserves_existing_homes_and_publishes_only_completed_stage(
+    tmp_path, monkeypatch, collision,
+):
+    from hashlib import sha256
+    from types import SimpleNamespace
+
+    from the_hive import fleet_v1_boot_owner as boot
+    from the_hive.codex_usage_credential_authority import _v1_gpt1_auth_context
+
+    harness = _build_harness()
+    identity = boot.root.BrokerIdentity(
+        harness.port.principal_id, 3, "c1,c9", "slot", 7, "a" * 64, "b" * 64, 4,
+    )
+    target = tmp_path / "the-hive-agent-c1,c9"
+    original = b"existing Home"
+    if collision == "present":
+        target.mkdir()
+        (target / "existing").write_bytes(original)
+    auth_bytes = b"synthetic auth fixture"
+    uid, gid = os.geteuid(), os.getegid()
+    assert uid == gid
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    real_fstat = os.fstat
+    parent_info = real_fstat(parent)
+    monkeypatch.setattr(boot, "_WORKER_HOME_PARENT", str(tmp_path))
+    monkeypatch.setattr(boot, "_STATE_DIRECTORY_BACKING_ID", uid)
+    labels = {}
+
+    def label_key(fd, name):
+        info = real_fstat(fd)
+        return info.st_dev, info.st_ino, name
+
+    monkeypatch.setattr(boot.os, "setxattr", lambda fd, name, data: labels.__setitem__(label_key(fd, name), data))
+    monkeypatch.setattr(boot.os, "getxattr", lambda fd, name: labels[label_key(fd, name)])
+    observed = []
+    filesystem = boot.LocalFleetHomeV2Filesystem()
+
+    def as_root(operation, *args, **kwargs):
+        with monkeypatch.context() as root:
+            root.setattr(boot.os, "geteuid", lambda: 0)
+            root.setattr(boot.os, "getegid", lambda: 0)
+            root.setattr(boot.os, "fstat", lambda fd: (
+                SimpleNamespace(st_uid=0, st_gid=0, st_mode=parent_info.st_mode)
+                if fd == parent else real_fstat(fd)
+            ))
+            return operation(*args, **kwargs)
+
+    def commit(ticket, _projection, reservation):
+        def verify_current():
+            assert harness.ledger.read(ticket.request_id) is ticket
+
+        def stage_auth(home_fd, home):
+            assert not target.exists()
+            observed.append(home)
+            with filesystem.lease_written_file_at(home_fd, "auth.json", auth_bytes, 0o400, uid, gid) as fd:
+                os.setxattr(fd, "security.selinux", _v1_gpt1_auth_context(identity.mcs_pair) + b"\0")
+            if collision == "during_stage":
+                target.mkdir()
+                (target / "existing").write_bytes(original)
+            return boot._StagedV1CanaryAuth(
+                boot.ProfileCredentialBinding("GPT2", "hmac-sha256:" + "a" * 64),
+                home, identity.mcs_pair, sha256(auth_bytes).hexdigest(), "c" * 64,
+            )
+
+        return as_root(
+            boot._commit_worker_home, parent, identity, ticket, reservation,
+            stage_auth=stage_auth, require_current=verify_current,
+        )
+
+    def cleanup(ticket, committed):
+        def verify_current():
+            assert harness.ledger.read(ticket.request_id) is ticket
+            assert harness.adapter.releases == 0
+
+        return as_root(boot._discard_worker_home, parent, ticket, committed, require_current=verify_current)
+
+    object.__setattr__(harness.home_port, "commit", commit)
+    object.__setattr__(harness.home_port, "cleanup", cleanup)
+    monkeypatch.setattr(boot, "worker_service_unit_snapshot", lambda _unit: (
+        ("/system.slice/active", "a" * 32, "loaded") if collision == "rollback_active" else ("", "", "retired")
+    ))
+    try:
+        if collision in ("none", "rollback", "rollback_active", "rollback_replaced"):
+            receipt = _coordinate_success(harness)
+            assert len(observed) == 1
+            assert target.stat().st_ino == observed[0].ino
+            assert (target / "auth.json").read_bytes() == auth_bytes
+            if collision != "none":
+                if collision == "rollback_replaced":
+                    target.rename(tmp_path / "previous")
+                    target.mkdir()
+                    (target / "existing").write_bytes(original)
+                harness.port.compensate_not_started(receipt)
+                if collision == "rollback":
+                    assert not target.exists()
+                    assert _current_ticket(harness).phase is SpawnPhase.ROLLED_BACK
+                    assert harness.adapter.releases == 1
+                else:
+                    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+                    assert harness.adapter.releases == 0
+                    if collision == "rollback_active":
+                        assert (target / "auth.json").read_bytes() == auth_bytes
+                    else:
+                        assert (target / "existing").read_bytes() == original
+                        assert (tmp_path / "previous" / "auth.json").read_bytes() == auth_bytes
+        else:
+            with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+                harness.port.coordinate(harness.ticket, harness.carrier)
+            assert (target / "existing").read_bytes() == original
+            assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+        assert not list(tmp_path.glob(".hive-worker-home-*"))
+    finally:
+        os.close(parent)
 
 
 def test_start_declines_a_changed_worker_registry_binding() -> None:
@@ -1158,9 +1570,9 @@ def test_home_commit_unknown_quarantines_without_cleanup_or_lease_revoke(
     persisted_effects = 0
     original_commit = harness.home_port.commit
 
-    def commit_then_timeout(ticket, projection_receipt, lease_binding):
+    def commit_then_timeout(ticket, projection_receipt, reservation):
         nonlocal persisted_effects
-        original_commit(ticket, projection_receipt, lease_binding)
+        original_commit(ticket, projection_receipt, reservation)
         persisted_effects += 1
         if outcome == "timeout_after_effect":
             raise TimeoutError("opaque home commit outcome")
@@ -1334,12 +1746,25 @@ def test_allocation_scope_is_verified_before_provider_reservation(field, value) 
 
     assert harness.adapter.reservations == 0
     assert harness.registry.cas_calls == 0
-    assert _current_ticket(harness).phase is SpawnPhase.OFFER_VALIDATED
+    assert _current_ticket(harness).phase is SpawnPhase.DENIED
+
+
+def test_provider_without_capacity_denies_offer_without_registry_write(monkeypatch) -> None:
+    harness = _build_harness()
+    monkeypatch.setattr(harness.adapter, "reserve_capability_atomically", lambda *_args: None)
+
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(harness.ticket, harness.carrier)
+
+    assert _current_ticket(harness).phase is SpawnPhase.DENIED
+    assert harness.adapter.releases == 0
+    assert harness.registry.cas_calls == 0
 
 
 @pytest.mark.parametrize(
     ("failure_at", "expected_phase", "release_calls"),
     [
+        ("provider_ack_lost", SpawnPhase.OFFER_VALIDATED, 0),
         ("receipt", SpawnPhase.DENIED, 1),
         ("unconfirmed_release", SpawnPhase.OFFER_VALIDATED, 1),
         ("before_cas", SpawnPhase.DENIED, 1),
@@ -1355,6 +1780,16 @@ def test_lease_setup_failure_releases_only_a_known_unstarted_reservation(
     def reject(*_args, **_kwargs):
         raise ValueError("fixture lease setup failure")
 
+    if failure_at == "provider_ack_lost":
+        reserve = harness.adapter.reserve_capability_atomically
+
+        def reserve_without_acknowledgement(*args):
+            reserve(*args)
+            raise OSError("fixture provider acknowledgement lost")
+
+        monkeypatch.setattr(
+            harness.adapter, "reserve_capability_atomically", reserve_without_acknowledgement
+        )
     if failure_at in {"receipt", "unconfirmed_release"}:
         harness.adapter.release_confirmed = failure_at == "receipt"
         monkeypatch.setattr(RuntimeAccountAllocator, "issue_lease_binding_receipt", reject)

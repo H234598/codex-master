@@ -6,15 +6,16 @@ import os
 import stat
 from contextlib import contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from test_dynamic_worker_coordinator import _build_harness
 from the_hive import fleet_v1_boot_owner, worker_spawn_ledger
-from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
+from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryError, RootFleetV2RegistryStore
 from the_hive.dynamic_worker_start import start_reserved_worker
 from the_hive.fleet_registry import (
     AuthKind,
@@ -93,6 +94,448 @@ def _requested(ticket, request_id):
         phase=SpawnPhase.REQUESTED,
         claimed_by_principal_id=None,
     )
+
+
+@pytest.mark.parametrize(("confirmation", "direct_assignment"), [
+    ("verified", False),
+    ("missing_launcher", False),
+    ("bare_true", False),
+    ("other_receipt", False),
+    pytest.param("verified", True, id="teamlead-assignment"),
+])
+def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_receipt(
+    state_root, confirmation, direct_assignment, monkeypatch, tmp_path,
+):
+    from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+    from the_hive.dynamic_worker_start import start_reserved_worker
+    from the_hive.fleet_home_broker_selection_v2 import require_worker_project_start
+    from the_hive.worker_spawn_ledger import WorkerPermissionReceipt, WorkerProjectStartConfirmation
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+    def prepare(_bound):
+        return True
+
+    if direct_assignment:
+        from test_hive_work_dispatcher import (
+            _real_assignment_authority,
+            _task9_dispatcher,
+            _workpackage,
+        )
+        from the_hive.hive.work_dispatcher import _workpackage_payload
+
+        control, dispatcher = _task9_dispatcher(tmp_path)
+        authority, _ = _real_assignment_authority(tmp_path)
+        package = _workpackage()
+        document = control.load_task9()
+        document["workpackages"] = [_workpackage_payload(package)]
+        control.replace_task9(
+            document, expected_revision=document["revision"],
+            now=datetime.now(UTC),
+        )
+
+        def claim(ledger, teamlead, evidence):
+            return ledger.claim_teamlead_assignment(
+                dispatcher=dispatcher, authority=authority, request_id="project-worker",
+                repo_id="codex-master", work_package_id=package.workpackage_id,
+                expected_version=package.version, teamlead=teamlead, evidence=evidence,
+                resume_requirement=False,
+            )
+
+        harness = _build_harness(
+            state_port=_store(state_root), claim_assignment=claim,
+            teamlead_id=package.owner_teamlead_principal_id,
+        )
+
+        def revalidate_assignment(_bound):
+            harness.ledger.require_current_teamlead_assignment(
+                harness.ledger.read(harness.ticket.request_id),
+                dispatcher=dispatcher, authority=authority, repo_id="codex-master",
+                expected_version=package.version, teamlead=harness.teamlead,
+            )
+            return True
+        prepare = revalidate_assignment
+    else:
+        harness = _durable_harness(state_root)
+    pin = WorkerPermissionReceipt("a" * 64, 413)
+    original = harness.projection_port.project
+
+    def project(ticket, resolution, lease):
+        return harness.module.WorkerStartProjection(ticket, original(ticket, resolution, lease), pin)
+
+    object.__setattr__(harness.projection_port, "project", project)
+    _write_private(state_root / "registry.json", _canonical_bytes(harness.registry.snapshot))
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    original_port = registry.worker_port(harness.port.principal_id)
+
+    def commit(snapshot, *, expected_generation):
+        if snapshot.runtime_principals:
+            (worker,) = snapshot.runtime_principals
+            altered = replace(snapshot, runtime_principals=(replace(worker, enabled=False),))
+            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
+                original_port.compare_and_swap(altered, expected_generation=expected_generation)
+            assert registry.load().generation == expected_generation
+        return original_port.compare_and_swap(snapshot, expected_generation=expected_generation)
+
+    port = replace(harness.restart_port(), registry_port=replace(original_port, compare_and_swap=commit))
+    current = harness.ledger.read(harness.ticket.request_id)
+    receipt = port.coordinate(current, harness.carrier)
+    assert _store(state_root).read().registry_intents[0].project_permissions == pin
+    (reserved_worker,) = registry.load().runtime_principals
+    received = []
+    mounted = []
+
+    def root_readback(candidate_pin):
+        return require_worker_project_start(
+            registry.load(), (state_root / _LEDGER).read_bytes(),
+            reserved_worker.principal_id, candidate_pin,
+        )
+
+    with pytest.raises(ValueError, match="root_worker_project_start_unverified"):
+        root_readback(pin)
+
+    def execute_project(bound, worker, approved):
+        from the_hive import fleet_root_system_bus as root
+
+        assert _store(state_root).read().tickets[0].phase is SpawnPhase.START_GRANTED
+        assert root_readback(approved) == worker
+        with pytest.raises(ValueError, match="root_worker_project_start_unverified"):
+            root_readback(WorkerPermissionReceipt("b" * 64, approved.size))
+        snapshot = registry.load()
+        store = _store(state_root)
+        source = object.__new__(root._RootRegistryAgentStartSource)
+        source._registry = SimpleNamespace(_state=store._state)
+        source._profile = root.ProfileBinding("GPT1", "hmac-sha256:" + "a" * 64)
+        source._selection = root._PreparedRootWorkerSelection(
+            worker, snapshot.generation, approved, source._profile,
+            worker.lease_binding_reference,
+        )
+        selection = root.AgentStartCodexSelection(worker.model, worker.reasoning)
+        source._binding = SimpleNamespace(
+            snapshot_generation=snapshot.generation, logical_principal_id=worker.principal_id,
+            identity=SimpleNamespace(agent_id=worker.principal_id), codex_selection=selection,
+        )
+        with store._state.existing_pinned_locked(_identity(state_root / _LOCK), nonblocking=True):
+            assert source.require_worker_selection(snapshot) == selection
+            source._binding.codex_selection = root.AgentStartCodexSelection("gpt-6.2-sol", "low")
+            with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
+                source.require_worker_selection(snapshot)
+        identity = root.BrokerIdentity(worker.principal_id, 3, "c1,c9", "slot", 7, "a" * 64, "b" * 64, 4)
+        binding = PendingStartBinding(
+            None, snapshot.generation, worker.principal_id, identity,
+            None, "prepared", 0, 0, None, selection,
+        )
+        view = root.DirectoryIdentity(27, 38, stat.S_IFDIR | 0o750)
+        worktree = WorktreeBinding("repo:1:2", state_root, state_root, view.dev, view.ino, 1)
+        use = UseLease(
+            "lease", worktree, worker.principal_id, "worker-session", "assignment",
+            1, 1, _current_process_identity(), None, None, 1,
+        )
+
+        def verify_source(raw, current_use, mcs_pair, expected_receipt, descriptor):
+            assert (raw, current_use, mcs_pair, expected_receipt, descriptor) == (b"bytes", use, "c1,c9", approved, 55)
+            return view
+
+        def publish_mount(runtime, mcs_pair, descriptor, observed, *, writable=False):
+            assert (runtime, mcs_pair, descriptor, observed) == (56, "c1,c9", 55, view)
+            mounted.append(writable)
+
+        monkeypatch.setattr(fleet_v1_boot_owner, "require_prepared_worker_source", verify_source)
+        monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", publish_mount)
+        with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
+            fleet_v1_boot_owner._publish_worker_project_views(
+                56, registry, replace(binding, snapshot_generation=snapshot.generation + 1), use, approved, b"bytes", 55,
+            )
+        assert not mounted
+        if direct_assignment:
+            removed = []
+
+            def rollback(runtime, mcs_pair, observed, *, expected_mount_id):
+                assert (runtime, mcs_pair, observed) == (56, "c1,c9", view)
+                removed.append(expected_mount_id)
+
+            def mount_before_failure(_runtime, _pair, _descriptor, _observed, *, writable=False):
+                if writable:
+                    raise ValueError("root_worker_project_mount_unverified")
+                return source_mount
+
+            monkeypatch.setattr(fleet_v1_boot_owner, "remove_worker_project_mount", rollback)
+            monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", mount_before_failure)
+            for source_mount in (None, 47):
+                with pytest.raises(ValueError, match="root_worker_project_mount_unverified"):
+                    fleet_v1_boot_owner._publish_worker_project_views(
+                        56, registry, binding, use, approved, b"bytes", 55,
+                    )
+                assert removed == ([] if source_mount is None else [47])
+
+            monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", publish_mount)
+        assert fleet_v1_boot_owner._publish_worker_project_views(
+            56, registry, binding, use, approved, b"bytes", 55,
+        ) == view
+        assert mounted == [False, True]
+        received.append((bound, worker, approved))
+        if confirmation == "bare_true":
+            return True
+        if confirmation == "other_receipt":
+            approved = WorkerPermissionReceipt("b" * 64, approved.size)
+        return WorkerProjectStartConfirmation._issue(worker.principal_id, worker.lease_binding_reference, approved)
+
+    def unexpected(*_args):
+        pytest.fail("project Worker reached the Home-only launcher")
+
+    configured = confirmation != "missing_launcher"
+    result = start_reserved_worker(
+        port, receipt, prepare=prepare if configured else unexpected,
+        execute=unexpected, execute_project=execute_project if configured else None,
+    )
+    if confirmation == "verified":
+        assert result["status"] == "started"
+        assert len(received) == 1
+        assert received[0][0] is receipt and received[0][2] == pin
+        assert _store(state_root).read().tickets[0].phase is SpawnPhase.RUNNING
+        with pytest.raises(ValueError, match="root_worker_project_start_unverified"):
+            root_readback(pin)
+        running = registry.load()
+        remove = replace(running, generation=running.generation + 1, runtime_principals=())
+        with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
+            original_port.compare_and_swap(remove, expected_generation=running.generation)
+        assert registry.load() == running
+        if direct_assignment:
+            from the_hive import fleet_root_system_bus as root
+            from the_hive.worktree_lifecycle import WorkerUseCompletion, _WORKER_USE_COMPLETION_SEAL
+
+            info = state_root.stat()
+            use = UseLease(
+                "finished-use", WorktreeBinding("repo:1:2", state_root, state_root, info.st_dev, info.st_ino, 1),
+                reserved_worker.principal_id, "worker-session", harness.ticket.work_package_id,
+                3, 3, _current_process_identity(), None, None, 1,
+            )
+            completion = object.__new__(WorkerUseCompletion)
+            object.__setattr__(completion, "_seal", _WORKER_USE_COMPLETION_SEAL)
+            object.__setattr__(completion, "lease", use)
+            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
+                registry.retire_completed_worker(reserved_worker, completion)
+            foreign = object.__new__(WorkerUseCompletion)
+            object.__setattr__(foreign, "_seal", _WORKER_USE_COMPLETION_SEAL)
+            object.__setattr__(foreign, "lease", replace(use, assignment_id="other"))
+            with pytest.raises(root.RootSystemBusError, match="root_worker_completion_receipt_unverified"):
+                root._record_completed_worker(port, receipt, foreign)
+            append = WorkerSpawnLedger.append_phase
+
+            def lost_acknowledgement(ledger, ticket, phase, **options):
+                result = append(ledger, ticket, phase, **options)
+                if phase is SpawnPhase.DRAINING:
+                    raise SpawnDenied("fixture lost the durable transition acknowledgement")
+                return result
+
+            monkeypatch.setattr(WorkerSpawnLedger, "append_phase", lost_acknowledgement)
+            root._record_completed_worker(port, receipt, completion)
+            assert _store(state_root).read().tickets[0].phase is SpawnPhase.STOPPED
+            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
+                registry.retire_completed_worker(reserved_worker, foreign)
+            registry.retire_completed_worker(reserved_worker, completion)
+            assert registry.load() == remove
+            registry.retire_completed_worker(reserved_worker, completion)
+            assert registry.load() == remove
+    elif not configured:
+        assert result["status"] == "not_started"
+        assert not received
+        assert _store(state_root).read().tickets[0].phase is SpawnPhase.ROLLED_BACK
+        assert not registry.load().runtime_principals
+    else:
+        assert result["status"] == "quarantined"
+        assert len(received) == 1
+        assert _store(state_root).read().tickets[0].phase is SpawnPhase.QUARANTINED
+        assert registry.load().runtime_principals == (reserved_worker,)
+
+
+@pytest.mark.parametrize("drift", (None, "reload", "canary_slot", "other_boot", "other_ticket", "active_unit", "archive"))
+def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_root, monkeypatch, drift):
+    from the_hive import fleet_root_system_bus as root
+    from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+    from the_hive.fleet_control_release_v2 import (
+        WORKER_OPENAI_AGENT_OVERLAY, ControlReleaseV2Error, _WORKER_SYSTEMD_MODES,
+    )
+    from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
+    from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
+    from test_fleet_control_release_v2 import SPEC, UNIT_MEMBERS, _systemd_fixture
+
+    source = b"[Service]\nPrivateNetwork=yes\n"
+    entries = dict(UNIT_MEMBERS) | {WORKER_OPENAI_AGENT_OVERLAY: source}
+    archive = _systemd_fixture(
+        entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_SYSTEMD_MODES)),
+    )
+    release = replace(
+        SPEC, payloads=(*SPEC.payloads[:-1], replace(SPEC.payloads[-1], sha256=sha256(archive).hexdigest())),
+    )
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    state_id, lock_id = registry._state._root_identity, registry._lock_identity
+    _write_private(state_root / _LEDGER, b"test ledger")
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    pair, principal = "c1,c9", "dw-" + "0" * 32
+    identity = root.BrokerIdentity(principal, 3, pair, "slot", 7, "a" * 64, "b" * 64, 4)
+    home_identity = root.DirectoryIdentity(7, 8, stat.S_IFDIR | 0o700)
+    binding = PendingStartBinding(
+        release, 7, principal, identity, home_identity, "prepared", 0, 0, None,
+        root.AgentStartCodexSelection("gpt-6.2-sol", "low"),
+    )
+    auth = root._StagedV1CanaryAuth(
+        root.ProfileCredentialBinding("GPT1", "hmac-sha256:" + "a" * 64),
+        home_identity, pair, "a" * 64, "b" * 64,
+    )
+    worker = SimpleNamespace(ticket_id="ticket:worker", ticket_fence_epoch=4, model="gpt-6.2-sol", reasoning="low")
+    receipt = WorkerPermissionReceipt("d" * 64, 300)
+    descriptor = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
+    mounted = []
+    reloads = []
+    try:
+        committed = fleet_v1_boot_owner._CommittedWorkerHome(
+            "ticket:foreign" if drift == "other_ticket" else worker.ticket_id,
+            FenceEpoch(4),
+            "older-boot" if drift == "other_boot" else boot,
+            LocalFleetHomeV2Filesystem.parent_identity(descriptor),
+            auth,
+        )
+        native_stat = os.stat
+        monkeypatch.setattr(os, "stat", lambda path, *a, **kw: (
+            os.fstat(descriptor) if path == "/proc/1/root" else native_stat(path, *a, **kw)
+        ))
+        monkeypatch.setattr(os, "geteuid", lambda: 0)
+        monkeypatch.setattr(os, "getegid", lambda: 0)
+        monkeypatch.setattr(fleet_v1_boot_owner, "_require_worker_home_parent", lambda fd: None)
+        monkeypatch.setattr(root, "_require_root_prepared_home", lambda *_args: None)
+        monkeypatch.setattr(root, "_read_pid1_unit_boot_id", lambda fd: boot)
+        scope = SimpleNamespace(inputs={
+            "state_root_identity": state_id,
+            "state_lock_identity": lock_id,
+            "identity": {"mcs_pair": pair if drift == "canary_slot" else "c3,c11"},
+        })
+        monkeypatch.setattr(fleet_v1_boot_owner, "read_regular_v1_preparation", lambda *a, **kw: scope)
+        snapshot = SimpleNamespace(generation=7)
+
+        @contextmanager
+        def lock(_self):
+            yield snapshot
+
+        def verify_scope(current, ledger, requested_principal, requested_receipt):
+            assert (current, ledger, requested_principal, requested_receipt) == (snapshot, b"test ledger", principal, receipt)
+            return worker
+
+        monkeypatch.setattr(root.RootFleetV2RegistryStore, "_lease_current_snapshot", lock)
+        monkeypatch.setattr(registry._state, "_read_private_bytes_locked", lambda *a, **kw: b"test ledger")
+        monkeypatch.setattr(fleet_v1_boot_owner, "require_worker_project_start", verify_scope)
+        monkeypatch.setattr(fleet_v1_boot_owner, "worker_service_unit_snapshot", lambda unit: (
+            ("/active", "1" * 32, "loaded") if drift == "active_unit" else ("", "", "retired")
+        ))
+        unit = root.agent_unit_name_for_mcs(pair)
+
+        @contextmanager
+        def parent(root_fd, target, owner):
+            assert (root_fd, target, owner) == (descriptor, f"/etc/systemd/system/{unit}.d", (0, 0))
+            yield descriptor, unit + ".d"
+
+        def publish(root_fd, assets, owner):
+            assert (root_fd, owner) == (descriptor, (0, 0))
+            (asset,) = assets
+            assert asset.target == root._worker_openai_drop_in_path(unit)
+            assert (asset.member.mode, asset.member.data) == (0o644, source)
+            assert asset.selinux_context == b"system_u:object_r:systemd_unit_file_t:s0"
+            mounted.append(asset.target)
+            return (fleet_v1_boot_owner._ControlReleaseHostAssetPin(asset.target, (1, 2), 0o644, sha256(source).hexdigest()),)
+
+        monkeypatch.setattr(fleet_v1_boot_owner, "_lease_parent", parent)
+        monkeypatch.setattr(fleet_v1_boot_owner, "_install_host_asset_projection", publish)
+        monkeypatch.setattr(fleet_v1_boot_owner, "_read_host_asset_pin", lambda _fd, asset, _owner: (
+            fleet_v1_boot_owner._ControlReleaseHostAssetPin(asset.target, (1, 2), 0o644, sha256(source).hexdigest())
+        ))
+        deadline = root.monotonic_ns() + 10_000_000_000
+
+        def systemctl(expires, *arguments):
+            assert expires == deadline
+            if arguments == ("daemon-reload",):
+                reloads.append(unit)
+                return b""
+            assert arguments == ("show", "--value", "--property=NeedDaemonReload", "--", unit)
+            return b"yes\n" if drift == "reload" and not reloads else b"no\n"
+
+        monkeypatch.setattr(fleet_v1_boot_owner, "_systemctl", systemctl)
+        args = (descriptor, descriptor, registry, binding, committed, receipt, archive if drift != "archive" else b"bad")
+        if drift in (None, "reload"):
+            pin, regular = fleet_v1_boot_owner._publish_installed_worker_slot_overlay(*args, deadline_ns=deadline)
+            assert mounted == [pin.target]
+            assert reloads == ([unit] if drift == "reload" else [])
+            assert regular is scope
+        else:
+            error = ControlReleaseV2Error if drift == "archive" else root.RootSystemBusError
+            with pytest.raises(error):
+                fleet_v1_boot_owner._publish_installed_worker_slot_overlay(*args, deadline_ns=deadline)
+            assert not mounted
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit"))
+def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatch, drift):
+    from dataclasses import asdict
+    from the_hive import fleet_root_system_bus as root
+    from test_fleet_control_release_v2 import SPEC
+
+    pair = "c1,c9"
+    unit_name = root.agent_unit_name_for_mcs(pair)
+    overlay_path = root._worker_openai_drop_in_path(unit_name)
+    overlay = root._ControlReleaseHostAssetPin(overlay_path, (7, 9), 0o644, "c" * 64)
+    vendor = root._ControlReleaseHostAssetPin(root._FEDORA_SERVICE_DROP_IN, (7, 8), 0o644, "d" * 64)
+    regular = SimpleNamespace(inputs={"files": [asdict(vendor)]}, release_sha256="e" * 64)
+    manager = object.__new__(root._Pid1BootManager)
+    manager._observer = SimpleNamespace(_host=object(), _runner_units=object())
+    binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair=pair), release=SPEC)
+    home = SimpleNamespace(boot_id="01234567-89ab-cdef-0123-456789abcdef")
+    receipt = worker_spawn_ledger.WorkerPermissionReceipt("f" * 64, 300)
+    lease, registry = object(), object()
+    events = []
+    def publish_overlay(*args, **kwargs):
+        assert args == (7, 8, registry, binding, home, receipt, b"archive")
+        events.append("drop-in")
+        return overlay, regular
+
+    def unit_state(service, deadline):
+        assert service.name == unit_name and service.drop_ins == (vendor.target, overlay_path)
+        events.append("manager")
+        if drift == "active_unit":
+            return root._BootUnitState("active", "running", "a" * 32, False, "")
+        return root._BootUnitState("inactive", "dead", "", False, "")
+
+    view = SimpleNamespace(
+        boot_id=home.boot_id, file_identities=((7, 1), vendor.identity, (7, 10) if drift else overlay.identity),
+    )
+    project = root.DirectoryIdentity(7, 2, stat.S_IFDIR | 0o750)
+
+    def verify_view(**values):
+        assert values["expected_manifest_sha256"] == regular.release_sha256
+        assert values["systemd_units_payload"] == b"archive"
+        assert values["observed_drop_in_paths"] == (vendor.target, overlay.target)
+        assert values["approved_host_drop_ins"] == tuple(
+            root._Pid1UnitFileSpec(pin.target, pin.mode, pin.sha256, "host") for pin in (vendor, overlay)
+        )
+        events.append("view")
+        return view
+
+    def publish_project(*args):
+        assert args == (9, registry, binding, lease, receipt, b"permission plan", 10)
+        events.append("project")
+        return project
+
+    monkeypatch.setattr(fleet_v1_boot_owner, "_publish_installed_worker_slot_overlay", publish_overlay)
+    monkeypatch.setattr(root._Pid1BootManager, "unit_state", lambda _self, *args: unit_state(*args))
+    monkeypatch.setattr(root, "_qualify_pid1_unit_view", verify_view)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_publish_worker_project_views", publish_project)
+    args = (7, 8, 9, registry, manager, binding, home, lease, receipt, b"permission plan", 10, b"archive")
+    if drift is None:
+        assert fleet_v1_boot_owner.prepare_installed_worker_start(*args, deadline_ns=100) == (view, project)
+        assert events == ["drop-in", "manager", "view", "project"]
+    else:
+        with pytest.raises(root.RootSystemBusError, match="root_worker_unit_scope_unverified"):
+            fleet_v1_boot_owner.prepare_installed_worker_start(*args, deadline_ns=100)
+        assert events == (["drop-in", "manager"] if drift == "active_unit" else ["drop-in", "manager", "view"])
 
 
 def test_durable_store_runs_b5_and_confirmed_quarantine_with_exact_tickets(state_root):
@@ -544,6 +987,7 @@ def test_durable_worker_registry_recovers_lost_acks_across_pool_updates(state_ro
         "expired_lease",
         "revoked_during_grant",
         "prepare_denied",
+        "launch_unconfirmed",
     ],
 )
 def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
@@ -590,6 +1034,20 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
                 )
 
         assert verify_regular_pool(reserved) == reserved
+        ledger = _store(state_root).read()
+        (reserved_ticket,) = ledger.tickets
+        stale_lease = _lease_binding_reference_from_document("sha256:" + "b" * 64)
+        assert stale_lease != worker.lease_binding_reference
+        mismatched_ledger = replace(
+            ledger, tickets=(replace(reserved_ticket, lease_binding_reference=stale_lease),),
+            used_lease_binding_references=(stale_lease,),
+        )
+        with pytest.raises(ValueError):
+            fleet_v1_boot_owner._regular_pool_base_bytes(
+                _canonical_bytes(reserved), selected_sha256,
+                lambda: FleetSnapshot(1, original.generation - 1, (), ()),
+                lambda: _encode_state(mismatched_ledger),
+            )
         unselected_account = FleetAccountV2(
             "new-account",
             "New account",
@@ -615,10 +1073,14 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
 
     calls = []
 
-    def execute(bound):
+    def execute(bound, granted_worker):
         assert bound is receipt
-        assert observer.read(ticket.request_id).phase is SpawnPhase.START_GRANTED
+        granted_ticket = observer.read(ticket.request_id)
+        assert granted_ticket.phase is SpawnPhase.START_GRANTED
+        assert granted_worker == worker
+        assert granted_worker.lease_binding_reference == granted_ticket.lease_binding_reference
         calls.append("start")
+        return grant_outcome != "launch_unconfirmed"
 
     if grant_outcome == "store_error_before_write":
         replace_private_bytes = harness.backend._state.replace_private_bytes
@@ -673,7 +1135,7 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     def unexpected_prepare(_bound):
         pytest.fail("the same receipt entered preparation twice")
 
-    def unexpected_start(_bound):
+    def unexpected_start(_bound, _worker):
         pytest.fail("the same receipt entered native execution twice")
 
     def replay():
@@ -710,7 +1172,9 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     elif grant_outcome != "confirmed":
         assert outcome["status"] == "quarantined"
         assert observer.read(ticket.request_id).phase is SpawnPhase.QUARANTINED
-        assert calls == []
+        assert calls == (["start"] if grant_outcome == "launch_unconfirmed" else [])
+        if grant_outcome == "launch_unconfirmed":
+            assert outcome["reason"] == "dynamic_worker_a3_outcome_unknown"
     else:
         assert outcome["status"] == "started"
         assert observer.read(ticket.request_id).phase is SpawnPhase.RUNNING

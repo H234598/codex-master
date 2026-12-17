@@ -16,6 +16,7 @@ import sys
 from threading import Event
 from time import monotonic_ns
 
+from the_hive.fleet_home_broker_protocol import worker_openai_relay_unit_names
 from the_hive.fleet_openai_canary_proxy import (
     CanaryProxyError,
     _socket_network_namespace_cookie,
@@ -31,6 +32,7 @@ _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
 _INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
+_WORKER = re.compile(r"dw-[0-9a-f]{32}", re.ASCII)
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
@@ -112,7 +114,7 @@ def restrict_relay_to_tls_port() -> None:
 
 @dataclass(frozen=True, slots=True)
 class OpenAICanaryRelayBinding:
-    """The fixed v1/GPT1 scope from the qualified Root launch owner."""
+    """The OpenAI network scope published by the qualified Root launch owner."""
 
     activation_id: str
     boot_id: str
@@ -120,6 +122,8 @@ class OpenAICanaryRelayBinding:
     agent_namespace_cookie: int
     deadline_ns: int
     managed: bool = False
+    worker_principal_id: str | None = None
+    worker_mcs_pair: str | None = None
 
 
 def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> bytes:
@@ -141,15 +145,29 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
     ):
         raise CanaryProxyError("relay_binding_invalid")
     document = {
-        "schema_version": 2 if binding.managed else 1,
-        "agent": "v1",
-        "profile": "GPT1",
         "activation_id": binding.activation_id,
         "boot_id": binding.boot_id,
         "release_manifest_sha256": binding.release_manifest_sha256,
         "agent_namespace_cookie": binding.agent_namespace_cookie,
         "deadline_ns": binding.deadline_ns,
     }
+    if binding.worker_mcs_pair is None and binding.worker_principal_id is None:
+        document.update(schema_version=2 if binding.managed else 1, agent="v1", profile="GPT1")
+    else:
+        if (
+            not binding.managed
+            or type(binding.worker_principal_id) is not str
+            or _WORKER.fullmatch(binding.worker_principal_id) is None
+            or type(binding.worker_mcs_pair) is not str
+        ):
+            raise CanaryProxyError("relay_binding_invalid")
+        try:
+            worker_openai_relay_unit_names(binding.worker_mcs_pair)
+        except ValueError:
+            raise CanaryProxyError("relay_binding_invalid") from None
+        document.update(
+            schema_version=3, agent=binding.worker_principal_id, mcs_pair=binding.worker_mcs_pair,
+        )
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
@@ -206,7 +224,9 @@ def _read_systemd_binding(*, unit: str = _UNIT, name: str = _CREDENTIAL) -> byte
                 return raw
 
 
-def _decode_binding(raw: bytes, release_sha256: str) -> OpenAICanaryRelayBinding:
+def _decode_binding(
+    raw: bytes, release_sha256: str, *, worker_mcs_pair: str | None = None,
+) -> OpenAICanaryRelayBinding:
     try:
         document = json.loads(raw.decode("ascii"))
         binding = OpenAICanaryRelayBinding(
@@ -215,7 +235,9 @@ def _decode_binding(raw: bytes, release_sha256: str) -> OpenAICanaryRelayBinding
             release_manifest_sha256=document["release_manifest_sha256"],
             agent_namespace_cookie=document["agent_namespace_cookie"],
             deadline_ns=document["deadline_ns"],
-            managed=document["schema_version"] == 2,
+            managed=document["schema_version"] in (2, 3),
+            worker_principal_id=document["agent"] if document["schema_version"] == 3 else None,
+            worker_mcs_pair=document["mcs_pair"] if document["schema_version"] == 3 else None,
         )
         if raw != encode_openai_canary_relay_binding(binding):
             raise ValueError
@@ -224,6 +246,7 @@ def _decode_binding(raw: bytes, release_sha256: str) -> OpenAICanaryRelayBinding
     if (
         binding.boot_id + "\n" != _BOOT_ID_PATH.read_text(encoding="ascii")
         or binding.release_manifest_sha256 != release_sha256
+        or binding.worker_mcs_pair != worker_mcs_pair
         or binding.deadline_ns <= monotonic_ns()
     ):
         raise CanaryProxyError("relay_binding_out_of_scope")
@@ -269,7 +292,7 @@ def _stop_signal(signum: signal.Signals, handler) -> Iterator[None]:
         signal.signal(signum, previous)
 
 
-def main(release_sha256: str) -> int:
+def main(release_sha256: str, *, worker_mcs_pair: str | None = None) -> int:
     """Enter only through the installed wrapper with its verified release."""
     cancelled = Event()
     stop_requested = False
@@ -285,7 +308,13 @@ def main(release_sha256: str) -> int:
 
     try:
         with _stop_signal(signal.SIGTERM, stop), _stop_signal(signal.SIGINT, stop):
-            binding = _decode_binding(_read_systemd_binding(), release_sha256)
+            raw = (
+                _read_systemd_binding() if worker_mcs_pair is None
+                else _read_systemd_binding(unit=worker_openai_relay_unit_names(worker_mcs_pair)[2])
+            )
+            binding = _decode_binding(
+                raw, release_sha256, worker_mcs_pair=worker_mcs_pair,
+            )
             restrict_relay_to_tls_port()
             serve_activated_openai_canary_attempt(
                 expected_agent_namespace_cookie=binding.agent_namespace_cookie,
@@ -296,5 +325,6 @@ def main(release_sha256: str) -> int:
             )
         return 0
     except (OSError, RuntimeError, ValueError):
-        sys.stderr.write("the-hive v1 OpenAI relay unavailable\n")
+        role = "v1" if worker_mcs_pair is None else "Worker"
+        sys.stderr.write(f"the-hive {role} OpenAI relay unavailable\n")
         return 78

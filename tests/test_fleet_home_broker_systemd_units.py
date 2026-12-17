@@ -27,6 +27,34 @@ def _parse_unit(path: Path) -> dict[str, dict[str, list[str]]]:
     return sections
 
 
+def test_worker_relay_templates_keep_the_network_and_credentials_per_slot():
+    root = REPO_ROOT / "systemd/v2"
+    listener = "the-hive-worker-openai-relay@%i.socket"
+    relay = "the-hive-worker-openai-relay@%i.service"
+    socket_unit = _parse_unit(root / "system/the-hive-worker-openai-relay@.socket")
+    namespace = _parse_unit(root / "system/the-hive-worker-openai-namespace@.service")
+    relay_unit = _parse_unit(root / "system/the-hive-worker-openai-relay@.service")
+    agent = _parse_unit(root / "openai-worker/agent.conf")
+
+    assert socket_unit["Socket"]["ListenStream"] == ["127.0.0.1:39777"]
+    assert socket_unit["Socket"]["Service"] == [relay]
+    assert socket_unit["Socket"]["PrivateNetwork"] == ["yes"]
+    assert namespace["Unit"]["JoinsNamespaceOf"] == [listener]
+    assert relay_unit["Service"]["Sockets"] == [listener]
+    assert relay_unit["Service"]["LoadCredential"] == [
+        "v1-openai-binding:/run/the-hive-home-broker/worker-openai-relay-%I.json",
+    ]
+    assert relay_unit["Service"]["ExecStart"] == [
+        "/usr/libexec/the-hive-v1-openai-relay --worker-slot %I",
+    ]
+    assert agent["Unit"]["JoinsNamespaceOf"] == [listener]
+    assert agent["Service"]["LoadCredential"][0] == (
+        "v1-agent-start:/run/the-hive-home-broker/worker-agent-start-%I.json"
+    )
+    assert agent["Service"]["IPAddressDeny"] == ["any"]
+    assert agent["Service"]["IPAddressAllow"] == ["127.0.0.1/32"]
+
+
 def test_broker_socket_unit_has_the_bound_release_contract():
     unit = _parse_unit(SOCKET_UNIT)
 
@@ -266,6 +294,9 @@ def test_v2_dynamic_agent_uses_mcs_bound_home_and_has_no_network_or_activation_g
         "BindReadOnlyPaths": [
             "-/run/the-hive-home-broker/review-view-%I:/run/the-hive-review-project:norbind",
         ],
+        "BindPaths": [
+            "-/run/the-hive-home-broker/worker-view-%I:/run/the-hive-worker-project:norbind",
+        ],
     }
 
 
@@ -290,8 +321,20 @@ def test_v2_offline_systemd_loads_one_listener_and_expands_the_agent_mcs(tmp_pat
 
     units = tmp_path / "etc/systemd/system"
     units.mkdir(parents=True)
-    for name in (SOCKET_UNIT.name, BROKER_UNIT.name, AGENT_UNIT.name):
+    worker_templates = (
+        "the-hive-worker-openai-relay@.socket",
+        "the-hive-worker-openai-relay@.service",
+        "the-hive-worker-openai-namespace@.service",
+    )
+    for name in (SOCKET_UNIT.name, BROKER_UNIT.name, AGENT_UNIT.name, *worker_templates):
         shutil.copyfile(V2_UNITS / name, units / name)
+    worker = r"the-hive-agent@c2\x2cc10.service"
+    worker_overlays = units / f"{worker}.d"
+    worker_overlays.mkdir()
+    shutil.copyfile(
+        REPO_ROOT / "systemd/v2/openai-worker/agent.conf",
+        worker_overlays / "50-the-hive-worker-openai.conf",
+    )
     for unit in (
         "sysinit.target",
         "basic.target",
@@ -307,7 +350,7 @@ def test_v2_offline_systemd_loads_one_listener_and_expands_the_agent_mcs(tmp_pat
     libexec = tmp_path / "usr/libexec"
     libexec.mkdir(parents=True)
     # verify only checks that the fixed paths are executable in this fixture.
-    for executable in ("the-hive-home-broker", "the-hive-agent-launcher"):
+    for executable in ("the-hive-home-broker", "the-hive-agent-launcher", "the-hive-v1-openai-relay"):
         path = libexec / executable
         path.touch()
         path.chmod(0o755)
@@ -323,6 +366,8 @@ def test_v2_offline_systemd_loads_one_listener_and_expands_the_agent_mcs(tmp_pat
             str(units / SOCKET_UNIT.name),
             str(units / BROKER_UNIT.name),
             str(units / r"the-hive-agent@c1\x2cc9.service"),
+            str(units / worker),
+            *(str(units / unit.replace("@.", r"@c2\x2cc10.")) for unit in worker_templates),
         ],
         env={
             **os.environ,
@@ -342,9 +387,12 @@ def test_v2_offline_systemd_loads_one_listener_and_expands_the_agent_mcs(tmp_pat
     assert [line for line in loaded if line.startswith("ListenSequentialPacket:")] == [
         "ListenSequentialPacket: /run/the-hive-home-broker/broker.sock"
     ]
-    assert [line for line in loaded if line.startswith("FileDescriptorName:")] == [
-        "FileDescriptorName: the-hive-home-broker.socket"
-    ]
+    assert {
+        line for line in loaded if line.startswith("FileDescriptorName:")
+    } == {
+        "FileDescriptorName: the-hive-home-broker.socket",
+        "FileDescriptorName: the-hive-v1-openai-relay.socket",
+    }
     assert any(
         line.startswith("AssertPathIsDirectory: /run/the-hive-home-broker ")
         for line in loaded
@@ -357,6 +405,17 @@ def test_v2_offline_systemd_loads_one_listener_and_expands_the_agent_mcs(tmp_pat
         "ReadWritePaths: /run/the-hive-home-broker",
         "StateDirectory: the-hive-agent-c1,c9",
         "SELinuxContext: system_u:system_r:the_hive_agent_t:s0:c1,c9",
+        "StateDirectory: the-hive-agent-c2,c10",
+        "SELinuxContext: system_u:system_r:the_hive_agent_t:s0:c2,c10",
+    }.issubset(loaded)
+    assert any(
+        line.startswith("DropIn Path: ")
+        and line.endswith("/50-the-hive-worker-openai.conf")
+        for line in loaded
+    )
+    assert {
+        "Command Line: /usr/libexec/the-hive-v1-openai-relay --worker-slot c2,c10",
+        "IPAddressAllow: 127.0.0.1/32",
     }.issubset(loaded)
 
 

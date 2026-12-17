@@ -420,8 +420,7 @@ UNIT_MEMBERS = (
 )
 
 
-def _systemd_fixture(change=None):
-    entries = UNIT_MEMBERS
+def _systemd_fixture(change=None, *, entries=UNIT_MEMBERS):
     if change == "order":
         entries = entries[::-1]
     elif change == "extra_path":
@@ -818,7 +817,9 @@ def test_host_asset_recovery_preserves_replaced_identical_inode_and_other_files(
             os.close(root_fd)
 
 
-@pytest.mark.parametrize("blocked", [None, "active", "still_loaded", "job", "instance"])
+@pytest.mark.parametrize(
+    "blocked", [None, "active", "still_loaded", "job", "instance", "worker_active", "worker_job"],
+)
 def test_host_asset_install_checks_effective_systemd_masks_and_job_set(
     monkeypatch, blocked
 ):
@@ -834,8 +835,14 @@ def test_host_asset_install_checks_effective_systemd_masks_and_job_set(
             return b"the-hive-home-broker.socket masked active listening Broker Socket\n"
         if operation == "list-units" and blocked == "still_loaded":
             return b"the-hive-agent@other.service loaded inactive dead Previously loaded\n"
+        if operation == "list-units" and blocked == "worker_active":
+            assert "the-hive-worker-openai-relay@*.socket" in args
+            return rb"the-hive-worker-openai-relay@c1\x2cc9.socket loaded active listening Worker" + b"\n"
         if operation == "list-jobs" and blocked == "job":
             return b"42 the-hive-home-broker.socket start waiting\n"
+        if operation == "list-jobs" and blocked == "worker_job":
+            assert "the-hive-worker-openai-relay@*.service" in args
+            return rb"42 the-hive-worker-openai-relay@c1\x2cc9.service start waiting" + b"\n"
         if operation == "list-unit-files" and blocked == "instance":
             return b"the-hive-agent@c1.service enabled enabled\n"
         return b""

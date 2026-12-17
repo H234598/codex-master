@@ -13,6 +13,7 @@ import errno
 from hashlib import sha256
 import json
 import os
+from pathlib import Path, PurePosixPath
 import re
 import select
 import socket
@@ -24,8 +25,12 @@ from contextlib import ExitStack
 from typing import Any
 from threading import RLock
 
+from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError, LocalFleetHomeV2Filesystem
+
 _UNCLAIMED: set[NativeOriginal] = set()
 _UNCLAIMED_LOCK = RLock()
+NATIVE_WRITE_PERMISSION_PROFILE = "hive-assignment"
+NATIVE_WRITE_PERMISSION_BASE = ":read-only"
 
 
 class NativeBindingError(RuntimeError):
@@ -54,11 +59,75 @@ def encode_native_frame(message: dict[str, Any]) -> bytes:
     return raw
 
 
+def resolve_native_write_roots(
+    cwd: Path, declared_paths: tuple[str, ...], *,
+    project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
+    require_same_mount: bool = False,
+    expected_label: bytes | None = None,
+) -> tuple[tuple[str, int, int, str], ...]:
+    """Resolve exact write roots relative to one opened, verified worktree.
+
+    A non-recursive Worker bind requires all components to stay on its mount.
+    """
+    if not declared_paths:
+        raise NativeBindingError("native_assignment_filesystem_scope_missing")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    roots: list[tuple[str, int, int, str]] = []
+    try:
+        fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
+        try:
+            base = os.fstat(fd)
+            if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
+                raise NativeBindingError("native_assignment_worktree_changed")
+            mount_id = LocalFleetHomeV2Filesystem.mount_id
+            project_mount = mount_id(fd) if require_same_mount else None
+            for raw in declared_paths:
+                relative = PurePosixPath(raw)
+                path = cwd / relative
+                if (
+                    not raw or not raw.isprintable() or relative.is_absolute()
+                    or ".." in relative.parts or relative.as_posix() != raw
+                    or any(character in str(path) for character in "*?[]")
+                ):
+                    raise NativeBindingError("native_assignment_filesystem_path_invalid")
+                current = os.dup(fd)
+                try:
+                    for index, part in enumerate(relative.parts):
+                        component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
+                        child = os.open(part, component_flags, dir_fd=current)
+                        os.close(current)
+                        current = child
+                        if project_mount is not None and mount_id(current) != project_mount:
+                            raise NativeBindingError("native_assignment_filesystem_mount_boundary")
+                    opened = os.fstat(current)
+                    if stat.S_ISDIR(opened.st_mode):
+                        kind = "directory"
+                    elif stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
+                        kind = "file"
+                    else:
+                        raise NativeBindingError("native_assignment_filesystem_target_type")
+                    if (
+                        expected_label is not None
+                        and os.getxattr(f"/proc/self/fd/{current}", "security.selinux").rstrip(b"\0") != expected_label
+                    ):
+                        raise NativeBindingError("native_assignment_filesystem_label_mismatch")
+                    roots.append((str(path), opened.st_dev, opened.st_ino, kind))
+                finally:
+                    os.close(current)
+        finally:
+            os.close(fd)
+    except FleetHomeV2CutoverError as exc:
+        raise NativeBindingError("native_assignment_filesystem_mount_unavailable") from exc
+    except OSError as exc:
+        if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
+            raise NativeBindingError("native_assignment_filesystem_directory_required") from exc
+        raise NativeBindingError("native_assignment_filesystem_path_unavailable") from exc
+    return tuple(dict.fromkeys(roots))
+
+
 def native_write_roots_payload(
     roots: tuple[tuple[str, int, int, str], ...],
 ) -> list[dict[str, str | int]]:
-    from pathlib import PurePosixPath
-
     if type(roots) is not tuple or not 1 <= len(roots) <= 256:
         raise NativeBindingError("native_write_root_binding")
     seen: set[str] = set()
@@ -82,6 +151,11 @@ def native_write_roots_payload(
     if len(json.dumps(result, separators=(",", ":"), allow_nan=False).encode()) > 60_000:
         raise NativeBindingError("native_write_root_binding")
     return result
+
+
+def native_write_filesystem(roots: tuple[tuple[str, int, int, str], ...]) -> dict[str, str]:
+    """Translate the same checked roots for the CLI and the native app-server."""
+    return {str(entry["path"]): "write" for entry in native_write_roots_payload(roots)}
 
 
 def native_original_hello_reply(

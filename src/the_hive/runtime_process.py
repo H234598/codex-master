@@ -178,6 +178,33 @@ class G5ScopeIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkerServiceScopeIdentity:
+    unit_name: str
+    control_group: str
+    invocation_id: str
+    device: int
+    inode: int
+    boot_id: str
+
+    def __post_init__(self) -> None:
+        from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
+
+        match = re.fullmatch(r"the-hive-agent@(c[0-9]+)\\x2c(c[0-9]+)\.service", self.unit_name)
+        if (
+            match is None
+            or agent_unit_name_for_mcs(",".join(match.groups())) != self.unit_name
+            or self.control_group != f"/system.slice/{self.unit_name}"
+            or not re.fullmatch(r"[0-9a-f]{32}", self.invocation_id)
+            or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", self.boot_id)
+            or type(self.device) is not int
+            or self.device < 0
+            or type(self.inode) is not int
+            or self.inode <= 0
+        ):
+            raise BoundedProcessError("command_group_unavailable")
+
+
+@dataclass(frozen=True, slots=True)
 class _NativeSpawnHelper:
     library: object
     spawn: object
@@ -840,11 +867,11 @@ def _manager_runtime_limit(deadline: float, cleanup_seconds: float) -> str:
 
 
 def _systemctl(
-    arguments: Sequence[str], *, environment: dict[str, str], deadline: float
+    arguments: Sequence[str], *, environment: dict[str, str], deadline: float, system: bool = False,
 ) -> bytes:
     try:
         completed = subprocess.run(
-            [_SYSTEMCTL, "--user", *arguments],
+            [_SYSTEMCTL, "--system" if system else "--user", *arguments],
             check=False,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -1113,13 +1140,23 @@ def _open_cgroup_directory(cgroup: Path) -> tuple[int, tuple[int, int]]:
 def _g5_unit_snapshot(unit_name: str) -> tuple[str, str, str]:
     if not re.fullmatch(r"the-hive-resource-[0-9a-f]{32}\.scope", unit_name):
         raise BoundedProcessError("command_group_unavailable")
+    return _tracked_unit_snapshot(unit_name, _systemctl)
+
+
+def _tracked_unit_snapshot(unit_name: str, systemctl: Callable[..., bytes]) -> tuple[str, str, str]:
+    return _scope_snapshot(
+        unit_name, _manager_unit_properties(unit_name, systemctl, ("ControlGroup", "InvocationID", "LoadState")),
+    )
+
+
+def _manager_unit_properties(
+    unit_name: str, systemctl: Callable[..., bytes], properties: tuple[str, ...],
+) -> dict[str, str]:
     environment = minimal_environment(home=Path.home())
-    output = _systemctl(
+    output = systemctl(
         (
             "show",
-            "--property=ControlGroup",
-            "--property=InvocationID",
-            "--property=LoadState",
+            *(f"--property={key}" for key in properties),
             unit_name,
         ),
         environment=environment,
@@ -1135,8 +1172,12 @@ def _g5_unit_snapshot(unit_name: str) -> tuple[str, str, str]:
         if not separator or key in values:
             raise BoundedProcessError("command_group_unavailable")
         values[key] = value
-    if set(values) != {"ControlGroup", "InvocationID", "LoadState"}:
+    if set(values) != set(properties):
         raise BoundedProcessError("command_group_unavailable")
+    return values
+
+
+def _scope_snapshot(unit_name: str, values: Mapping[str, str]) -> tuple[str, str, str]:
     if values["LoadState"] == "not-found":
         if values["ControlGroup"] or values["InvocationID"]:
             raise BoundedProcessError("command_group_unavailable")
@@ -1212,10 +1253,45 @@ def g5_scope_is_empty(identity: G5ScopeIdentity) -> bool:
 
     if type(identity) is not G5ScopeIdentity:
         return False
+    return _tracked_scope_is_empty(identity, _g5_unit_snapshot)
+
+
+def worker_service_unit_snapshot(unit_name: str) -> tuple[str, str, str]:
+    values = _manager_unit_properties(
+        unit_name,
+        lambda *args, **kwargs: _systemctl(*args, system=True, **kwargs),
+        ("ControlGroup", "InvocationID", "LoadState", "ActiveState", "MainPID", "Job"),
+    )
+    if (
+        values["LoadState"] == "loaded"
+        and values["ActiveState"] in ("inactive", "failed")
+        and values["MainPID"] == "0"
+        and not values["Job"]
+        and not values["ControlGroup"]
+        and not values["InvocationID"]
+    ):
+        return "", "", "retired"
+    return _scope_snapshot(unit_name, values)
+
+
+def worker_service_scope_is_empty(identity: WorkerServiceScopeIdentity) -> bool:
+    if type(identity) is not WorkerServiceScopeIdentity:
+        return False
+    try:
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    except (OSError, UnicodeError):
+        return False
+    return boot == identity.boot_id and _tracked_scope_is_empty(identity, worker_service_unit_snapshot)
+
+
+def _tracked_scope_is_empty(
+    identity: G5ScopeIdentity | WorkerServiceScopeIdentity,
+    snapshot: Callable[[str], tuple[str, str, str]],
+) -> bool:
     path = _CGROUP_ROOT / identity.control_group.lstrip("/")
     try:
-        control_group, invocation_id, load_state = _g5_unit_snapshot(identity.unit_name)
-        if load_state == "not-found":
+        control_group, invocation_id, load_state = snapshot(identity.unit_name)
+        if load_state in ("not-found", "retired"):
             try:
                 path.lstat()
             except FileNotFoundError:
@@ -1235,7 +1311,7 @@ def g5_scope_is_empty(identity: G5ScopeIdentity) -> bool:
                 return False
             # The manager may collect this exact empty scope between its
             # snapshot and our cgroup open. Reject any replacement invocation.
-            if _g5_unit_snapshot(identity.unit_name) != ("", "", "not-found"):
+            if snapshot(identity.unit_name) not in (("", "", "not-found"), ("", "", "retired")):
                 return False
             try:
                 path.lstat()

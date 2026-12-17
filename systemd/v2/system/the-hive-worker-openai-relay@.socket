@@ -1,0 +1,12 @@
+[Unit]
+Description=The Hive private Worker OpenAI relay socket %I
+BindsTo=the-hive-home-broker.service
+After=the-hive-home-broker.service
+
+[Socket]
+ListenStream=127.0.0.1:39777
+PrivateNetwork=yes
+Backlog=2
+FileDescriptorName=the-hive-v1-openai-relay.socket
+Service=the-hive-worker-openai-relay@%i.service
+Accept=no

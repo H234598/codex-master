@@ -7,13 +7,16 @@ from datetime import datetime
 from enum import Enum
 import re
 
-from .agent_resolver import REASONING_RANK
+from .agent_resolver import REASONING_RANK, ResolutionDecision, canonical_worker_lifecycle
 from .fleet_home_broker_protocol import (
+    AgentStartCodexSelection,
     BindingExpectation,
     BrokerCheckpoint,
     BrokerReply,
     BrokerResultCode,
     HomeAttestation,
+    _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
+    validate_agent_start_codex_selection,
     validate_chpb_message,
 )
 from .fleet_registry import (
@@ -315,6 +318,71 @@ def rank_registered_teamleads(
         ranked.append((quota.weekly_remaining, plan))
     ranked.sort(key=lambda entry: (-entry[0], entry[1].principal.principal_id))
     return tuple(plan for _, plan in ranked)
+
+
+def rank_worker_account_profiles(
+    snapshot: FleetSnapshotV2,
+    evidence: UsageEvidenceV2,
+    profiles: tuple[tuple[str, ProfileBinding], ...],
+    decision: ResolutionDecision,
+    *,
+    principal_id: str,
+    now: datetime,
+) -> tuple[tuple[str, ProfileBinding], ...]:
+    """Rank the qualified accounts able to run this exact Worker selection."""
+    if (
+        type(principal_id) is not str
+        or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(principal_id) is None
+        or type(decision) is not ResolutionDecision
+    ):
+        return ()
+    try:
+        selected = validate_agent_start_codex_selection(
+            AgentStartCodexSelection(decision.model, decision.reasoning), principal_id=principal_id,
+        )
+        lifecycle = canonical_worker_lifecycle(decision.lifecycle)
+    except ValueError:
+        return ()
+    family = selected.model.rsplit("-", 1)[-1]
+    effort = REASONING_RANK[selected.reasoning]
+    if (
+        len({account for account, _ in profiles}) != len(profiles)
+        or len({binding.profile_id for _, binding in profiles}) != len(profiles)
+        or len({binding.credential_binding_id for _, binding in profiles}) != len(profiles)
+    ):
+        return ()
+    ranked = []
+    for account_id, profile in profiles:
+        try:
+            profile = _valid_profile_binding(profile)
+            account = _eligible_account(_account(snapshot, account_id))
+        except DynamicTeamleadError:
+            continue
+        if account.credential_binding_id != profile.credential_binding_id:
+            continue
+        quota = current_account_quota(evidence, account_id=profile.profile_id, now=now)
+        authorities = tuple(item for item in evidence.pool_authorities if item.account_id == profile.profile_id)
+        if quota is None or len(authorities) != 1:
+            continue
+        authority = authorities[0]
+        if (
+            authority.provider != "openai"
+            or authority.hive_available is not True
+            or lifecycle not in authority.allowed_lifecycles
+            or family not in authority.allowed_model_families
+            or not (
+                REASONING_RANK.get(authority.reasoning_minimum, float("inf"))
+                <= effort <= REASONING_RANK.get(authority.reasoning_maximum, -1)
+            )
+        ):
+            continue
+        capability = find_model_invocability(
+            evidence, account_id=profile.profile_id, model_id=selected.model, runner_id="codex_cli", now=now,
+        )
+        if capability is not None and _usable_model_capability(capability):
+            ranked.append((quota.weekly_remaining, account_id, profile))
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    return tuple((account, profile) for _, account, profile in ranked)
 
 
 def require_committed_home_attestation(

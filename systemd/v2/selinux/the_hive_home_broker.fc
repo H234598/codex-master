@@ -6,6 +6,8 @@
 /usr/lib/systemd/system/the-hive-control-gateway\.(service|socket) -- system_u:object_r:the_hive_v2_managed_unit_t:s0
 /usr/lib/systemd/system/the-hive-v1-openai-namespace\.service -- system_u:object_r:the_hive_v2_managed_unit_t:s0
 /usr/lib/systemd/system/the-hive-v1-openai-relay\.(service|socket) -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-worker-openai-namespace@\.service -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-worker-openai-relay@\.(service|socket) -- system_u:object_r:the_hive_v2_managed_unit_t:s0
 /var/lib/codex-master-home-broker(/.*)? system_u:object_r:the_hive_home_broker_state_t:s0
 /etc/the-hive/home-broker\.conf -- system_u:object_r:the_hive_home_broker_config_t:s0
 /etc/the-hive/home-broker/v1-boot\.json -- system_u:object_r:the_hive_home_broker_config_t:s0
@@ -24,6 +26,9 @@
 /run/credentials/the-hive-v1-openai-relay\.service/v1-openai-binding -- system_u:object_r:the_hive_v1_openai_binding_t:s0
 /run/the-hive-home-broker/v1-openai-relay\.json -- system_u:object_r:the_hive_v1_openai_binding_source_t:s0
 /run/the-hive-home-broker/v1-agent-start\.json -- system_u:object_r:the_hive_v1_agent_binding_source_t:s0
+/run/the-hive-home-broker/worker-openai-relay-c[0-9]{1,4},c[0-9]{1,4}\.json -- system_u:object_r:the_hive_v1_openai_binding_source_t:s0
+/run/the-hive-home-broker/worker-agent-start-c[0-9]{1,4},c[0-9]{1,4}\.json -- system_u:object_r:the_hive_v1_agent_binding_source_t:s0
+/run/credentials/the-hive-worker-openai-relay@c[0-9]{1,4}\\x2cc[0-9]{1,4}\.service/v1-openai-binding -- system_u:object_r:the_hive_v1_openai_binding_t:s0
 /usr/libexec/the-hive-control-gateway -- system_u:object_r:the_hive_control_gateway_exec_t:s0
 /run/the-hive-home-broker/control-gateway\.sock -s system_u:object_r:the_hive_control_gateway_socket_t:s0
 /run/the-hive-home-broker/v1-control-gateway\.json -- system_u:object_r:the_hive_control_gateway_binding_source_t:s0
