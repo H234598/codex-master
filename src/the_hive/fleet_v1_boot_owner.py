@@ -1168,10 +1168,38 @@ def _commit_worker_home(
         or not identity.agent_id.startswith("dw-")
     ):
         root._fail("root_worker_home_scope_unverified")
-    _require_worker_home_parent(parent_fd)
-    mcs_pair = identity.mcs_pair
-    target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
     account = reservation._binding_input()
+
+    def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
+        return provider.stage_worker_auth(
+            allocator, account.lease, account.receipt, authority, qualifications,
+            home_fd, home, mcs_pair=identity.mcs_pair,
+        )
+
+    @contextmanager
+    def lease_publication() -> Iterator[None]:
+        with provider.lease_account_binding(allocator, account.lease, account.receipt) as (_, reference):
+            if reference != ticket.lease_binding_reference:
+                root._fail("root_worker_home_scope_unverified")
+            yield
+
+    return _publish_worker_home(
+        parent_fd, ticket, identity.mcs_pair, stage_auth=stage_auth,
+        lease_publication=lease_publication, require_current=require_current,
+    )
+
+
+def _publish_worker_home(
+    parent_fd: int, ticket: WorkerSpawnTicketV2, mcs_pair: str,
+    *, stage_auth: Callable[[int, root.DirectoryIdentity], _StagedV1CanaryAuth],
+    lease_publication: Callable[[], AbstractContextManager[None]],
+    require_current: Callable[[], None],
+) -> _CommittedWorkerHome:
+    """Publish one verified Home under the calling owner's current authority."""
+    _require_worker_home_parent(parent_fd)
+    if type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.PROJECTED:
+        root._fail("root_worker_home_scope_unverified")
+    target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
     require_current()
     filesystem = LocalFleetHomeV2Filesystem()
     if not filesystem._lstat_absent(parent_fd, target):
@@ -1186,9 +1214,7 @@ def _commit_worker_home(
         home = root.DirectoryIdentity(original.device, original.inode, original.mode)
         label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
         os.setxattr(home_fd, "security.selinux", label + b"\0")
-        auth = provider.stage_worker_auth(
-            allocator, account.lease, account.receipt, authority, qualifications, home_fd, home, mcs_pair=mcs_pair,
-        )
+        auth = stage_auth(home_fd, home)
         if (
             type(auth) is not _StagedV1CanaryAuth
             or auth.home != home
@@ -1199,9 +1225,7 @@ def _commit_worker_home(
             root._fail("root_worker_home_scope_unverified")
         _check_v2_staged_auth_file(home_fd, auth.auth_sha256, mcs_pair, owner=(uid, gid))
         filesystem.fsync_directory(home_fd)
-        with provider.lease_account_binding(allocator, account.lease, account.receipt) as (_, reference):
-            if reference != ticket.lease_binding_reference:
-                root._fail("root_worker_home_scope_unverified")
+        with lease_publication():
             require_current()
             filesystem.rename_noreplace_at(parent_fd, stage, target)
             published = True
