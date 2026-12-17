@@ -2719,7 +2719,7 @@ def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monk
         os.close(known_pidfd)
 
 
-@pytest.mark.parametrize("mode", ("authorized", "foreign_sender", "oversize", "permissive", "no_passcred"))
+@pytest.mark.parametrize("mode", ("authorized", "request_id", "foreign_sender", "oversize", "permissive", "no_passcred"))
 def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypatch, mode):
     root = system_bus
     sessions = root._RootManagedPoolSessions(reconciled_host())
@@ -2739,7 +2739,9 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
         root._NativePid1ProcessOperations, "selinux_enforcing", lambda self: mode != "permissive",
     )
     tx, rx = socket.socketpair(type=socket.SOCK_SEQPACKET)
-    order = root.TeamleadWorkerOrder("worker-request", "codex-master", "workpackage-one", 7)
+    order = root.TeamleadWorkerOrder(
+        "worker-request" if mode == "request_id" else "1" * 32, "codex-master", "workpackage-one", 7,
+    )
     try:
         with tx, rx:
             if mode != "no_passcred":
@@ -2761,7 +2763,7 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
                 with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
                     with lease:
                         pytest.fail("unverified Worker order admitted")
-                assert len(checked) == (0 if mode in {"permissive", "no_passcred"} else 1)
+                assert len(checked) == (0 if mode in {"permissive", "no_passcred"} else 2 if mode == "request_id" else 1)
             for fd in set(checked):
                 with pytest.raises(OSError, match="Bad file descriptor"):
                     os.fstat(fd)
@@ -2844,7 +2846,7 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
     parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     info = real_fstat(parent)
     pinned = os.stat_result((*info[:4], 0, group, *info[6:]))
-    order = root.TeamleadWorkerOrder("worker-request", "codex-master", "workpackage-one", 7)
+    order = root.TeamleadWorkerOrder("1" * 32, "codex-master", "workpackage-one", 7)
     principal = "tl-" + "7" * 32
     dispatched = []
     done = Event()

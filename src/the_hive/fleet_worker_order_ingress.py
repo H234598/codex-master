@@ -2,16 +2,20 @@
 
 import os
 from pathlib import Path
+import re
 import select
 import socket
+import sys
 from time import monotonic_ns
 
-from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _require_live, _send, _wait
+from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _REGULAR_REQUEST_BUDGET_NS, _require_live, _send, _wait
+from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import _hold_socket_peer_pidfd
-from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+from the_hive.worker_spawn_ledger import SpawnDenied, TeamleadWorkerOrder
 
 
 WORKER_ORDER_SOCKET = Path("/run/the-hive-home-broker/worker-order.sock")
+WORKER_ORDER_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
 _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
 WORKER_ORDER_SOCKET_CONTEXT = b"system_u:object_r:the_hive_home_broker_stdio_t:s0"
 _RESULTS = frozenset({b"started", b"denied", b"not_started", b"quarantined", b"quarantine_unconfirmed"})
@@ -35,8 +39,8 @@ def _require_worker_order_broker(connection: socket.socket) -> None:
 
 def submit_worker_order(order: TeamleadWorkerOrder, *, deadline_ns: int) -> str:
     """Return a confirmed result, or raise if the original submission cannot be confirmed."""
-    if type(order) is not TeamleadWorkerOrder:
-        raise ValueError("invalid Worker order")
+    if type(order) is not TeamleadWorkerOrder or WORKER_ORDER_REQUEST_ID.fullmatch(order.request_id) is None:
+        raise SpawnDenied("invalid Worker order")
     payload = order.encode()
     remaining = deadline_ns - monotonic_ns()
     if remaining <= 0:
@@ -56,3 +60,21 @@ def submit_worker_order(order: TeamleadWorkerOrder, *, deadline_ns: int) -> str:
                 raise ValueError("Worker order result unconfirmed")
             _require_live(broker_pidfd)
             return reply.decode("ascii")
+
+
+def worker_order_cli(arguments: list[str]) -> int:
+    request, repo, package, version = arguments
+    if not version.isascii() or not version.isdecimal() or len(version) > 19:
+        sys.stderr.write("Invalid Worker order.\n")
+        return 64
+    try:
+        order = TeamleadWorkerOrder(request, repo, package, int(version))
+        result = submit_worker_order(order, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+    except SpawnDenied:
+        sys.stderr.write("Invalid Worker order.\n")
+        return 64
+    except (NativeBindingError, OSError, ValueError):
+        sys.stderr.write("The Hive could not confirm the Worker order.\n")
+        return 75
+    print(result)
+    return 0 if result == "started" else 1

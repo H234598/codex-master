@@ -303,7 +303,7 @@ from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
 )
 from the_hive.fleet_worker_order_ingress import (
-    WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
+    WORKER_ORDER_REQUEST_ID, WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
 from the_hive.runtime_process import WorkerServiceScopeIdentity
@@ -4194,6 +4194,8 @@ class _RootManagedPoolSessions:
                 )
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
                 order = TeamleadWorkerOrder.decode(payload)
+                if WORKER_ORDER_REQUEST_ID.fullmatch(order.request_id) is None:
+                    _fail("root_worker_requester_unverified")
             except (OSError, ValueError) as exc:
                 raise RootSystemBusError("root_worker_requester_unverified") from exc
             yield _AcceptedWorkerOrder(order, teamlead_id, peer, pidfd, self)

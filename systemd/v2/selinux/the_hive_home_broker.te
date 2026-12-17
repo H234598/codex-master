@@ -236,7 +236,7 @@ type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:sock_file 
 allow the_hive_home_broker_t the_hive_home_broker_runtime_t:dir { add_name getattr open read remove_name search write };
 allow the_hive_home_broker_t the_hive_home_broker_stdio_t:sock_file { create getattr setattr unlink write };
 allow the_hive_home_broker_t self:unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
-allow the_hive_agent_t the_hive_home_broker_stdio_t:sock_file write;
+allow the_hive_agent_t the_hive_home_broker_stdio_t:sock_file { getattr write };
 allow the_hive_agent_t the_hive_home_broker_t:unix_stream_socket connectto;
 
 # Python maps the shebang interpreter and reads the verified release closure.
@@ -272,7 +272,8 @@ allow the_hive_v1_openai_relay_t kernel_t:unix_dgram_socket sendto;
 # The launcher reads its verified release, its own execution directory, and
 # the private copy made by PID1 from the published credential.
 allow the_hive_agent_t bin_t:file { execute map };
-allow the_hive_agent_t the_hive_agent_exec_t:file { getattr open read };
+# A managed Teamleiterin can invoke the same verified launcher to submit an order.
+allow the_hive_agent_t the_hive_agent_exec_t:file { execute execute_no_trans getattr map open read };
 # The bound Codex ELF runs by descriptor in the same agent domain.
 allow the_hive_agent_t the_hive_v1_codex_exec_t:file { execute execute_no_trans getattr map open read };
 allow the_hive_agent_t the_hive_home_broker_package_t:dir { getattr open read search };
