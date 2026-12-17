@@ -145,15 +145,18 @@ def test_worker_source_can_be_borrowed_by_root_from_the_live_registered_owner(wo
                     binding, principal_id="dw-" + "7" * 32, session_id="worker-session",
                     assignment_id="assignment-1", now=1,
                 )
+            # The operator may observe a Root PIDFD without being able to signal it.
+            with monkeypatch.context() as scoped:
+                scoped.setattr(runtime_process.signal, "pidfd_send_signal", Mock(side_effect=PermissionError))
+                with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
+                    info = os.fstat(descriptor)
+                    assert (info.st_dev, info.st_ino) == (binding.device, binding.inode)
             with pytest.raises(WorktreeLifecycleError, match="worker_project_use_not_pending"):
                 with lifecycle.lease_worker_source(lease):
                     pytest.fail("the lease was borrowed without the original owner")
             with pytest.raises(WorktreeLifecycleError, match="worker_project_owner_unverified"):
                 with lifecycle.lease_worker_source(lease, owner_pidfd=other_pidfd):
                     pytest.fail("a different process was accepted as the owner")
-            with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
-                info = os.fstat(descriptor)
-                assert (info.st_dev, info.st_ino) == (binding.device, binding.inode)
             with pytest.raises(WorktreeLifecycleError, match="worker_project_use_unbound"):
                 with lifecycle.lease_worker_source(replace(lease, fence=lease.fence + 1), owner_pidfd=owner_pidfd):
                     pytest.fail("a stale lease was accepted")

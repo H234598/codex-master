@@ -207,7 +207,9 @@ def serve_child() -> int:
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 5:
         raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
-    channel_fd, owner_pidfd, request_hex, deadline = sys.argv[1:]
+    channel_fd, owner_fd, request_hex, deadline = sys.argv[1:]
+    owner_pidfd = int(owner_fd)
+    os.set_inheritable(owner_pidfd, False)
     request = WorkerProjectHandoff.decode(bytes.fromhex(request_hex))
     with socket.socket(fileno=int(channel_fd)) as channel:
         credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size)
@@ -217,7 +219,7 @@ def serve_child() -> int:
         with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
             lease = request.resolve(lifecycle, request.principal_id)
-            with lifecycle.lease_worker_source(lease, owner_pidfd=int(owner_pidfd)) as descriptor:
+            with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
                 body = _encode_lease(lease)
                 if len(body) > _LEASE_BYTES or channel.sendmsg(
                     [body], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", descriptor))],

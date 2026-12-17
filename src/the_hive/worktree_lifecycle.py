@@ -3501,19 +3501,18 @@ class WorktreeLifecycleStore:
             if lease.owner_process != _current_process_identity():
                 raise WorktreeLifecycleError("worker_project_use_not_pending")
             return
-        from the_hive.runtime_process import BoundedProcessError, _scratch_pid_identity
+        from the_hive.native_original import NativeBindingError
+        from the_hive.native_owner_witness import _live_identity
 
         owner = lease.owner_process
         try:
-            if (
-                type(owner_pidfd) is not int
-                or owner_pidfd < 0
-                or os.get_inheritable(owner_pidfd)
-                or _scratch_pid_identity(owner.pid, owner_pidfd) != (owner.start_time_ticks, owner.boot_id)
-                or not _process_is_active(owner)
-            ):
+            if type(owner_pidfd) is not int or owner_pidfd < 0 or os.get_inheritable(owner_pidfd):
                 raise WorktreeLifecycleError("worker_project_owner_unverified")
-        except (BoundedProcessError, OSError) as exc:
+            _live_identity(owner_pidfd, owner.pid)
+            if not _process_is_active(owner):
+                raise WorktreeLifecycleError("worker_project_owner_unverified")
+            _live_identity(owner_pidfd, owner.pid)
+        except (NativeBindingError, OSError) as exc:
             raise WorktreeLifecycleError("worker_project_owner_unverified") from exc
 
     def _require_pending_worker_source(self, document: dict[str, object], lease: UseLease) -> None:
