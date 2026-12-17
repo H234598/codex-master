@@ -1038,17 +1038,17 @@ def test_native_original_process_identity_is_bound_from_held_scope_handle(
 
 
 def test_full_user_manager_scope_persists_and_retires_after_cgroup_empty(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    owner, binding = enrolled_worktree
 
     lease = _complete_use(
-        store,
+        owner.store,
         binding,
         session_id="session.user-manager-scope",
         now=10,
         slice_path="/user.slice/user-1000.slice/user@1000.service/the-hive.slice",
+        owner=owner,
     )
 
     assert lease.runtime_scope is not None
@@ -1092,9 +1092,10 @@ def enrolled_worktree(tmp_path: Path) -> Iterator[tuple[OwnerFixture, WorktreeBi
         owner.close()
 
 
-def test_empty_scope_cannot_retire_while_the_original_runner_is_live(tmp_path: Path) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+def test_empty_scope_cannot_retire_while_the_original_runner_is_live(
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+) -> None:
+    owner, binding = enrolled_worktree
     nested = binding.canonical_source_path / "nested"
     nested.mkdir()
     with subprocess.Popen(
@@ -1103,8 +1104,8 @@ def test_empty_scope_cannot_retire_while_the_original_runner_is_live(tmp_path: P
         stdin=subprocess.PIPE,
     ) as runner:
         try:
-            lease = _complete_use(store, binding, runner=runner)
-            assert store.active_use_for_assignment(lease.assignment_id) is None
+            lease = _complete_use(owner.store, binding, runner=runner, owner=owner)
+            assert owner.store.active_use_for_assignment(lease.assignment_id) is None
         finally:
             if runner.poll() is None:
                 runner.kill()
@@ -1512,13 +1513,14 @@ def test_claim_exclusion_holds_in_both_deterministic_orders(tmp_path: Path) -> N
         )
 
 
-def test_claim_rejects_wrong_revision_fence_and_replay(tmp_path: Path) -> None:
+def test_claim_rejects_wrong_revision_fence_and_replay(
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+) -> None:
     from dataclasses import replace
 
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    _register_origin(store, binding, tmp_path)
-    _complete_use(store, binding)
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    store = owner.store
     claim = store.claim_maintenance(binding, now=5)
 
     with pytest.raises(WorktreeLifecycleError, match="maintenance_claim_mismatch"):
