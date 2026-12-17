@@ -341,8 +341,11 @@ def test_direct_wrapper_enforces_retired_model_policy(
     blocked_profile.write_text('model = "gpt-6-terra"\n')
     blocked_profile.chmod(0o600)
     allowed_profile = home / "allowed.config.toml"
-    allowed_profile.write_text('model = "gpt-6.2-sol"\n')
+    allowed_profile.write_text('model = "gpt-6.2-sol"\n#' + " " * (300 * 1024) + "\n")
     allowed_profile.chmod(0o644)
+    oversized_profile = home / "oversized.config.toml"
+    oversized_profile.write_text("#" + " " * server.MAX_CODEX_CONFIG_BYTES)
+    oversized_profile.chmod(0o600)
     retired_model_cases = (
         ("--model", "gpt-6.1-terra"),
         ("resume", "--model=gpt-6.2-terra", "--last"),
@@ -360,6 +363,7 @@ def test_direct_wrapper_enforces_retired_model_policy(
     exception_cases = (
         (("--model", "gpt-6-astra"), "astra_exception_unattested"),
         (("--profile", "astra"), "astra_exception_unattested"),
+        (("--profile", "oversized"), "managed_codex_model_config_invalid"),
         (("-c", "model_reasoning_effort=ultra"), "managed_codex_reasoning_policy_denied"),
         (
             ("--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=max"),

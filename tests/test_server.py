@@ -12339,13 +12339,18 @@ google_accounts:
                     )
 
                     def direct_guard(home, _runner):
-                        return f"{runner} _guard-codex-daemon-free {home} {runner} || exit 76"
+                        return (
+                            f'{runner} _guard-codex-daemon-free {home} {runner} '
+                            '--model-policy-pins -- "$@" || exit 76'
+                        )
 
                     def fault(phase):
                         if phase == point:
                             for home in homes.values():
-                                self.assertIn(direct_guard(home, runner).encode(),
-                                              (home / "codex").read_bytes().splitlines())
+                                expected_guard = "\n".join(
+                                    server_module._codex_policy_wrapper_lines(direct_guard(home, runner))
+                                ).encode()
+                                self.assertIn(expected_guard, (home / "codex").read_bytes())
                             stderr = io.StringIO()
                             with (
                                 contextlib.redirect_stderr(stderr),
