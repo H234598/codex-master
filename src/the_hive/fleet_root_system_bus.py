@@ -2713,6 +2713,11 @@ class _Pid1StartObserver:
         self._finish_read(generation, deadline_ns)
         return not rows
 
+    def wait_for_aborted_worker_exit(self, post: Pid1PostStart, deadline_ns: int) -> None:
+        while not self.worker_family_ended(post, deadline_ns):
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            sleep(min(0.05, remaining / 1e9))
+
     @contextmanager
     def _lease_referenced_post_start(
         self, reference: _Pid1UnitReference
@@ -2878,8 +2883,7 @@ class _Pid1BootManager:
         )
 
     def change_unit(
-        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int, *,
-        expected_invocation: str | None = None,
+        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int,
     ) -> None:
         observer = self._observer
         try:
@@ -2898,8 +2902,6 @@ class _Pid1BootManager:
                 raise _BootStartNotSubmitted("control2_boot_unit_occupied")
             job = self._submit_start(unit.name, deadline_ns)
         else:
-            if expected_invocation is not None and (before.invocation != expected_invocation or before.job_present):
-                _fail("pid1_unit_drift")
             job = observer._read(
                 observer._owner,
                 _SYSTEMD_PATH,
@@ -4084,6 +4086,15 @@ class _RootManagedAgentSession(_NonTransferable):
         """Take the installed owner's running-unit and network leases."""
         self._launch_resources.callback(resources.pop_all().close)
 
+    def abort_worker(self) -> None:
+        if self.stop_failed_worker is None:
+            return
+        try:
+            self.stream.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.stop_failed_worker(self.process)
+
     def close(self) -> None:
         try:
             self._resources.close()
@@ -5134,8 +5145,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     def collect_after_recording(cancelled: Event) -> None:
                         recorded.wait()
                         if not running:
-                            if session.stop_failed_worker is not None:
-                                session.stop_failed_worker(session.process)
+                            session.abort_worker()
                             _fail("root_agent_managed_cleanup_unconfirmed")
                         collect(cancelled)
 
@@ -5152,8 +5162,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     try:
                         if type(session) is _RootManagedAgentSession:
                             try:
-                                if session.stop_failed_worker is not None:
-                                    session.stop_failed_worker(session.process)
+                                session.abort_worker()
                             except Exception as error:
                                 _report_control2_failure(error)
                             finally:
@@ -5471,7 +5480,10 @@ class _RootAgentStartAttempt(_NonTransferable):
             self._verified_worker_start = None
         try:
             if post is not None:
-                self._stop_failed_worker(post)
+                if session is None:
+                    self._stop_failed_worker(post)
+                else:
+                    session.abort_worker()
         except Exception as error:
             _report_control2_failure(error)
         finally:
@@ -6086,6 +6098,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                         *managed, handoff.pop_all(), worker_cgroup_fd=worker_cgroup_fd,
                         worker_project_identity=worker_workspace.source_identity if worker_workspace is not None else None,
                         worker_permissions=self._stdio.worker_permissions if self._stdio is not None else None,
+                        stop_failed_worker=getattr(self, "_stop_failed_worker", None),
                     )
         return canary_proof
 
@@ -8506,12 +8519,7 @@ def _start_managed_v1_pool_attempt(
                 cleanup_deadline = monotonic_ns() + 10_000_000_000
                 if post.unit_name != worker_unit.name:
                     _fail("pid1_unit_drift")
-                if not manager._observer.worker_family_ended(post, cleanup_deadline):
-                    manager.change_unit(
-                        worker_unit, False, cleanup_deadline, expected_invocation=post.invocation_id,
-                    )
-                    if not manager._observer.worker_family_ended(post, cleanup_deadline):
-                        _fail("root_agent_managed_cleanup_unconfirmed")
+                manager._observer.wait_for_aborted_worker_exit(post, cleanup_deadline)
 
         relay_options = {
             "service_drop_in": next(
@@ -8561,7 +8569,6 @@ def _start_managed_v1_pool_attempt(
                 session = attempt.take_managed_session()
                 try:
                     if worker_project is not None:
-                        session.stop_failed_worker = stop_worker
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
                         session.worker_use = proof.bind_project_runtime(
                             prepared_worker_use, session, binding=prepared, deadline_ns=deadline_ns,
@@ -8582,11 +8589,10 @@ def _start_managed_v1_pool_attempt(
                         session.review_input = review_input
                     session.retain_launch_resources(lifetime)
                 except BaseException as error:
-                    if stop_worker is not None:
-                        try:
-                            stop_worker(session.process)
-                        except Exception:
-                            error.add_note("Stopping the failed Worker invocation could not be confirmed")
+                    try:
+                        session.abort_worker()
+                    except Exception:
+                        error.add_note("The failed Worker invocation's exit could not be confirmed")
                     session.close()
                     raise
                 return session

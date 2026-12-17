@@ -1444,9 +1444,6 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
         with boot_scope._lease_invocation(unit, "listening", deadline, manager=manager):
             pytest.fail("a revoked scope reached the listening unit")
     assert not submitted
-    with pytest.raises(system_bus.RootSystemBusError, match="pid1_unit_drift"):
-        manager.change_unit(unit, False, deadline, expected_invocation="1" * 32)
-    assert not submitted
     manager.change_unit(unit, False, deadline)
     assert submitted == ["StopUnit"]
 
@@ -4095,16 +4092,44 @@ def test_worker_attempt_stops_the_verified_invocation_on_abort(monkeypatch, fail
     else:
         def finish_native(self):
             self._verified_worker_start = observed
-            self._managed_session = SimpleNamespace(close=lambda: events.append(("close session", None)))
+            resources = ExitStack()
+            resources.callback(events.append, ("close session", None))
+            stream = SimpleNamespace(shutdown=lambda how: events.append(("shutdown stream", how)))
+            self._managed_session = system_bus._RootManagedAgentSession(
+                object(), observed, stream, 10, resources, stop_failed_worker=self._stop_failed_worker,
+            )
 
         monkeypatch.setattr(attempt_type, "_run", finish_native)
         monkeypatch.setattr(attempt_type, "_effect_guard", reject)
-        expected = [("stop", observed), ("close session", None)]
+        expected = [("shutdown stream", socket.SHUT_RDWR), ("stop", observed), ("close session", None)]
 
     with ThreadPoolExecutor(max_workers=1) as executor:
         assert executor.submit(attempt.run).result(timeout=3) == system_bus._unavailable_dynamic_teamlead_control2_result()
     attempt._discard_managed_session()
     assert events == expected
+
+
+@pytest.mark.parametrize("replacement", (False, True))
+def test_aborted_worker_exit_wait_never_acts_on_a_replacement(monkeypatch, replacement):
+    observed = object()
+    deadline = monotonic_ns() + 10**9
+    reads = []
+    monkeypatch.setattr(system_bus, "sleep", lambda _: None)
+
+    def read(post, expires):
+        assert (post, expires) == (observed, deadline)
+        reads.append(post)
+        if replacement and len(reads) == 2:
+            raise system_bus.RootSystemBusError("pid1_unit_drift")
+        return len(reads) == 2
+
+    observer = SimpleNamespace(worker_family_ended=read)
+    if replacement:
+        with pytest.raises(system_bus.RootSystemBusError, match="pid1_unit_drift"):
+            system_bus._Pid1StartObserver.wait_for_aborted_worker_exit(observer, observed, deadline)
+    else:
+        system_bus._Pid1StartObserver.wait_for_aborted_worker_exit(observer, observed, deadline)
+    assert reads == [observed, observed]
 
 
 @pytest.mark.parametrize("failure", (None, "job", "agent"))
