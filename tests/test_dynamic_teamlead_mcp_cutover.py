@@ -2,6 +2,7 @@ from contextlib import contextmanager
 import importlib.util
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -321,6 +322,44 @@ def test_queen_status_reports_role_only_for_a_verified_mcp_caller(monkeypatch) -
     role = server_module._master_role_status(None)
     response = server_module.handle_rpc(request, enforce_master_role=True)
     assert response["result"]["isError"]
+
+
+@pytest.mark.parametrize("role, supervised, calls", [
+    ("koenigin", True, 1),
+    ("koenigin", False, 0),
+    ("teamleiterin", True, 0),
+])
+def test_worker_order_delivery_requires_the_supervised_queen(monkeypatch, role, supervised, calls):
+    from the_hive.queen_start_authorization import QueenWorkerDelivery
+
+    delivery = QueenWorkerDelivery("a" * 32, "tl-" + "b" * 32)
+    observed = []
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "worker_order_deliver", "arguments": {
+            "request_id": delivery.request_id, "teamlead_id": delivery.teamlead_id,
+        }},
+    }
+
+    @contextmanager
+    def lease(*, worker_delivery):
+        observed.append(worker_delivery)
+        yield SimpleNamespace(start_dynamic_teamlead=lambda: {"status": "started"})
+
+    monkeypatch.setattr(server_module, "master_tool_access_status", lambda: server_module._master_role_status(role))
+    monkeypatch.setattr(server_module, "_is_isolated_queen_home", lambda _: True)
+    monkeypatch.setattr(server_module, "_queen_process_role_for_mcp", lambda *_: object())
+    monkeypatch.setattr(dynamic_teamlead_gateway_mcp, "lease_installed_gateway_start_control", lease)
+    token = server_module._SUPERVISED_MCP_REQUESTER.set(object() if supervised else None)
+    try:
+        response = server_module.handle_rpc(request, enforce_master_role=True)
+    finally:
+        server_module._SUPERVISED_MCP_REQUESTER.reset(token)
+    assert response["result"]["isError"] is (calls == 0)
+    assert observed == [delivery] * calls
+    if calls:
+        payload = json.loads(response["result"]["content"][0]["text"])
+        assert payload["status"] == "accepted"
 
 
 def test_serve_mcp_releases_prepared_control_after_io_failure(monkeypatch) -> None:

@@ -106,15 +106,18 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         future.result(2)
 
 
-def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials):
+@pytest.mark.parametrize("teamlead", [False, True])
+def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials, teamlead):
     from the_hive.fleet_native_codex_readback import (
-        NativeCodexManagedThread, submit_managed_worker_turn, wait_managed_worker_turn,
+        NativeCodexManagedThread, submit_managed_teamlead_order, submit_managed_worker_turn, wait_managed_worker_turn,
     )
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
     channel, peer = socket.socketpair()
     peer.settimeout(3)
-    thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"")
+    thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"", teamlead_worker_orders=teamlead)
     task = "Implement the authorized WorkPackage"
+    order = TeamleadWorkerOrder("a" * 32, "repository", "work-" + "a" * 32, 1)
     authorized = Event()
 
     @contextmanager
@@ -128,7 +131,12 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
             assert authorized.is_set()
             assert request["method"] == "turn/start"
             assert request["params"]["threadId"] == thread.thread_id
-            assert request["params"]["input"][0]["text"] == task
+            text = request["params"]["input"][0]["text"]
+            if teamlead:
+                assert text.startswith("Übernimm dieses zugewiesene WorkPackage.")
+                assert text.endswith(order.encode().decode())
+            else:
+                assert text == task
             frames = [
                 {"id": request["id"], "result": {"turn": {"id": "worker-turn", "status": "inProgress"}}},
                 {"method": "item/completed", "params": {"threadId": thread.thread_id, "item": {"type": "commandExecution"}}},
@@ -139,8 +147,9 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
 
     with channel, peer, ThreadPoolExecutor(1) as pool:
         future = pool.submit(server)
-        accepted = submit_managed_worker_turn(
-            channel, kernel_credentials, thread, task,
+        submit = submit_managed_teamlead_order if teamlead else submit_managed_worker_turn
+        accepted = submit(
+            channel, kernel_credentials, thread, order if teamlead else task,
             deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
         )
         assert accepted.turn_id == "worker-turn"

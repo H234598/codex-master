@@ -73,6 +73,7 @@ class NativeCodexManagedThread:
     notifications: tuple[dict[str, object], ...]
     buffered: bytes
     review_workspace: bool = False
+    teamlead_worker_orders: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -794,6 +795,7 @@ def start_managed_thread(
                 _readback_error()
             return NativeCodexManagedThread(
                 thread_id, selection, tuple(notifications), bytes(exchange._buffer), review_workspace,
+                teamlead_worker_orders,
             )
     except (OSError, ValueError, NativeBindingError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
@@ -852,6 +854,19 @@ def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_n
     )
 
 
+def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize):
+    """Deliver one existing WorkPackage without accepting free-form instructions."""
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    if type(thread) is not NativeCodexManagedThread or not thread.teamlead_worker_orders or type(order) is not TeamleadWorkerOrder:
+        _readback_error()
+    task = "Übernimm dieses zugewiesene WorkPackage. Nutze submit_worker_order mit diesen Feldern: "
+    task += order.encode().decode("utf-8")
+    return _submit_managed_turn(
+        channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+    )
+
+
 def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled):
     """Wait for this turn's terminal event while the broker still owns the channel."""
     with _lease_exchange(channel, credentials, None, cancelled) as exchange:
@@ -874,7 +889,7 @@ def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cance
                     _readback_error()
                 if turn.get("status") not in {"completed", "failed", "interrupted"}:
                     _readback_error()
-                return
+                return tuple(pending), bytes(exchange._buffer)
 
 
 def read_managed_review_result(

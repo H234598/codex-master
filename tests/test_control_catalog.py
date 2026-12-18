@@ -30,6 +30,7 @@ EXPECTED_RISKS = {
     "agent_release": Risk.MUTATING,
     "dynamic_teamlead_start": Risk.MUTATING,
     "worker_order_prepare": Risk.MUTATING,
+    "worker_order_deliver": Risk.MUTATING,
     "agent_wait": Risk.READ_ONLY,
     "fleet_watchdog": Risk.BROAD,
     "usage_watchdog": Risk.BROAD,
