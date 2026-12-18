@@ -2,12 +2,20 @@
   "schema_version": 1,
   "models": [
     {
-      "model_id": "gpt-primary",
+      "model_id": "gpt-6.2-sol",
       "aliases": ["primary"],
       "role": "primary",
       "provider": "synthetic",
       "capabilities": ["tools"],
       "budget_key": "standard"
+    },
+    {
+      "model_id": "gpt-6-terra",
+      "aliases": ["legacy-primary"],
+      "role": "primary",
+      "provider": "synthetic",
+      "capabilities": ["tools"],
+      "budget_key": "terra"
     },
     {
       "model_id": "gpt-spark",
