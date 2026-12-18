@@ -1991,6 +1991,7 @@ def test_direct_scope_issues_one_fd_and_closes_only_after_child_quiescence(
 ) -> None:
     owner, runner, directory = _direct_scope_owner(monkeypatch, tmp_path)
     ticket = owner.prepare()
+    assert "--no-ask-password" in runner.started[0]
     assert runner.started[0][-2:] == ("--direct-child-scope", "the-hive-resource-" + "d" * 32)
     descriptor = owner.take_cgroup_fd_once(ticket)
     try:
@@ -2193,6 +2194,7 @@ def test_systemd_v259_scope_uses_pid_bound_control_without_pipe_and_one_gate_rel
         (
             "/usr/bin/systemd-run",
             "--user",
+            "--no-ask-password",
             "--scope",
             "--quiet",
             "--collect",

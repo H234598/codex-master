@@ -184,7 +184,10 @@ def read_golden(state_home: Path) -> usage_snapshot.UsageEvidenceV2:
     )
 
 
-def test_root_pool_handoff_keeps_source_generation_and_owner_boundary(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replace_at", (None, "fstat", "pread"))
+def test_root_pool_handoff_keeps_source_generation_and_owner_boundary(
+    tmp_path, monkeypatch, replace_at
+):
     if not os.geteuid() or not os.getegid():
         pytest.skip("pool publisher fixture requires an unprivileged user and group")
     state_home, paths = write_producer_golden(tmp_path / "source", monkeypatch)
@@ -214,7 +217,37 @@ def test_root_pool_handoff_keeps_source_generation_and_owner_boundary(tmp_path, 
             descriptor, broker_gid=os.getegid(), state_home=state_home,
             clock=lambda: PRODUCER_NOW,
         )
-        observed = read()
+        filename = handoff / usage_snapshot._POOL_START_USAGE_FILE
+        if replace_at is None:
+            observed = read()
+        else:
+            replacement = handoff / "replacement"
+            replacement_document = json.loads(filename.read_bytes())
+            replacement_document["weekly"] = []
+            replacement.write_bytes(canonical(replacement_document))
+            replacement.chmod(0o640)
+            original_inode = filename.stat().st_ino
+            fstat, pread = os.fstat, os.pread
+
+            def rotate(fd):
+                if fstat(fd).st_ino == original_inode and replacement.exists():
+                    os.replace(replacement, filename)
+
+            def rotating_fstat(fd):
+                rotate(fd)
+                return fstat(fd)
+
+            def rotating_pread(fd, count, offset):
+                rotate(fd)
+                return pread(fd, count, offset)
+
+            with monkeypatch.context() as race:
+                race.setattr(
+                    os, replace_at,
+                    rotating_fstat if replace_at == "fstat" else rotating_pread,
+                )
+                observed = read()
+            assert filename.stat().st_ino != original_inode
         assert observed.status == "partial"
         assert observed.generation_id == original.generation_id
         assert observed.pool_authorities == original.pool_authorities
@@ -225,13 +258,12 @@ def test_root_pool_handoff_keeps_source_generation_and_owner_boundary(tmp_path, 
         assert expected is not None
         assert usage_snapshot.current_account_quota(
             observed, account_id="synthetic-alpha", now=PRODUCER_NOW,
-        ) == expected
+        ) == (expected if replace_at is None else None)
         assert all(not row.limits and not row.trends and row.display_usage is None for row in observed.accounts)
         assert read(publisher_uid=os.geteuid() + 1).status == "invalid"
         assert read(expected_release_id="wrong").status == "invalid"
         assert read(clock=lambda: PRODUCER_NOW + timedelta(minutes=16)).status == "stale"
 
-        filename = handoff / usage_snapshot._POOL_START_USAGE_FILE
         filename.chmod(0o644)
         assert read().status == "invalid"
         backup = handoff / "backup"

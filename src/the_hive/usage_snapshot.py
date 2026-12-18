@@ -3121,26 +3121,39 @@ def read_pool_start_usage(
     """Read the pinned publisher's handoff without opening its private state."""
     try:
         now = _clock(clock or (lambda: datetime.now(UTC)))
-        _check_pool_start_directory(directory_fd, publisher_uid, broker_gid)
-        descriptor = os.open(
-            _POOL_START_USAGE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
-            dir_fd=directory_fd,
-        )
-        try:
-            before = os.fstat(descriptor)
-            if (
-                before.st_mode != (stat.S_IFREG | 0o640)
-                or (before.st_uid, before.st_gid) != (publisher_uid, broker_gid)
-                or before.st_nlink != 1
-                or not 0 < before.st_size <= _MAX_POOL_START_USAGE_BYTES
-            ):
-                raise _Invalid()
-            payload = os.pread(descriptor, before.st_size + 1, 0)
-            named = os.stat(_POOL_START_USAGE_FILE, dir_fd=directory_fd, follow_symlinks=False)
-            if len(payload) != before.st_size or not _same(named, _metadata(before)):
-                raise _Invalid()
-        finally:
-            os.close(descriptor)
+        for _attempt in range(2):
+            _check_pool_start_directory(directory_fd, publisher_uid, broker_gid)
+            descriptor = os.open(
+                _POOL_START_USAGE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                dir_fd=directory_fd,
+            )
+            try:
+                before = os.fstat(descriptor)
+                if (
+                    before.st_mode != (stat.S_IFREG | 0o640)
+                    or (before.st_uid, before.st_gid) != (publisher_uid, broker_gid)
+                    or before.st_nlink not in (0, 1)
+                    or not 0 < before.st_size <= _MAX_POOL_START_USAGE_BYTES
+                ):
+                    raise _Invalid()
+                payload = os.pread(descriptor, before.st_size + 1, 0) if before.st_nlink else b""
+                named = os.stat(_POOL_START_USAGE_FILE, dir_fd=directory_fd, follow_symlinks=False)
+                # The publisher replaces the name atomically; verify the new
+                # file from scratch and discard any bytes read from the old one.
+                if (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino):
+                    continue
+                if (
+                    before.st_nlink != 1
+                    or len(payload) != before.st_size
+                    or named.st_gid != broker_gid
+                    or not _same(named, _metadata(before))
+                ):
+                    raise _Invalid()
+                break
+            finally:
+                os.close(descriptor)
+        else:
+            raise _Invalid()
         _check_pool_start_directory(directory_fd, publisher_uid, broker_gid)
         value = _canonical_json(payload, _MAX_POOL_START_USAGE_BYTES)
         _exact(value, {"schema_version", "authority", "weekly"})

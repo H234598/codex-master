@@ -1381,6 +1381,7 @@ class SystemdUserCgroupAdapter:
         argv = (
             SYSTEMD_RUN_PATH,
             "--user",
+            "--no-ask-password",
             "--scope",
             "--quiet",
             "--collect",
@@ -2285,7 +2286,7 @@ class SystemdDirectChildScopeOwner:
                 or collision.stdout != b"LoadState=not-found\n" or collision.stderr):
                 _fail()
             profile = self._profile
-            argv = (SYSTEMD_RUN_PATH, "--user", "--scope", "--quiet", "--collect",
+            argv = (SYSTEMD_RUN_PATH, "--user", "--no-ask-password", "--scope", "--quiet", "--collect",
                 f"--unit={unit}", f"--slice={THE_HIVE_SLICE}",
                 "--property=Delegate=cpu cpuset memory pids io",
                 f"--property=AllowedCPUs={profile.cpuset_expression}",

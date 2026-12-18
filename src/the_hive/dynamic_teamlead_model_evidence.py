@@ -10,7 +10,7 @@ import shutil
 import signal
 import stat
 import subprocess
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 
 from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
 from the_hive.fleet_registry import is_dynamic_teamlead_sol_model
@@ -46,6 +46,8 @@ def read_probe_gate() -> dict:
 def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
     now = datetime.now(UTC)
     evidence = read_usage_evidence_v2(clock=lambda: now)
+    if evidence.status == "busy":
+        raise GatewaySocketError("start_usage_busy")
     authorities = [
         item for item in evidence.pool_authorities if item.account_id == _ACCOUNT
     ]
@@ -69,6 +71,22 @@ def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
     ):
         raise GatewaySocketError("start_model_unavailable")
     return evidence, capability is not None
+
+
+def _snapshot_for_start(model_id: str, deadline_ns: int) -> tuple[UsageEvidenceV2, bool]:
+    # A running publisher can briefly own the current-generation lock.
+    # Retry only that read within the caller's budget, without starting a unit.
+    retry_until = min(deadline_ns, monotonic_ns() + _VERIFY_SECONDS * 10**9)
+    while True:
+        try:
+            return _snapshot(model_id)
+        except GatewaySocketError as error:
+            remaining = (retry_until - monotonic_ns()) / 10**9
+            if str(error) != "start_usage_busy" or remaining <= 0:
+                raise
+            sleep(min(0.1, remaining))
+            if monotonic_ns() >= retry_until:
+                raise
 
 
 def _usage_python(home: Path) -> Path:
@@ -210,11 +228,11 @@ def _probe_and_publish(
     )
     publish_deadline = deadline_ns - 15 * 10**9
     _start_user_unit(_PUBLISHER, home, publish_deadline)
-    if _snapshot(model_id)[1]:
+    if _snapshot_for_start(model_id, publish_deadline)[1]:
         return
     # The first start may have joined a timer job that read before the probe.
     _start_user_unit(_PUBLISHER, home, publish_deadline)
-    if not _snapshot(model_id)[1]:
+    if not _snapshot_for_start(model_id, publish_deadline)[1]:
         raise GatewaySocketError("start_model_evidence_unpublished")
 
 
@@ -261,7 +279,13 @@ def prepare_start_model_evidence(
         and gate["reason_code"] != "probe_model_evidence_required"
     ):
         raise GatewaySocketError("start_probe_unavailable")
-    evidence, ready = _snapshot(model_id)
+    evidence, ready = _snapshot_for_start(model_id, deadline_ns)
+    gate = read_probe_gate()
+    if (
+        gate["allowed"] is not True
+        and gate["reason_code"] != "probe_model_evidence_required"
+    ):
+        raise GatewaySocketError("start_probe_unavailable")
     if not ready:
         if evidence.producer_release_id != ONE_HOUR_MODEL_EVIDENCE_PRODUCER:
             raise GatewaySocketError("start_usage_producer_unavailable")
@@ -275,7 +299,10 @@ def prepare_start_model_evidence(
             (_VERIFY_SECONDS + 1) * 10**9 if backend_account_sha256 is not None else 0
         )
         _start_user_unit(_HOURLY_PROBE, home, deadline_ns - verify_reserve_ns)
-        if read_probe_gate()["allowed"] is not True or not _snapshot(model_id)[1]:
+        if (
+            not _snapshot_for_start(model_id, deadline_ns - verify_reserve_ns)[1]
+            or read_probe_gate()["allowed"] is not True
+        ):
             raise GatewaySocketError("start_probe_unavailable")
     if backend_account_sha256 is not None:
         _check_usage_evidence(

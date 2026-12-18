@@ -955,6 +955,7 @@ def _systemd_run_arguments(
     return (
         _SYSTEMD_RUN,
         "--user",
+        "--no-ask-password",
         f"--unit={unit}",
         "--property=Delegate=no",
         "--property=KillMode=control-group",

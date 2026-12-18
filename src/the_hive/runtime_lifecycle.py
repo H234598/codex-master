@@ -7720,6 +7720,7 @@ def _systemd_run_default(arguments: tuple[str, ...]) -> Mapping[str, str]:
             [
                 "/usr/bin/systemd-run",
                 "--user",
+                "--no-ask-password",
                 "--no-pager",
                 "--quiet",
                 *arguments,

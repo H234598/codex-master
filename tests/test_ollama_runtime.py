@@ -437,9 +437,10 @@ def test_start_uses_fixed_argv_allowlisted_environment_and_exact_cpu_properties(
 
     assert len(runtime.started) == 1
     request = runtime.started[0]
-    assert request.argv[:10] == (  # type: ignore[attr-defined]
+    assert request.argv[:11] == (  # type: ignore[attr-defined]
         "/usr/bin/systemd-run",
         "--user",
+        "--no-ask-password",
         "--scope",
         "--quiet",
         "--collect",
@@ -449,13 +450,13 @@ def test_start_uses_fixed_argv_allowlisted_environment_and_exact_cpu_properties(
         "--property=CPUQuota=350%",
         "--property=CPUWeight=40",
     )
-    assert request.argv[10:14] == (  # type: ignore[attr-defined]
+    assert request.argv[11:15] == (  # type: ignore[attr-defined]
         f"/proc/{os.getpid()}/exe",
         "-I",
         "-P",
         "-c",
     )
-    assert request.argv[14] == ollama_runtime._EXEC_HELPER_SOURCE  # type: ignore[attr-defined]
+    assert request.argv[15] == ollama_runtime._EXEC_HELPER_SOURCE  # type: ignore[attr-defined]
     assert request.argv[-2:] != (plan.instance.ollama_executable, "serve")  # type: ignore[attr-defined]
     assert re.fullmatch(r"codex-master-ollama-[a-f0-9]{32}\.scope", result.unit_name)
     assert request.launcher_environment == {  # type: ignore[attr-defined]
@@ -539,7 +540,7 @@ def test_helper_launch_does_not_import_code_from_configured_module_path(
     assert isinstance(request, ollama_runtime.OllamaStartRequest)
 
     subprocess.run(
-        request.argv[10:],
+        request.argv[-6:],
         cwd=tmp_path,
         env=request.launcher_environment,
         stdin=subprocess.DEVNULL,
@@ -561,7 +562,7 @@ def test_isolated_helper_executes_pinned_elf_from_sealed_memfd(tmp_path: Path) -
     assert isinstance(request, ollama_runtime.OllamaStartRequest)
 
     process = subprocess.Popen(
-        request.argv[10:],
+        request.argv[-6:],
         env=request.launcher_environment,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
