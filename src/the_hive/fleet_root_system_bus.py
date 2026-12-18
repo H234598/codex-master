@@ -5974,6 +5974,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                                 authorize=partial(self._authorize_native_request, stream, pidfd),
                                 review_workspace=stdio.review_assignment is not None,
                                 worker_workspace=worker_workspace,
+                                teamlead_worker_orders=stdio.review_assignment is None and worker_workspace is None,
                             )
                             self._check_started_stdio(stream, pidfd)
                             owned_stream = handoff.enter_context(stream.dup())

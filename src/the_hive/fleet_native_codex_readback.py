@@ -692,6 +692,7 @@ def start_managed_thread(
     resume_thread_id: str | None = None,
     review_workspace: bool = False,
     worker_workspace: NativeWorkerWorkspace | None = None,
+    teamlead_worker_orders: bool = False,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
@@ -702,6 +703,8 @@ def start_managed_thread(
             selected, principal_id=None if review_workspace else agent_id,
         )
         if review_workspace and (resume_thread_id is not None or worker_workspace is not None):
+            _readback_error()
+        if teamlead_worker_orders and (review_workspace or worker_workspace is not None):
             _readback_error()
         workspace = agent_start_home_path_for_mcs(mcs_pair)
         if review_workspace:
@@ -731,6 +734,16 @@ def start_managed_thread(
             }
             if review_workspace:
                 parameters.update(_canary_thread_parameters(selection, workspace))
+            if teamlead_worker_orders:
+                from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME
+
+                parameters["config"] = {
+                    f"mcp_servers.{WORKER_ORDER_MCP_NAME}": {
+                        "command": "/usr/libexec/the-hive-agent-launcher",
+                        "args": ["worker-order-mcp"],
+                        "tool_timeout_sec": 550,
+                    },
+                }
             if resume_thread_id is None:
                 method = "thread/start"
                 parameters.update({"ephemeral": False, "allowProviderModelFallback": False})

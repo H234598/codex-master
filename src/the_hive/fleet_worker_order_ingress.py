@@ -1,5 +1,6 @@
 """Transport one assigned Worker order on the managed Teamleiterin's connection."""
 
+import json
 import os
 from pathlib import Path
 import re
@@ -9,9 +10,13 @@ import sys
 from time import monotonic_ns
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _REGULAR_REQUEST_BUDGET_NS, _require_live, _send, _wait
+from the_hive.mcp_runtime_surface import (
+    MCPFrameError, _error, _initialize, _result, _unknown_method, _valid_id,
+    read_mcp_message, write_mcp_message,
+)
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import _hold_socket_peer_pidfd
-from the_hive.worker_spawn_ledger import SpawnDenied, TeamleadWorkerOrder
+from the_hive.worker_spawn_ledger import TEAMLEAD_WORKER_ORDER_MAX_BYTES, SpawnDenied, TeamleadWorkerOrder
 
 
 WORKER_ORDER_SOCKET = Path("/run/the-hive-home-broker/worker-order.sock")
@@ -20,6 +25,22 @@ _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
 WORKER_ORDER_SOCKET_CONTEXT = b"system_u:object_r:the_hive_home_broker_stdio_t:s0"
 _RESULTS = frozenset({b"started", b"denied", b"not_started", b"quarantined", b"quarantine_unconfirmed"})
 _MAX_RESULT = max(map(len, _RESULTS))
+WORKER_ORDER_MCP_NAME = "the_hive_worker_order"
+_WORKER_ORDER_TOOL = {
+    "name": "submit_worker_order",
+    "description": "Submit the published WorkPackage assigned to this Teamleiterin.",
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "request_id": {"type": "string", "pattern": WORKER_ORDER_REQUEST_ID.pattern},
+            "repo_id": {"type": "string"},
+            "work_package_id": {"type": "string"},
+            "expected_version": {"type": "integer", "minimum": 1},
+        },
+        "required": ["request_id", "repo_id", "work_package_id", "expected_version"],
+        "additionalProperties": False,
+    },
+}
 
 
 def send_worker_order_result(connection: socket.socket, pidfd: int, status: str, *, deadline_ns: int) -> None:
@@ -78,3 +99,53 @@ def worker_order_cli(arguments: list[str]) -> int:
         return 75
     print(result)
     return 0 if result == "started" else 1
+
+
+def _call_worker_order(params: object) -> dict[str, object]:
+    if not isinstance(params, dict) or params.get("name") != _WORKER_ORDER_TOOL["name"]:
+        return {"content": [{"type": "text", "text": "unknown_worker_order_tool"}], "isError": True}
+    try:
+        encoded = json.dumps(params["arguments"], separators=(",", ":"), ensure_ascii=False).encode()
+        order = TeamleadWorkerOrder.decode(encoded)
+        status = submit_worker_order(order, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+    except (KeyError, SpawnDenied, UnicodeError, RecursionError):
+        status = "invalid_worker_order"
+    except (NativeBindingError, OSError, ValueError):
+        status = "worker_order_unconfirmed"
+    return {"content": [{"type": "text", "text": status}], "isError": status != "started"}
+
+
+def _worker_order_rpc(message: object) -> dict[str, object] | None:
+    if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
+        return _error(None, -32600, "Invalid Request")
+    if "id" not in message:
+        return None
+    message_id = message["id"]
+    if not _valid_id(message_id):
+        return _error(None, -32600, "Invalid Request")
+    match message.get("method"):
+        case "initialize":
+            response = _initialize(message_id, message.get("params"))
+            if "result" in response:
+                response["result"]["serverInfo"]["name"] = WORKER_ORDER_MCP_NAME
+            return response
+        case "tools/list":
+            return _result(message_id, {"tools": [_WORKER_ORDER_TOOL]})
+        case "tools/call":
+            return _result(message_id, _call_worker_order(message.get("params")))
+        case _:
+            return _unknown_method(message)
+
+
+def serve_worker_order_stdio() -> int:
+    """Expose the existing broker ingress to the native Teamleiterin."""
+    while True:
+        try:
+            message = read_mcp_message(sys.stdin.buffer, max_bytes=2 * TEAMLEAD_WORKER_ORDER_MAX_BYTES)
+            if message is None:
+                return 0
+            response = _worker_order_rpc(message)
+            if response is not None:
+                write_mcp_message(sys.stdout.buffer, response)
+        except (MCPFrameError, OSError, UnicodeError, ValueError, RecursionError):
+            return 65

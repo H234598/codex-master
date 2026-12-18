@@ -211,12 +211,14 @@ def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_cre
         None, "effort", "model", "provider", "workspace", "missing-workspace", "review",
         "ephemeral", "denied", "persist-denied", "persist-error",
         "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
+        "teamlead", "teamlead-resume",
         "worker-luna", "worker-project", "worker-extra-write-root",
         "worker-extra-workspace-root", "worker-source-drift",
         "worker-resume", "worker-resume-extra-write-root",
     ],
 )
 def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift, tmp_path):
+    teamlead = drift in {"teamlead", "teamlead-resume"}
     worker = drift in {
         "worker-luna", "worker-project", "worker-extra-write-root",
         "worker-extra-workspace-root", "worker-source-drift",
@@ -238,7 +240,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
     channel, peer = socket.socketpair()
     peer.settimeout(3)
     resumed_id = "019de489-f2de-7e78-9aef-9753d389f710" if drift in {
-        "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
+        "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden", "teamlead-resume",
         "worker-resume", "worker-resume-extra-write-root",
     } else None
 
@@ -270,6 +272,14 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 "model": selected.model,
                 "modelProvider": "openai",
             }
+            if teamlead:
+                model_params["config"] = {
+                    "mcp_servers.the_hive_worker_order": {
+                        "command": "/usr/libexec/the-hive-agent-launcher",
+                        "args": ["worker-order-mcp"],
+                        "tool_timeout_sec": 550,
+                    },
+                }
             if drift == "review":
                 model_params.update({
                     "approvalPolicy": "never",
@@ -342,7 +352,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 b'{"method":"thread/started","params":{}}\n'
                 + json.dumps(response).encode() + b"\n"
             )
-            if drift in (None, "review", "persist-error", "worker-luna", "worker-project"):
+            if drift in (None, "review", "persist-error", "worker-luna", "worker-project", "teamlead"):
                 name = json.loads(native.readline())
                 assert name["method"] == "thread/name/set"
                 assert name["params"] == {"threadId": "persistent-thread", "name": f"Hive {agent_id}"}
@@ -371,11 +381,12 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     agent_id=agent_id, resume_thread_id=resumed_id,
                     review_workspace=drift == "review",
                     worker_workspace=worker_workspace,
+                    teamlead_worker_orders=teamlead,
                     deadline_ns=monotonic_ns() + 2_000_000_000,
                     cancelled=Event(), authorize=authorize,
                 )
 
-            if drift in (None, "resume", "review", "worker-luna", "worker-project", "worker-resume"):
+            if drift in (None, "resume", "review", "worker-luna", "worker-project", "worker-resume") or teamlead:
                 session = managed()
                 assert session.thread_id == (resumed_id or "persistent-thread")
                 assert session.selection == selected
@@ -389,7 +400,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
         2 if drift in (
             None, "review", "persist-denied", "persist-error", "worker-luna", "worker-project",
             "resume", "resume-mismatch", "resume-workspace",
-            "worker-resume", "worker-resume-extra-write-root",
+            "worker-resume", "worker-resume-extra-write-root", "teamlead", "teamlead-resume",
         ) else 1
     )
 

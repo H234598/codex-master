@@ -6320,6 +6320,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         def verify_managed_thread(
             stream, credentials, selection, mcs_pair, *, agent_id, resume_thread_id,
             deadline_ns, cancelled, authorize, review_workspace, worker_workspace,
+            teamlead_worker_orders,
         ):
             from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
@@ -6328,6 +6329,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert agent_id == principal.principal_id
             assert resume_thread_id is None
             assert not review_workspace and worker_workspace is None
+            assert teamlead_worker_orders is True
             assert deadline_ns > monotonic_ns() and not cancelled.is_set()
             assert manager.reference_held and not stdio_path.exists()
             with authorize():
