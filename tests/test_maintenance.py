@@ -1680,20 +1680,18 @@ def test_worktree_maintenance_recover_dispatch_never_falls_through_to_apply(
 
 
 def test_g5_temporary_producer_requires_verified_end_and_expires_after_seven_days(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered_archive_owner: OwnerFixture,
 ) -> None:
     now = int(time.time())
-    project = tmp_path / "project"
-    project.mkdir()
-    source_parent = tmp_path / "sources"
-    source_parent.mkdir()
-    source, binding, lifecycle, policy = _small_linked_worktree_fixture(
-        project, source_parent, tmp_path / "state"
+    owner = registered_archive_owner
+    binding, lifecycle = owner.binding, owner.store
+    registry = owner.runtime.repositories
+    project = registry.get("repo-one")
+    lifecycle._record_created_worktree(binding, owner.attestation)
+    source = binding.canonical_source_path
+    policy = ProjectPolicy(
+        source, (source.parent,), project.project_container / ".hive" / "archives",
     )
-    temporary_root = _other_filesystem_tempdir(project, prefix="hive-g5-producer-")
-    request.addfinalizer(temporary_root.cleanup)
-    temp_root = Path(temporary_root.name)
-    monkeypatch.setattr(tempfile, "gettempdir", lambda: str(temp_root))
     lease = lifecycle.begin_use(
         binding,
         principal_id="principal.temp-fixture",
@@ -1701,19 +1699,19 @@ def test_g5_temporary_producer_requires_verified_end_and_expires_after_seven_day
         assignment_id="assignment.temp-fixture",
         now=now - 8 * 86400,
     )
-    producer_path = lifecycle.create_temporary_producer(lease, now=now - 8 * 86400)
+    with lifecycle.hold_owner_inputs(), registry.storage_access(
+        project.repo_id, common_git_identity=project.common_git_identity.key,
+        expected_generation=registry.storage_generation,
+    ) as access:
+        run_disk = access.location("tmp/disk", object_id="g5-archive-test").canonical_path
+        producer_path = lifecycle.create_temporary_producer(
+            lease, registry, access=access, project_id=project.repo_id,
+            run_id="g5-archive-test", now=lease.started_at,
+        )
     assert lifecycle.binding_for_temporary_source(producer_path) == binding
-    producer_identity = (producer_path.stat().st_dev, producer_path.stat().st_ino)
-    request.addfinalizer(
-        lambda: shutil.rmtree(producer_path)
-        if producer_path.exists()
-        and (producer_path.stat().st_dev, producer_path.stat().st_ino)
-        == producer_identity
-        else None
-    )
-    assert producer_path.parent == Path(tempfile.gettempdir()).resolve()
+    assert producer_path.parent == run_disk
     assert producer_path.stat().st_mode & 0o777 == 0o700
-    assert producer_path.stat().st_dev != project.stat().st_dev
+    assert producer_path.stat().st_dev == project.project_container.stat().st_dev
     assert lifecycle.temporary_producers(binding) == ()
 
     unit = f"the-hive-resource-{secrets.token_hex(16)}.scope"
