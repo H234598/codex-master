@@ -70,6 +70,7 @@ const APPLET_ICON_NAMES = new Set([
   "starwars-05-fleet-command",
 ]);
 const APPLET_PANEL_DISPLAY_MODES = new Set(["icon", "text", "icon-text"]);
+const RUNTIME_LAUNCHER_PATH = "/.local/lib/the-hive-runtime/the-hive-mcp";
 const APPLET_STATUS_COMMAND = "applet-status";
 const APPLET_OVERVIEW_COMMAND = "overview";
 const APPLET_OVERVIEW_FORMAT = "json";
@@ -802,7 +803,7 @@ FlottenmanagementApplet.prototype = {
   _trackedStatusArgv() {
     const home = GLib.get_home_dir ? GLib.get_home_dir() : "/home/unknown";
     return [
-      home + "/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+      home + RUNTIME_LAUNCHER_PATH,
       APPLET_STATUS_COMMAND,
       "--schema-version",
       String(APPLET_STATUS_SCHEMA_VERSION),
@@ -858,8 +859,7 @@ FlottenmanagementApplet.prototype = {
     const terminal = this._normalizeTerminalCommand(this.terminalCommand);
     if (!terminal) return;
     const home = GLib.get_home_dir ? GLib.get_home_dir() : "/home/unknown";
-    const statusCommand =
-      home + "/.local/lib/the-hive-runtime/bin/the-hive-mcp";
+    const statusCommand = home + RUNTIME_LAUNCHER_PATH;
     const shellQuote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
     const terminalName = terminal.split("/").pop();
     const terminalExecutionArgs =
@@ -888,7 +888,7 @@ FlottenmanagementApplet.prototype = {
   _controlCenterArgv(page = null) {
     const home = GLib.get_home_dir ? GLib.get_home_dir() : "/home/unknown";
     const argv = [
-      home + "/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+      home + RUNTIME_LAUNCHER_PATH,
       "control-center-launch",
     ];
     if (page === "ollama") argv.push("--page", "ollama");
@@ -906,7 +906,7 @@ FlottenmanagementApplet.prototype = {
     }
     const home = GLib.get_home_dir ? GLib.get_home_dir() : "/home/unknown";
     return [
-      home + "/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+      home + RUNTIME_LAUNCHER_PATH,
       APPLET_ACTION_COMMAND,
       actionRequest.action,
       actionRequest.agent,
@@ -1017,7 +1017,7 @@ FlottenmanagementApplet.prototype = {
       throw new Error("Overview home unavailable");
     }
     const argv = [
-      home + "/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+      home + RUNTIME_LAUNCHER_PATH,
       "fleet",
       APPLET_OVERVIEW_COMMAND,
       "--format",
