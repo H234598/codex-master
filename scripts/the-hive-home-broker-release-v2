@@ -198,6 +198,8 @@ def main():
         parser.error("--previous-manifest-sha256 is required only for host-successor")
     if args.renew_v1_gpt1 and args.phase != "host-successor":
         parser.error("--renew-v1-gpt1 is available only for host-successor")
+    if args.renew_v1_gpt1 and sys.flags.no_site:
+        parser.error("--renew-v1-gpt1 requires isolated system Python with site-packages enabled (-IB)")
     if any((value is not None) != (args.phase == "publish-review") for value in (
         args.review_artifact_dir, args.review_manifest_sha256,
     )):
