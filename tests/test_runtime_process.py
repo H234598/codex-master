@@ -1986,7 +1986,11 @@ def test_bounded_runner_names_native_spawn_and_cgroup_bind_stages(
     def unavailable(*_args: object, **_kwargs: object) -> object:
         raise runtime_process.BoundedProcessError("command_group_unavailable")
 
-    monkeypatch.setattr(runtime_process, "_spawn_with_pidfd", unavailable)
+    def spawn_unavailable(arguments, **_kwargs):
+        assert arguments[:3] == ("/usr/bin/systemd-run", "--user", "--no-ask-password")
+        return unavailable()
+
+    monkeypatch.setattr(runtime_process, "_spawn_with_pidfd", spawn_unavailable)
     with pytest.raises(runtime_process.BoundedProcessError) as native_failure:
         runtime_process.run_bounded(
             ["/bin/true"],

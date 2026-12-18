@@ -2279,6 +2279,7 @@ def test_systemd_run_default_excludes_caller_environment_and_raw_output(
         "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{os.geteuid()}/bus",
     }
     assert observed["command"][0] == "/usr/bin/systemd-run"
+    assert "--no-ask-password" in observed["command"]
     assert observed["timeout"] == runtime_lifecycle._CANARY_MANAGER_START_SECONDS
     assert "must-not-cross" not in json.dumps(observed)
 

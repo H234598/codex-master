@@ -1394,6 +1394,7 @@ def _start_argv(
     return (
         SYSTEMD_RUN_PATH,
         "--user",
+        "--no-ask-password",
         "--scope",
         "--quiet",
         "--collect",
