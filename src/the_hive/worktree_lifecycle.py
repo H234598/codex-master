@@ -3196,7 +3196,6 @@ class WorktreeLifecycleStore:
                 ) from exc
             finally:
                 os.close(parent_fd)
-            tree["active_uses"].remove(active[0])
             tree["temporary_producers"].remove(row)
             tree["use_history"] = [
                 item
@@ -3206,17 +3205,7 @@ class WorktreeLifecycleStore:
                     and item.get("path") == str(producer_path)
                 )
             ]
-            tree["use_history"].append(
-                {
-                    "lease_id": lease.lease_id,
-                    "event": "launch_aborted_before_spawn",
-                    "observed_at": now,
-                }
-            )
-            del tree["use_history"][:-_MAX_HISTORY_PER_WORKTREE]
-            tree["revision"] += 1
-            tree["fence"] += 1
-            document["revision"] += 1
+            self._record_launch_aborted(document, tree, lease, now)
             self._write_locked(document)
 
     def last_use_ended_at(self, binding: WorktreeBinding) -> int | None:
@@ -3624,15 +3613,68 @@ class WorktreeLifecycleStore:
             document = self._read_locked()
             tree = self._require_pending_worker_source(document, lease)
             self._require_worker_source_owner(lease, owner_pidfd)
-            tree["active_uses"].remove(_lease_payload(lease))
-            tree["use_history"].append({
-                "lease_id": lease.lease_id, "event": "launch_aborted_before_spawn", "observed_at": now,
-            })
-            del tree["use_history"][:-_MAX_HISTORY_PER_WORKTREE]
-            tree["revision"] += 1
-            tree["fence"] += 1
-            document["revision"] += 1
+            self._record_launch_aborted(document, tree, lease, now)
             self._write_locked(document)
+
+    def abort_unstarted_headless_assignment(self, lease: UseLease, *, now: int) -> None:
+        """Release only this process's pending assignment before invoking its runner."""
+        if (
+            type(lease) is not UseLease
+            or lease.session_id != lease.assignment_id
+            or lease.owner_process != _current_process_identity()
+            or lease.runtime_process is not None
+            or lease.runtime_scope is not None
+        ):
+            raise WorktreeLifecycleError("pre_spawn_abort_invalid")
+        _require_integer(now, code="lifecycle_time_invalid", minimum=lease.started_at)
+        with self._owner_entry():
+            document = self._read_locked()
+            key = _binding_key(lease.binding)
+            _assert_no_ram_reference(document, key)
+            tree = self._get_tree(document, key, lease.binding, create=False)
+            if (
+                tree is None
+                or tree["origin"] is None
+                or tree["maintenance_claim"] is not None
+                or _lease_payload(lease) not in tree["active_uses"]
+            ):
+                raise WorktreeLifecycleError("use_lease_stale")
+            if self._pending_use_has_dependents(document, tree, lease):
+                raise WorktreeLifecycleError("runtime_reference_active")
+            _validate_live_binding(lease.binding)
+            self._record_launch_aborted(document, tree, lease, now)
+            self._write_locked(document)
+
+    @staticmethod
+    def _pending_use_has_dependents(
+        document: Mapping[str, object], tree: Mapping[str, object], lease: UseLease,
+    ) -> bool:
+        if (
+            any(row["lease_id"] == lease.lease_id for row in tree["temporary_producers"])
+            or any(
+                row["lease"]["lease_id"] == lease.lease_id
+                for row in _native_associations(document).values()
+            )
+        ):
+            return True
+        for row in _producer_runs(document).values():
+            joined = _producer_from_payload(row["run"]).use_lease
+            if joined is not None and joined.lease_id == lease.lease_id:
+                return True
+        return False
+
+    @staticmethod
+    def _record_launch_aborted(
+        document: dict[str, object], tree: dict[str, object], lease: UseLease, now: int,
+    ) -> None:
+        tree["active_uses"].remove(_lease_payload(lease))
+        tree["use_history"].append({
+            "lease_id": lease.lease_id, "event": "launch_aborted_before_spawn", "observed_at": now,
+        })
+        del tree["use_history"][:-_MAX_HISTORY_PER_WORKTREE]
+        tree["revision"] += 1
+        tree["fence"] += 1
+        document["revision"] += 1
 
     def bind_runtime(
         self,
