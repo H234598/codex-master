@@ -46002,25 +46002,20 @@ def _queen_starter_profile(
     cwd: Path, codex_home: Path, selected_profile: str | None = None
 ) -> str | None:
     """Verify a Codex Usage profile, preferring the operator's profile context."""
-    root = CODEX_USAGE_PROFILES_ROOT
-    if selected_profile is not None and (
-        selected_profile in {".", ".."}
-        or not CODEX_USAGE_ACCOUNT_RE.fullmatch(selected_profile)
-    ):
+    from the_hive.queen_launch import _fresh_operator_profile, _valid_operator_profile
+    from the_hive.queen_runtime import QueenRuntimeError
+
+    if selected_profile is not None and not _valid_operator_profile(selected_profile):
         raise AgentError("queen_starter_profile_context_invalid")
-    origins = (cwd, codex_home)
-    if selected_profile is not None:
-        origins += (root / selected_profile,)
-    for origin in origins:
-        if origin == root or not origin.is_relative_to(root):
-            continue
-        components = origin.relative_to(root).parts
-        if components[1:] not in ((), ("codex-home",)):
-            raise AgentError("queen_starter_profile_context_invalid")
-        account = components[0]
+    root = CODEX_USAGE_PROFILES_ROOT
+    try:
+        account = _fresh_operator_profile(cwd, root, selected_profile, codex_home=codex_home)
+    except QueenRuntimeError as exc:
+        raise AgentError("queen_starter_profile_context_invalid") from exc
+    if account is not None:
         profile = root / account
         profile_home = profile / "codex-home"
-        if account in {".", ".."} or not CODEX_USAGE_ACCOUNT_RE.fullmatch(account):
+        if not CODEX_USAGE_ACCOUNT_RE.fullmatch(account):
             raise AgentError("queen_starter_profile_context_invalid")
         if not directory_chain_is_real_no_symlink(profile_home):
             raise AgentError("queen_starter_profile_context_invalid")
@@ -46098,11 +46093,18 @@ def _queen_pool_route(
         )
 
     if not profile_id:
+        from the_hive.dynamic_teamlead import _usable_model_capability
+        from the_hive.queen_launch import _valid_operator_profile
+
         choices = []
         for route in evidence.pool_authorities:
-            if eligible(route):
+            if eligible(route) and _valid_operator_profile(route.account_id):
                 quota = current_account_quota(evidence, account_id=route.account_id, now=now)
-                if quota is not None:
+                capability = find_model_invocability(
+                    evidence, account_id=route.account_id, model_id=model_id,
+                    runner_id="codex_cli", now=now,
+                )
+                if quota is not None and capability is not None and _usable_model_capability(capability):
                     choices.append((-quota.weekly_remaining, route.account_id))
         if not choices:
             raise AgentError("queen_starter_profile_selection_required")

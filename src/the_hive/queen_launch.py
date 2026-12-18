@@ -27,6 +27,7 @@ from the_hive.codex_usage_credential_authority import (
 )
 from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity
+from the_hive.fleet_worker_assignment_handoff import PROFILE_ACCOUNT_ID
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
 from the_hive.queen_role import (
     QUEEN_START_ENV,
@@ -631,8 +632,6 @@ def _read_operator_home(
 
 
 def _usage_account_for_profile(usage: Path, profile_id: str, uid: int) -> str:
-    from the_hive.fleet_worker_assignment_handoff import PROFILE_ACCOUNT_ID
-
     if PROFILE_ACCOUNT_ID.fullmatch(profile_id) is None:
         raise QueenRuntimeError("usage_profile_binding_unverified")
     profile = usage / "profiles" / profile_id
@@ -701,16 +700,20 @@ def _require_operator_invocation(
 
 
 def _valid_operator_profile(value: object) -> bool:
-    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value) is not None
+    return isinstance(value, str) and PROFILE_ACCOUNT_ID.fullmatch(value) is not None
 
 
-def _fresh_operator_profile(cwd: Path, profiles: Path, selected: str | None) -> str | None:
-    if not cwd.is_relative_to(profiles) or cwd == profiles:
-        return selected
-    profile, *inside = cwd.relative_to(profiles).parts
-    if inside not in ([], ["codex-home"]) or not _valid_operator_profile(profile):
-        raise QueenRuntimeError("queen_starter_profile_context_invalid")
-    return profile
+def _fresh_operator_profile(
+    cwd: Path, profiles: Path, selected: str | None, *, codex_home: Path | None = None,
+) -> str | None:
+    for origin in (cwd, codex_home):
+        if origin is None or origin == profiles or not origin.is_relative_to(profiles):
+            continue
+        profile, *inside = origin.relative_to(profiles).parts
+        if inside not in ([], ["codex-home"]) or not _valid_operator_profile(profile):
+            raise QueenRuntimeError("queen_starter_profile_context_invalid")
+        return profile
+    return selected
 
 
 def launch_registered_queen(
@@ -747,7 +750,11 @@ def launch_registered_queen(
     home = Path(account.pw_dir)
     usage = home / ".local/share/codex-usage"
     if start_id is not None:
-        profile_id = _fresh_operator_profile(Path.cwd(), usage / "profiles", profile_id)
+        inherited_home = os.environ.get("CODEX_HOME")
+        profile_id = _fresh_operator_profile(
+            Path.cwd(), usage / "profiles", profile_id,
+            codex_home=Path(inherited_home) if inherited_home else None,
+        )
     release_root = home / ".local/lib/the-hive-runtime"
     manager = QueenRuntimeHomeManager(state_root=home / ".local/state/codex-master-mcp")
     if (

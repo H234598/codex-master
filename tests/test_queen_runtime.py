@@ -881,6 +881,8 @@ def test_starter_preflight_prefers_explicit_working_profile(
     monkeypatch.chdir(tmp_path)
     assert server.main_cli(["queen-starter", "preflight"]) == 0
     assert json.loads(capsys.readouterr().out)["requested_profile"] == "GPT2"
+    assert server.main_cli(["queen-starter", "preflight", "--profile", "GPT1"]) == 0
+    assert json.loads(capsys.readouterr().out)["requested_profile"] == "GPT2"
 
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     assert server.main_cli(["queen-starter", "preflight"]) == 0
@@ -1183,18 +1185,30 @@ def test_starter_launch_can_request_home_preparation_from_the_root_operator(
 
 def test_fresh_queen_operator_profile_directory_has_priority(tmp_path):
     profiles = tmp_path / "profiles"
+    inherited = profiles / "GPT2" / "codex-home"
     assert queen_launch._fresh_operator_profile(
         profiles / "GPT1" / "codex-home", profiles, "Nufker",
+        codex_home=inherited,
     ) == "GPT1"
-    assert queen_launch._fresh_operator_profile(tmp_path, profiles, "Nufker") == "Nufker"
-    assert queen_launch._fresh_operator_profile(tmp_path, profiles, None) is None
+    assert queen_launch._fresh_operator_profile(
+        tmp_path, profiles, "Nufker", codex_home=inherited,
+    ) == "GPT2"
+    assert queen_launch._fresh_operator_profile(
+        tmp_path, profiles, None, codex_home=inherited,
+    ) == "GPT2"
+    assert queen_launch._fresh_operator_profile(
+        tmp_path, profiles, None, codex_home=tmp_path / ".codex",
+    ) is None
     with pytest.raises(QueenRuntimeError, match="queen_starter_profile_context_invalid"):
         queen_launch._fresh_operator_profile(profiles / "GPT1" / "elsewhere", profiles, None)
+    with pytest.raises(QueenRuntimeError, match="queen_starter_profile_context_invalid"):
+        queen_launch._fresh_operator_profile(profiles / "_team", profiles, None)
 
 
 def test_queen_pool_prefers_the_highest_remaining_qualified_quota():
     from the_hive.usage_snapshot import (
-        AccountUsageEvidenceV2, CurrentQuotaV2, PoolAuthorityV2, UsageEvidenceV2,
+        AccountUsageEvidenceV2, CurrentQuotaV2, ModelInvocabilityProjectionV1,
+        ModelInvocabilityV1, PoolAuthorityV2, UsageEvidenceV2,
     )
 
     now = datetime(2026, 12, 18, 9, tzinfo=timezone.utc)
@@ -1205,6 +1219,7 @@ def test_queen_pool_prefers_the_highest_remaining_qualified_quota():
     higher = replace(base, account_id="second", pool_id="pool-second")
     unqualified = replace(base, account_id="blocked", allowed_model_families=("luna",))
     stale = replace(base, account_id="expired")
+    unproven = replace(base, account_id="unproven")
 
     def account(route, percent, age):
         created = now - timedelta(minutes=age)
@@ -1212,9 +1227,13 @@ def test_queen_pool_prefers_the_highest_remaining_qualified_quota():
         return AccountUsageEvidenceV2(route.account_id, (), (), (), quota)
 
     evidence = UsageEvidenceV2(
-        (account(base, 35, 1), account(higher, 60, 2),
+        (account(base, 35, 1), account(higher, 60, 2), account(unproven, 90, 1),
          account(unqualified, 95, 1), account(stale, 100, 16)),
-        "partial", None, now, (base, higher, unqualified, stale),
+        "partial", None, now, (base, higher, unqualified, stale, unproven),
+        ModelInvocabilityProjectionV1("complete", "fixture", tuple(
+            ModelInvocabilityV1(route.account_id, "gpt-6.2-sol", "codex_cli", True, True, True, True)
+            for route in (base, higher, unqualified, stale)
+        )),
     )
     assert server._queen_pool_route(evidence, "", "gpt-6.2-sol", "low", now) == higher
     assert server._queen_pool_route(evidence, "first", "gpt-6.2-sol", "low", now) == base
@@ -1222,6 +1241,12 @@ def test_queen_pool_prefers_the_highest_remaining_qualified_quota():
         server._queen_pool_route(evidence, "blocked", "gpt-6.2-sol", "low", now)
     with pytest.raises(server.AgentError, match="queen_starter_profile_selection_required"):
         server._queen_pool_route(evidence, "expired", "gpt-6.2-sol", "low", now)
+    unattested = replace(evidence, model_invocability=ModelInvocabilityProjectionV1(
+        "unattested", "fixture", (),
+    ))
+    with pytest.raises(server.AgentError, match="queen_starter_profile_selection_required"):
+        server._queen_pool_route(unattested, "", "gpt-6.2-sol", "low", now)
+    assert server._queen_pool_route(unattested, "first", "gpt-6.2-sol", "low", now) == base
 
 
 def test_queen_resume_refuses_a_live_codex_holding_a_transcript_alias(
