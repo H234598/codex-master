@@ -26,8 +26,9 @@ WORKER_ORDER_SOCKET_CONTEXT = b"system_u:object_r:the_hive_home_broker_stdio_t:s
 _RESULTS = frozenset({b"started", b"denied", b"not_started", b"quarantined", b"quarantine_unconfirmed"})
 _MAX_RESULT = max(map(len, _RESULTS))
 WORKER_ORDER_MCP_NAME = "the_hive_worker_order"
+WORKER_ORDER_MCP_TOOL = "submit_worker_order"
 _WORKER_ORDER_TOOL = {
-    "name": "submit_worker_order",
+    "name": WORKER_ORDER_MCP_TOOL,
     "description": "Submit the published WorkPackage assigned to this Teamleiterin.",
     "inputSchema": {
         "type": "object",

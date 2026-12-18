@@ -807,6 +807,30 @@ def start_managed_thread(
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
 
 
+def _require_teamlead_worker_order_tool(
+    exchange: _NativeReadbackExchange, thread_id: str, notifications: list[dict[str, object]],
+) -> None:
+    from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME, WORKER_ORDER_MCP_TOOL
+
+    ticket = token_hex(16)
+    exchange.send({
+        "id": ticket, "method": "mcpServerStatus/list",
+        "params": {"threadId": thread_id, "serverName": WORKER_ORDER_MCP_NAME, "limit": 1},
+    })
+    data = exchange.response(ticket, pending=notifications).get("data")
+    if type(data) is list and len(data) == 1 and type(data[0]) is dict:
+        server = data[0]
+        tools = server.get("tools")
+        if (
+            server.get("name") == WORKER_ORDER_MCP_NAME
+            and server.get("toolsError") is None
+            and type(tools) is dict
+            and WORKER_ORDER_MCP_TOOL in tools
+        ):
+            return
+    raise NativeCodexReadbackError("native_codex_worker_tool_unavailable", stage="native_codex_worker_tool_unavailable")
+
+
 def _submit_managed_turn(
     channel: socket.socket,
     credentials: tuple[int, int, int],
@@ -817,6 +841,7 @@ def _submit_managed_turn(
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
     agent_pidfd: int | None = None,
+    require_worker_tool: bool = False,
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
     try:
@@ -824,8 +849,10 @@ def _submit_managed_turn(
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled, agent_pidfd=agent_pidfd) as exchange:
             exchange._buffer.extend(thread.buffered)
-            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
             notifications: list[dict[str, object]] = []
+            if require_worker_tool:
+                _require_teamlead_worker_order_tool(exchange, thread.thread_id, notifications)
+            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
             turn = exchange.response(ticket, pending=notifications).get("turn")
             turn_id = turn.get("id") if type(turn) is dict else None
             if (
@@ -871,7 +898,7 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
     task += order.encode().decode("utf-8")
     return _submit_managed_turn(
         channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled,
-        authorize=authorize, agent_pidfd=agent_pidfd,
+        authorize=authorize, agent_pidfd=agent_pidfd, require_worker_tool=True,
     )
 
 

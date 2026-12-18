@@ -106,13 +106,14 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         future.result(2)
 
 
-@pytest.mark.parametrize("teamlead", [False, True])
-def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials, teamlead):
+@pytest.mark.parametrize("role", ["worker", "teamlead", "teamlead_without_tool"])
+def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials, role):
     from the_hive.fleet_native_codex_readback import (
         NativeCodexManagedThread, submit_managed_teamlead_order, submit_managed_worker_turn, wait_managed_worker_turn,
     )
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
+    teamlead = role != "worker"
     channel, peer = socket.socketpair()
     peer.settimeout(3)
     thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"", teamlead_worker_orders=teamlead)
@@ -127,6 +128,16 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
 
     def server():
         with peer.makefile("rb") as native:
+            if teamlead:
+                status = json.loads(native.readline())
+                assert status["method"] == "mcpServerStatus/list"
+                assert status["params"] == {"threadId": thread.thread_id, "serverName": "the_hive_worker_order", "limit": 1}
+                tools = {"submit_worker_order": {}} if role == "teamlead" else {}
+                info = {"name": "the_hive_worker_order", "tools": tools}
+                peer.sendall(json.dumps({"id": status["id"], "result": {"data": [info]}}).encode() + b"\n")
+                if role == "teamlead_without_tool":
+                    assert native.readline() == b""
+                    return
             request = json.loads(native.readline())
             assert authorized.is_set()
             assert request["method"] == "turn/start"
@@ -148,10 +159,20 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
     with channel, peer, ThreadPoolExecutor(1) as pool:
         future = pool.submit(server)
         submit = submit_managed_teamlead_order if teamlead else submit_managed_worker_turn
-        accepted = submit(
-            channel, kernel_credentials, thread, order if teamlead else task,
-            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
-        )
+        def submit_order():
+            return submit(
+                channel, kernel_credentials, thread, order if teamlead else task,
+                deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
+            )
+        if role == "teamlead_without_tool":
+            with pytest.raises(NativeCodexReadbackError) as error:
+                submit_order()
+            assert error.value.stage == "native_codex_worker_tool_unavailable"
+            assert not authorized.is_set()
+            channel.shutdown(socket.SHUT_WR)
+            future.result(2)
+            return
+        accepted = submit_order()
         assert accepted.turn_id == "worker-turn"
         wait_managed_worker_turn(channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event())
         future.result(2)
