@@ -46077,6 +46077,46 @@ def _queen_starter_principal(principal_id: str) -> Principal:
         return principal
 
 
+def _queen_pool_route(
+    evidence: UsageEvidenceV2, profile_id: str, model_id: str, reasoning: str,
+    now: _dt.datetime,
+) -> PoolAuthorityV2:
+    effort = REASONING_RANK[reasoning]
+    family = gpt_model_family(model_id)
+
+    def eligible(route: PoolAuthorityV2) -> bool:
+        return (
+            route.provider == "openai"
+            and route.hive_available
+            and route.persistent_leadership_eligible
+            and route.long_running_leadership_eligible
+            and "persistent" in route.allowed_lifecycles
+            and family in route.allowed_model_families
+            and REASONING_RANK[route.reasoning_minimum]
+            <= effort
+            <= REASONING_RANK[route.reasoning_maximum]
+        )
+
+    if not profile_id:
+        choices = []
+        for route in evidence.pool_authorities:
+            if eligible(route):
+                quota = current_account_quota(evidence, account_id=route.account_id, now=now)
+                if quota is not None:
+                    choices.append((-quota.weekly_remaining, route.account_id))
+        if not choices:
+            raise AgentError("queen_starter_profile_selection_required")
+        _, profile_id = min(choices)
+
+    routes = [route for route in evidence.pool_authorities if route.account_id == profile_id]
+    quota = current_account_quota(evidence, account_id=profile_id, now=now)
+    if quota is None or len(routes) != 1:
+        raise AgentError("queen_starter_profile_selection_required")
+    if not eligible(routes[0]):
+        raise AgentError("queen_starter_profile_scope_denied")
+    return routes[0]
+
+
 def _queen_operator_scope(
     release_root: Path,
     generation: str,
@@ -46092,8 +46132,11 @@ def _queen_operator_scope(
 ) -> dict[str, object]:
     """Read the exact Queen, project and profile bindings as their local owner."""
     from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME, RuntimeLayout
-    from the_hive.selection.model_policy import gpt_model_family
-    from the_hive.usage_snapshot import current_account_quota
+    from the_hive.queen_runtime import (
+        QueenRuntimeHomeManager,
+        find_queen_resume_source,
+        queen_runtime_fence,
+    )
 
     layout = RuntimeLayout.from_current_release(release_root, generation, manifest)
     identity = _queen_starter_principal(principal_id)
@@ -46132,39 +46175,24 @@ def _queen_operator_scope(
         working_root = registry.get(repository_id).local_root
     now = _dt.datetime.now(_dt.timezone.utc)
     evidence = read_usage_evidence_v2(clock=lambda: now)
-    routes = [
-        route for route in evidence.pool_authorities if route.account_id == profile_id
-    ]
-    quota = current_account_quota(evidence, account_id=profile_id, now=now)
-    if quota is None or len(routes) != 1:
+    manager = QueenRuntimeHomeManager()
+    if not profile_id and fresh_start_id and not resume_session:
+        profile_id = manager.prepared_home_profile(
+            principal_id=principal_id,
+            repository_id=repository_id,
+            lease_id=f"start-{fresh_start_id}",
+        ) or ""
+    if not profile_id and resume_session:
         raise AgentError("queen_starter_profile_selection_required")
-    route = routes[0]
-    effort = REASONING_RANK[reasoning]
-    if (
-        route.provider != "openai"
-        or not route.hive_available
-        or not route.persistent_leadership_eligible
-        or not route.long_running_leadership_eligible
-        or "persistent" not in route.allowed_lifecycles
-        or gpt_model_family(model_id) not in route.allowed_model_families
-        or not REASONING_RANK[route.reasoning_minimum]
-        <= effort
-        <= REASONING_RANK[route.reasoning_maximum]
-    ):
-        raise AgentError("queen_starter_profile_scope_denied")
+    route = _queen_pool_route(evidence, profile_id, model_id, reasoning, now)
+    profile_id = route.account_id
     scope = {
         "working_root": str(working_root),
+        "profile_id": profile_id,
         "account_ref": route.pool_id,
         "config_digest": identity.config_digest,
         "principal_version": identity.version,
     }
-    from the_hive.queen_runtime import (
-        QueenRuntimeHomeManager,
-        find_queen_resume_source,
-        queen_runtime_fence,
-    )
-
-    manager = QueenRuntimeHomeManager()
     resume = None
     owned_home = None
     if resume_session:
@@ -46269,13 +46297,14 @@ def _queen_starter_cli(argv: list[str]) -> int:
                 args.start_id or args.resume_session,
                 args.principal,
                 args.repo,
-                args.profile,
+                args.profile or args.start_id,
                 args.model,
                 args.reasoning,
             )
         ) or any((args.codex_pid, args.relay_pid, args.gateway_peer)):
             parser.error(
-                "launch requires a start or resume binding, principal, repository, profile, model and reasoning"
+                "launch requires a start or resume binding, principal, repository, model and reasoning. "
+                "A resume requires its registered profile."
             )
         try:
             return launch_registered_queen(

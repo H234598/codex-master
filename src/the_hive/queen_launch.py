@@ -676,7 +676,7 @@ def _require_operator_invocation(
     start_id: str | None,
     resume_session: str | None,
     execution_home: Path | None,
-    profile_id: str,
+    profile_id: str | None,
 ) -> None:
     request_id = start_id if start_id is not None else resume_session
     if (
@@ -694,9 +694,23 @@ def _require_operator_invocation(
                 or execution_home.parent.parent != DEFAULT_QUEEN_HOME_ROOT
             )
         )
-        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile_id) is None
+        or (profile_id is None and resume_session is not None)
+        or (profile_id is not None and not _valid_operator_profile(profile_id))
     ):
         raise QueenRuntimeError("queen_launch_owner_unconfirmed")
+
+
+def _valid_operator_profile(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", value) is not None
+
+
+def _fresh_operator_profile(cwd: Path, profiles: Path, selected: str | None) -> str | None:
+    if not cwd.is_relative_to(profiles) or cwd == profiles:
+        return selected
+    profile, *inside = cwd.relative_to(profiles).parts
+    if inside not in ([], ["codex-home"]) or not _valid_operator_profile(profile):
+        raise QueenRuntimeError("queen_starter_profile_context_invalid")
+    return profile
 
 
 def launch_registered_queen(
@@ -705,7 +719,7 @@ def launch_registered_queen(
     resume_session: str | None,
     principal_id: str,
     repository_id: str,
-    profile_id: str,
+    profile_id: str | None,
     execution_home: Path | None,
     model_id: str,
     reasoning: str,
@@ -731,6 +745,9 @@ def launch_registered_queen(
     generation = _parse_service_config(_read_service_credential(stage / "credentials"))
     account = pwd.getpwuid(generation.uid)
     home = Path(account.pw_dir)
+    usage = home / ".local/share/codex-usage"
+    if start_id is not None:
+        profile_id = _fresh_operator_profile(Path.cwd(), usage / "profiles", profile_id)
     release_root = home / ".local/lib/the-hive-runtime"
     manager = QueenRuntimeHomeManager(state_root=home / ".local/state/codex-master-mcp")
     if (
@@ -766,7 +783,7 @@ def launch_registered_queen(
                 generation.manifest_digest,
                 principal_id,
                 repository_id,
-                profile_id,
+                profile_id or "",
                 model_id,
                 reasoning,
                 start_id or "",
@@ -784,6 +801,15 @@ def launch_registered_queen(
         if result.returncode or len(result.stdout) > 4096:
             raise QueenRuntimeError("queen_current_principal_unconfirmed")
         scope = json.loads(result.stdout)
+        if type(scope) is not dict:
+            raise QueenRuntimeError("queen_current_principal_unconfirmed")
+        chosen_profile = scope.get("profile_id")
+        if (
+            not _valid_operator_profile(chosen_profile)
+            or (profile_id is not None and chosen_profile != profile_id)
+        ):
+            raise QueenRuntimeError("queen_current_principal_unconfirmed")
+        profile_id = chosen_profile
         runtime, owned_resume = _read_operator_home(
             manager,
             scope,
@@ -798,7 +824,6 @@ def launch_registered_queen(
         executable, digest = generation.native_codex
         if generation.code_mode_host_sha256 is not None:
             verify_root_code_mode_host(executable, generation.code_mode_host_sha256)
-    usage = home / ".local/share/codex-usage"
     record = _queen_usage_account(usage, profile_id, account.pw_uid)
     qualification = _OpenAIProfileQualificationInput(
         scope["account_ref"], profile_id, record["backend_account_id"], False
