@@ -682,6 +682,34 @@ def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None
         _readback_error()
 
 
+def _managed_role_parameters(
+    selection: AgentStartCodexSelection,
+    workspace: str,
+    *,
+    review_workspace: bool,
+    worker_workspace: NativeWorkerWorkspace | None,
+    resume_thread_id: str | None,
+    teamlead_worker_orders: bool,
+) -> dict[str, object]:
+    if review_workspace:
+        if resume_thread_id is not None or worker_workspace is not None or teamlead_worker_orders:
+            _readback_error()
+        return _canary_thread_parameters(selection, workspace)
+    if teamlead_worker_orders:
+        if worker_workspace is not None:
+            _readback_error()
+        from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME
+
+        return {"config": {
+            f"mcp_servers.{WORKER_ORDER_MCP_NAME}": {
+                "command": "/usr/libexec/the-hive-agent-launcher",
+                "args": ["worker-order-mcp"],
+                "tool_timeout_sec": 550,
+            },
+        }}
+    return {}
+
+
 def start_managed_thread(
     channel: socket.socket,
     credentials: tuple[int, int, int],
@@ -702,13 +730,13 @@ def start_managed_thread(
         selection = validate_agent_start_codex_selection(
             selected, principal_id=None if review_workspace else agent_id,
         )
-        if review_workspace and (resume_thread_id is not None or worker_workspace is not None):
-            _readback_error()
-        if teamlead_worker_orders and (review_workspace or worker_workspace is not None):
-            _readback_error()
         workspace = agent_start_home_path_for_mcs(mcs_pair)
         if review_workspace:
             workspace = REVIEW_WORKSPACE_PATH
+        role_parameters = _managed_role_parameters(
+            selection, workspace, review_workspace=review_workspace, worker_workspace=worker_workspace,
+            resume_thread_id=resume_thread_id, teamlead_worker_orders=teamlead_worker_orders,
+        )
         worker_permissions = {}
         authorize_send = authorize
         if worker_workspace is not None:
@@ -730,20 +758,9 @@ def start_managed_thread(
                 "cwd": workspace,
                 "model": selection.model,
                 "modelProvider": "openai",
+                **role_parameters,
                 **worker_permissions,
             }
-            if review_workspace:
-                parameters.update(_canary_thread_parameters(selection, workspace))
-            if teamlead_worker_orders:
-                from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME
-
-                parameters["config"] = {
-                    f"mcp_servers.{WORKER_ORDER_MCP_NAME}": {
-                        "command": "/usr/libexec/the-hive-agent-launcher",
-                        "args": ["worker-order-mcp"],
-                        "tool_timeout_sec": 550,
-                    },
-                }
             if resume_thread_id is None:
                 method = "thread/start"
                 parameters.update({"ephemeral": False, "allowProviderModelFallback": False})
