@@ -544,6 +544,14 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 assert session.selection == selected
                 assert session.notifications == ({"method": "thread/started", "params": {}},)
                 assert channel.fileno() >= 0
+                if teamlead:
+                    # The App Server may send notifications while no turn owns the stream.
+                    notification = b'{"method":"thread/status/changed","params":{}}\n'
+                    peer.sendall(notification)
+                    with _lease_exchange(
+                        channel, kernel_credentials, monotonic_ns() + 1_000_000_000, Event(),
+                    ) as exchange:
+                        assert exchange.receive(len(notification)) == notification
             else:
                 with pytest.raises(NativeCodexReadbackError, match="native_codex_managed_thread_unconfirmed"):
                     managed()
