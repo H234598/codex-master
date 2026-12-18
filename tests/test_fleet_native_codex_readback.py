@@ -178,6 +178,60 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
         future.result(2)
 
 
+def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(kernel_credentials):
+    from contextlib import nullcontext
+    from the_hive.fleet_native_codex_readback import NativeCodexManagedThread, submit_managed_teamlead_order
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    channel, peer = socket.socketpair()
+    peer.settimeout(3)
+    thread = NativeCodexManagedThread("teamlead", _SELECTION, (), b"", teamlead_worker_orders=True)
+    order = TeamleadWorkerOrder("a" * 32, "repository", "work-" + "a" * 32, 1)
+    continue_reply = Event()
+    status_written = Event()
+    notification = {"method": "thread/status/changed", "params": {"threadId": thread.thread_id}}
+
+    def app_server():
+        with peer.makefile("rb") as native:
+            status = json.loads(native.readline())
+            assert status["method"] == "mcpServerStatus/list"
+            data = [{"name": "the_hive_worker_order", "tools": {"submit_worker_order": {}}}]
+            reply = json.dumps({"id": status["id"], "result": {"data": data}}).encode() + b"\n"
+            peer.sendall(json.dumps(notification).encode() + b"\n" + reply[:10])
+            status_written.set()
+            assert continue_reply.wait(2)
+            peer.sendall(reply[10:])
+            turn = json.loads(native.readline())
+            assert turn["method"] == "turn/start"
+            peer.sendall(json.dumps({
+                "id": turn["id"], "result": {"turn": {"id": "delivery", "status": "inProgress"}},
+            }).encode() + b"\n")
+
+    with channel, peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(app_server)
+        try:
+            with pytest.raises(NativeCodexReadbackError) as error:
+                submit_managed_teamlead_order(
+                    channel, kernel_credentials, thread, order,
+                    deadline_ns=monotonic_ns() + 400_000_000, cancelled=Event(), authorize=nullcontext,
+                )
+            assert status_written.is_set()
+            assert error.value.stage == "native_codex_worker_tool_status_pending"
+            retained = error.value.thread
+            assert retained.pending_worker_tool_status
+            assert retained.notifications == (notification,)
+            assert retained.buffered
+        finally:
+            continue_reply.set()
+        resumed = submit_managed_teamlead_order(
+            channel, kernel_credentials, retained, order,
+            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=nullcontext,
+        )
+        assert resumed.turn_id == "delivery"
+        assert resumed.notifications == (notification,)
+        future.result(2)
+
+
 def test_native_teamlead_turn_releases_its_watcher_when_the_runner_exits(kernel_credentials):
     import subprocess
     import sys

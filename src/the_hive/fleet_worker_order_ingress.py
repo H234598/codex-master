@@ -132,6 +132,10 @@ def _worker_order_rpc(message: object) -> dict[str, object] | None:
             return response
         case "tools/list":
             return _result(message_id, {"tools": [_WORKER_ORDER_TOOL]})
+        case "resources/list":
+            return _result(message_id, {"resources": []})
+        case "prompts/list":
+            return _result(message_id, {"prompts": []})
         case "tools/call":
             return _result(message_id, _call_worker_order(message.get("params")))
         case _:

@@ -4352,11 +4352,13 @@ class _RootManagedPoolSessions:
             if self._closing or len(sessions) != 1:
                 _fail("native_teamlead_delivery_unavailable")
             session = sessions[0]
-            if session.delivery_fd is None or not session.delivery_available:
+            if session.delivery_fd is None:
                 _fail("native_teamlead_delivery_unavailable")
             _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
             accepted = session.delivery_receipts.get(delivery.request_id)
             if accepted is None:
+                if not session.delivery_available:
+                    _fail("native_teamlead_delivery_unavailable")
                 accepted = self._queue_teamlead_delivery(session, proof, deadline_ns, require_current)
         return accepted.result(timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9)
 
@@ -4412,19 +4414,26 @@ class _RootManagedPoolSessions:
                 session.stream, credentials, session.thread.thread_id, turn, cancelled=self._cancel_reviews,
                 agent_pidfd=session.pidfd,
             )
-            session.thread = replace(session.thread, notifications=notifications, buffered=buffered)
+            session.thread = replace(
+                session.thread, notifications=notifications, buffered=buffered, pending_worker_tool_status=None,
+            )
         except Exception as error:
             _report_control2_failure(error)
-            if not delivery.accepted.done():
-                delivery.accepted.set_result(False)
+            stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+            unsent = stage == "native_codex_authorized_send_not_attempted"
+            stream_unconfirmed = stage == "native_codex_worker_tool_stream_unconfirmed"
             with self._lock:
-                if attempted:
+                if isinstance(error, NativeCodexReadbackError) and error.thread is not None:
+                    session.thread = error.thread
+                if (attempted and not unsent) or stream_unconfirmed:
                     session.delivery_available = False
                 else:
                     session.delivery_receipts.pop(delivery.order.request_id)
         finally:
             with self._lock:
                 session.pending_delivery = None
+                if not delivery.accepted.done():
+                    delivery.accepted.set_result(False)
 
     def plan_worker_project(
         self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization,

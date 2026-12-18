@@ -5690,8 +5690,8 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
             process.stdin.close()
 
 
-@pytest.mark.parametrize("order_is_assigned", [True, False])
-def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkeypatch, order_is_assigned):
+@pytest.mark.parametrize("outcome", ["ready", "unassigned", "unsent", "readback_error"])
+def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkeypatch, outcome):
     from the_hive.queen_start_authorization import QueenWorkerDelivery
 
     host = reconciled_host()
@@ -5699,6 +5699,7 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
     request_id = "a" * 32
     teamlead = "tl-" + "b" * 32
     calls = []
+    completed = Event()
 
     with (
         subprocess.Popen(
@@ -5735,7 +5736,7 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
         def verify_assignment(scope, *, deadline_ns):
             scope()
             calls.append("assignment checked")
-            if not order_is_assigned:
+            if outcome == "unassigned":
                 raise system_bus.RootSystemBusError("fixture order belongs to another teamlead")
 
         def verify_live_binding(source_id, order, peer, requester_pidfd):
@@ -5748,20 +5749,42 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
             assert credentials == (process.pid, _UID, _GID)
             assert agent_pidfd == pidfd
             with authorize():
+                if outcome == "unsent" and "unsent" not in calls:
+                    calls.append("unsent")
+                    raise system_bus.NativeCodexReadbackError(
+                        "fixture deadline", stage="native_codex_authorized_send_not_attempted",
+                    )
                 calls.append("submitted")
             return object()
 
+        def wait(*args, **kwargs):
+            if outcome == "readback_error":
+                raise system_bus.NativeCodexReadbackError("fixture readback error")
+            return (), b""
+
+        run = sessions._run_teamlead_delivery
+
+        def run_delivery(session):
+            try:
+                run(session)
+            finally:
+                completed.set()
+
         monkeypatch.setattr(sessions, "_read_worker_assignment", verify_assignment)
         monkeypatch.setattr(sessions, "_verified_worker_assignment_scope", verify_live_binding)
+        monkeypatch.setattr(sessions, "_run_teamlead_delivery", run_delivery)
         monkeypatch.setattr(system_bus, "submit_managed_teamlead_order", submit)
-        monkeypatch.setattr(system_bus, "wait_managed_worker_turn", lambda *args, **kwargs: ((), b""))
+        monkeypatch.setattr(system_bus, "wait_managed_worker_turn", wait)
         deadline = monotonic_ns() + 2_000_000_000
         with pytest.raises(system_bus.RootSystemBusError, match="native_teamlead_delivery_unavailable"):
             sessions.deliver_teamlead_order(replace(proof, repository_id="other"), deadline, lambda: None)
-        assert sessions.deliver_teamlead_order(proof, deadline, lambda: None) is order_is_assigned
-        if order_is_assigned:
+        assert sessions.deliver_teamlead_order(proof, deadline, lambda: None) is (outcome in {"ready", "readback_error"})
+        assert completed.wait(1)
+        if outcome != "unassigned":
+            assert session.delivery_available is (outcome != "readback_error")
             assert sessions.deliver_teamlead_order(proof, deadline, lambda: None)
-            assert calls == ["live binding checked", "assignment checked", "live binding checked", "submitted"]
+            checked = ["live binding checked", "assignment checked", "live binding checked"]
+            assert calls == (checked + ["unsent"] if outcome == "unsent" else []) + checked + ["submitted"]
         else:
             assert calls == ["live binding checked", "assignment checked"]
         assert sessions.claim("account") is None

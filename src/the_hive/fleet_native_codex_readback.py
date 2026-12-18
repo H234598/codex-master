@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import json
 from itertools import chain
@@ -54,9 +54,12 @@ _MAX_CANARY_EVENTS = 512
 class NativeCodexReadbackError(ValueError):
     """The claimed agent did not complete its bounded native readiness probe."""
 
-    def __init__(self, message: str, *, stage: str | None = None) -> None:
+    def __init__(
+        self, message: str, *, stage: str | None = None, thread: "NativeCodexManagedThread | None" = None,
+    ) -> None:
         super().__init__(message)
         self.stage = stage
+        self.thread = thread
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +77,7 @@ class NativeCodexManagedThread:
     buffered: bytes
     review_workspace: bool = False
     teamlead_worker_orders: bool = False
+    pending_worker_tool_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -161,8 +165,10 @@ class _NativeReadbackExchange:
                 _readback_error()
             return 50
         remaining_ns = self._deadline_ns - monotonic_ns()
-        if self._cancelled.is_set() or remaining_ns <= 0:
+        if self._cancelled.is_set():
             _readback_error()
+        if remaining_ns <= 0:
+            raise NativeCodexReadbackError("native_codex_readback_unconfirmed", stage="native_codex_readback_deadline")
         return min(50, (remaining_ns + 999_999) // 1_000_000)
 
     def _wait(self, event: int) -> None:
@@ -269,12 +275,15 @@ class _NativeReadbackExchange:
         return message
 
     def response(
-        self, request_id: str, *, pending: list[dict[str, object]] | None = None
+        self, request_id: str, *, pending: list[dict[str, object]] | None = None,
+        check_deadline_after: bool = True,
     ) -> dict[str, object]:
         for _ in range(_MAX_NOTIFICATIONS + 1):
             message = self.message()
             if "id" not in message and type(message.get("method")) is str:
                 if pending is not None:
+                    if len(pending) >= _MAX_NOTIFICATIONS:
+                        _readback_error()
                     pending.append(message)
                 continue
             if (
@@ -285,7 +294,8 @@ class _NativeReadbackExchange:
                 or type(message.get("result")) is not dict
             ):
                 _readback_error()
-            self._remaining()
+            if check_deadline_after:
+                self._remaining()
             return message["result"]
         _readback_error()
 
@@ -808,16 +818,37 @@ def start_managed_thread(
 
 
 def _require_teamlead_worker_order_tool(
-    exchange: _NativeReadbackExchange, thread_id: str, notifications: list[dict[str, object]],
-) -> None:
+    exchange: _NativeReadbackExchange, thread: NativeCodexManagedThread, notifications: list[dict[str, object]],
+) -> NativeCodexManagedThread:
     from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME, WORKER_ORDER_MCP_TOOL
 
-    ticket = token_hex(16)
-    exchange.send({
-        "id": ticket, "method": "mcpServerStatus/list",
-        "params": {"threadId": thread_id, "serverName": WORKER_ORDER_MCP_NAME, "limit": 1},
-    })
-    data = exchange.response(ticket, pending=notifications).get("data")
+    ticket = thread.pending_worker_tool_status
+    sent = ticket is not None
+    try:
+        if ticket is None:
+            ticket = token_hex(16)
+            exchange.send({
+                "id": ticket, "method": "mcpServerStatus/list",
+                "params": {"threadId": thread.thread_id, "serverName": WORKER_ORDER_MCP_NAME, "limit": 1},
+            })
+            sent = True
+        data = exchange.response(ticket, pending=notifications, check_deadline_after=False).get("data")
+    except (OSError, ValueError, RecursionError, struct.error) as error:
+        if sent and isinstance(error, NativeCodexReadbackError) and error.stage == "native_codex_readback_deadline":
+            retained = replace(
+                thread, pending_worker_tool_status=ticket,
+                notifications=tuple(notifications), buffered=bytes(exchange._buffer),
+            )
+            raise NativeCodexReadbackError(
+                "native_codex_worker_tool_status_pending", stage="native_codex_worker_tool_status_pending", thread=retained,
+            ) from None
+        raise NativeCodexReadbackError(
+            "native_codex_worker_tool_stream_unconfirmed", stage="native_codex_worker_tool_stream_unconfirmed",
+        ) from None
+    retained = replace(
+        thread, pending_worker_tool_status=None,
+        notifications=tuple(notifications), buffered=bytes(exchange._buffer),
+    )
     if type(data) is list and len(data) == 1 and type(data[0]) is dict:
         server = data[0]
         tools = server.get("tools")
@@ -827,8 +858,10 @@ def _require_teamlead_worker_order_tool(
             and type(tools) is dict
             and WORKER_ORDER_MCP_TOOL in tools
         ):
-            return
-    raise NativeCodexReadbackError("native_codex_worker_tool_unavailable", stage="native_codex_worker_tool_unavailable")
+            return retained
+    raise NativeCodexReadbackError(
+        "native_codex_worker_tool_unavailable", stage="native_codex_worker_tool_unavailable", thread=retained,
+    )
 
 
 def _submit_managed_turn(
@@ -844,15 +877,25 @@ def _submit_managed_turn(
     require_worker_tool: bool = False,
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
+    ready_thread = None
+    authorized = False
+
+    @contextmanager
+    def authorize_send():
+        nonlocal authorized
+        with authorize():
+            authorized = True
+            yield
+
     try:
         # Preserve peer credentials on bytes arriving between the submit and collect leases.
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled, agent_pidfd=agent_pidfd) as exchange:
             exchange._buffer.extend(thread.buffered)
-            notifications: list[dict[str, object]] = []
+            notifications = list(thread.notifications) if require_worker_tool else []
             if require_worker_tool:
-                _require_teamlead_worker_order_tool(exchange, thread.thread_id, notifications)
-            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
+                ready_thread = _require_teamlead_worker_order_tool(exchange, thread, notifications)
+            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize_send)
             turn = exchange.response(ticket, pending=notifications).get("turn")
             turn_id = turn.get("id") if type(turn) is dict else None
             if (
@@ -864,8 +907,11 @@ def _submit_managed_turn(
             return NativeCodexReviewTurn(turn_id, tuple(notifications), bytes(exchange._buffer))
     except (OSError, ValueError, RecursionError, struct.error) as error:
         stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+        retained = error.thread if isinstance(error, NativeCodexReadbackError) else None
+        if ready_thread is not None and (not authorized or stage == "native_codex_authorized_send_not_attempted"):
+            retained = ready_thread
         raise NativeCodexReadbackError(
-            "native_codex_turn_submission_unconfirmed", stage=stage,
+            "native_codex_turn_submission_unconfirmed", stage=stage, thread=retained,
         ) from None
 
 

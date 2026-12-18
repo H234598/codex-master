@@ -120,6 +120,8 @@ def test_v2_worker_order_mcp_uses_the_verified_launcher(monkeypatch, capsys) -> 
         {"id": 2, "method": "tools/list"},
         {"id": 3, "method": "tools/call", "params": {"name": "submit_worker_order", "arguments": order}},
         {"id": 4, "method": "tools/call", "params": {"name": "submit_worker_order", "arguments": order | {"expected_version": True}}},
+        {"id": 5, "method": "resources/list"},
+        {"id": 6, "method": "prompts/list"},
     ]
     frames = b"".join(json.dumps({"jsonrpc": "2.0", **request}).encode() + b"\n" for request in requests)
     monkeypatch.setattr(sys, "path", list(sys.path))
@@ -128,11 +130,13 @@ def test_v2_worker_order_mcp_uses_the_verified_launcher(monkeypatch, capsys) -> 
     monkeypatch.setattr(sys, "argv", [str(path), "worker-order-mcp"])
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(frames)))
     assert launch() == 0
-    initialized, listed, accepted, rejected = map(json.loads, capsys.readouterr().out.splitlines())
+    initialized, listed, accepted, rejected, resources, prompts = map(json.loads, capsys.readouterr().out.splitlines())
     assert initialized["result"]["serverInfo"]["name"] == ingress.WORKER_ORDER_MCP_NAME
     assert [tool["name"] for tool in listed["result"]["tools"]] == ["submit_worker_order"]
     assert accepted["result"] == {"content": [{"type": "text", "text": "started"}], "isError": False}
     assert rejected["result"] == {"content": [{"type": "text", "text": "invalid_worker_order"}], "isError": True}
+    assert resources["result"] == {"resources": []}
+    assert prompts["result"] == {"prompts": []}
     assert submitted == [order]
 
 
