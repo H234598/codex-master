@@ -1250,7 +1250,6 @@ class HiveRuntime:
                 raise HiveRuntimeError("lifecycle_project_set_changed")
             for repo_id in expected:
                 locations[repo_id].revalidate()
-                accesses[repo_id].revalidate()
             self.config.revalidate_digest()
             if registry.storage_generation != generation:
                 raise HiveRuntimeError("lifecycle_project_generation_changed")

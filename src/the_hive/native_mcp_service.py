@@ -138,24 +138,65 @@ def _root_service_listener(
         yield listener
 
 
-def _notify_ready(*, managed: bool = False) -> None:
+def _notify_manager(payload: bytes, *, required: bool = False) -> bool:
     address = os.environ.get("NOTIFY_SOCKET")
     if address is None:
-        if managed:
+        if required:
             raise NativeBindingError("native_mcp_service_notify_address")
-        return
+        return False
     if address.startswith("@"):
         address = "\0" + address[1:]
     elif not address.startswith("/"):
         raise NativeBindingError("native_mcp_service_notify_address")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.settimeout(1)
+        channel.sendto(payload, address)
+    return True
+
+
+def _notify_ready(*, managed: bool = False) -> None:
+    if not _notify_manager(b"READY=1", required=managed):
+        return
     barrier = ctypes.CDLL("libsystemd.so.0").sd_notify_barrier
     barrier.argtypes = [ctypes.c_int, ctypes.c_uint64]
     barrier.restype = ctypes.c_int
-    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
-        channel.settimeout(1)
-        channel.sendto(b"READY=1", address)
     if barrier(0, 5_000_000) <= 0:
         raise NativeBindingError("native_mcp_service_notify_unacknowledged")
+
+
+def _pool_status_refresh() -> Callable[[], None]:
+    from the_hive.native_pool_status import (
+        UNAVAILABLE_STATUS, pool_source_stamp, read_native_pool_status,
+    )
+
+    next_check_ns = 0
+    confirmed_source = None
+    last_sent = None
+
+    def refresh() -> None:
+        nonlocal next_check_ns, confirmed_source, last_sent
+        now = monotonic_ns()
+        if now < next_check_ns:
+            return
+        next_check_ns = now + 1_000_000_000
+        try:
+            stamp = pool_source_stamp()
+            if stamp == confirmed_source:
+                return
+            status = read_native_pool_status()
+            confirmed_source = stamp
+        except (OSError, ValueError, KeyError, TypeError):
+            confirmed_source = None
+            status = UNAVAILABLE_STATUS
+        if status != last_sent:
+            try:
+                _notify_manager(f"STATUS={status}".encode("ascii"), required=True)
+            except (OSError, NativeBindingError):
+                confirmed_source = None
+            else:
+                last_sent = status
+
+    return refresh
 
 
 def _managed_worker_project_owner(
@@ -356,7 +397,10 @@ def serve_native_mcp_supervisor(
             held.callback(signal.signal, event, previous)
         _notify_ready(managed=hold_release is not None)
         startup.close()
+        refresh_pool = _pool_status_refresh() if hold_release is not None else None
         while not stop:
+            if refresh_pool is not None:
+                refresh_pool()
             supervisor.step(1)
     return 0
 

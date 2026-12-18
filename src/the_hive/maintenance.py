@@ -2292,30 +2292,31 @@ def scan_candidates(
                     claim.candidate == binding for claim in snapshot.maintenance_claims
                 ):
                     reasons.append("maintenance_claim_active")
-                _git_layout(canonical, binding)
-                entries = _tree_manifest(canonical, skip_git=True)
-                source_manifest_digest = hashlib.sha256(
-                    _json_bytes(entries)
-                ).hexdigest()
-                allocated = _allocated_bytes(canonical)
-                common = binding.git_common_directory
-                _tree_manifest(common)
-                source_fd, source_info, source_mount = _open_tree(canonical)
-                os.close(source_fd)
-                identity = (source_info.st_dev, source_info.st_ino, source_mount)
-                if ended_at is not None:
+                if ended_at is not None and ended_at > now:
+                    reasons.append("runtime_end_time_in_future")
+                if not reasons and ended_at is not None:
                     age = now - ended_at
-                    if age < 0:
-                        reasons.append("runtime_end_time_in_future")
-                    elif age >= policy.inactive_seconds:
+                    if age >= policy.inactive_seconds:
                         reasons.append("inactive_5_days")
-                    elif (
-                        allocated >= policy.large_bytes
-                        and age >= policy.large_inactive_seconds
-                    ):
-                        reasons.append("large_inactive_3_days")
                     else:
-                        reasons.append("below_inactivity_threshold")
+                        if age >= policy.large_inactive_seconds:
+                            allocated = _allocated_bytes(canonical)
+                        if allocated is not None and allocated >= policy.large_bytes:
+                            reasons.append("large_inactive_3_days")
+                        else:
+                            reasons.append("below_inactivity_threshold")
+                    if "below_inactivity_threshold" not in reasons:
+                        common, _admin = _git_layout(canonical, binding)
+                        entries = _tree_manifest(canonical, skip_git=True)
+                        source_manifest_digest = hashlib.sha256(
+                            _json_bytes(entries)
+                        ).hexdigest()
+                        if allocated is None:
+                            allocated = _allocated_bytes(canonical)
+                        _tree_manifest(common)
+                        source_fd, source_info, source_mount = _open_tree(canonical)
+                        os.close(source_fd)
+                        identity = (source_info.st_dev, source_info.st_ino, source_mount)
         except Exception as exc:
             del exc
             reasons.append("lifecycle_or_source_unavailable")

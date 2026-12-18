@@ -47851,6 +47851,12 @@ class NativeAgentRegistryTest(unittest.TestCase):
             claim_maintenance=lambda binding, *, now: events.append("claim") or "claim"
         )
         registry = {"agents": [], "sessions": [], "reservations": []}
+
+        @contextlib.contextmanager
+        def hold_pins():
+            with _recording_lock(events, "pins"):
+                yield SimpleNamespace(session_ids=frozenset)
+
         with (
             patch.object(
                 server_module,
@@ -47868,17 +47874,27 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 return_value=(registry, "ready"),
             ),
             patch.object(
-                server_module, "retained_pin_session_ids", return_value=frozenset()
+                server_module, "hold_retained_pin_bindings", side_effect=hold_pins
             ),
             patch.object(
-                server_module, "_worktree_lifecycle_store", return_value=lifecycle
+                server_module,
+                "_hold_server_lifecycle_inputs",
+                return_value=contextlib.nullcontext(lifecycle),
             ),
         ):
             result = server_module._claim_worktree_maintenance(object(), now=5)
         self.assertEqual(result, "claim")
         self.assertEqual(
             events,
-            ["spawn-enter", "native-enter", "claim", "native-exit", "spawn-exit"],
+            [
+                "spawn-enter",
+                "native-enter",
+                "pins-enter",
+                "claim",
+                "pins-exit",
+                "native-exit",
+                "spawn-exit",
+            ],
         )
 
     def test_lifecycle_claim_fails_closed_for_unknown_native_snapshot(self) -> None:
@@ -47901,13 +47917,14 @@ class NativeAgentRegistryTest(unittest.TestCase):
                     return_value=({}, registry_state),
                 ),
                 patch.object(
-                    server_module, "retained_pin_session_ids", return_value=frozenset()
-                ),
-                patch.object(
-                    server_module, "_worktree_lifecycle_store", return_value=lifecycle
+                    server_module,
+                    "_hold_server_lifecycle_inputs",
+                    return_value=contextlib.nullcontext(lifecycle),
                 ),
             ):
-                with self.assertRaises(WorktreeLifecycleError):
+                with self.assertRaisesRegex(
+                    WorktreeLifecycleError, "^native_inventory_unavailable$"
+                ):
                     server_module._claim_worktree_maintenance(object(), now=5)
             lifecycle.claim_maintenance.assert_not_called()
 
@@ -47945,13 +47962,21 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 return_value=(registry, "ready"),
             ),
             patch.object(
-                server_module, "retained_pin_session_ids", return_value=frozenset()
+                server_module,
+                "hold_retained_pin_bindings",
+                return_value=contextlib.nullcontext(
+                    SimpleNamespace(session_ids=frozenset)
+                ),
             ),
             patch.object(
-                server_module, "_worktree_lifecycle_store", return_value=lifecycle
+                server_module,
+                "_hold_server_lifecycle_inputs",
+                return_value=contextlib.nullcontext(lifecycle),
             ),
         ):
-            with self.assertRaises(WorktreeLifecycleError):
+            with self.assertRaisesRegex(
+                WorktreeLifecycleError, "^native_reference_active$"
+            ):
                 server_module._claim_worktree_maintenance(object(), now=10**12)
         lifecycle.reserve_native_reference.assert_called_once()
         lifecycle.claim_maintenance.assert_not_called()
@@ -47981,14 +48006,20 @@ class NativeAgentRegistryTest(unittest.TestCase):
             ),
             patch.object(
                 server_module,
-                "retained_pin_session_ids",
-                return_value=frozenset({"legacy-pin"}),
+                "hold_retained_pin_bindings",
+                return_value=contextlib.nullcontext(
+                    SimpleNamespace(session_ids=lambda: frozenset({"legacy-pin"})),
+                ),
             ),
             patch.object(
-                server_module, "_worktree_lifecycle_store", return_value=lifecycle
+                server_module,
+                "_hold_server_lifecycle_inputs",
+                return_value=contextlib.nullcontext(lifecycle),
             ),
         ):
-            with self.assertRaises(WorktreeLifecycleError):
+            with self.assertRaisesRegex(
+                WorktreeLifecycleError, "^native_reference_active$"
+            ):
                 server_module._claim_worktree_maintenance(object(), now=5)
         lifecycle.reserve_native_reference.assert_called_once()
         lifecycle.claim_maintenance.assert_not_called()
@@ -48040,13 +48071,15 @@ class NativeAgentRegistryTest(unittest.TestCase):
                     ),
                     patch.object(
                         server_module,
-                        "retained_pin_session_ids",
-                        return_value=frozenset(),
+                        "hold_retained_pin_bindings",
+                        return_value=contextlib.nullcontext(
+                            SimpleNamespace(session_ids=frozenset)
+                        ),
                     ),
                     patch.object(
                         server_module,
-                        "_worktree_lifecycle_store",
-                        return_value=lifecycle,
+                        "_hold_server_lifecycle_inputs",
+                        return_value=contextlib.nullcontext(lifecycle),
                     ),
                 ):
                     if first == "native":
@@ -48081,6 +48114,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48116,6 +48150,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48464,6 +48499,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -49267,6 +49303,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", root),
                 patch("the_hive.server.LOCK_DIR", root / "locks"),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -49316,6 +49353,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", root),
                 patch("the_hive.server.LOCK_DIR", root / "locks"),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),

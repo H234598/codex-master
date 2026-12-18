@@ -2375,9 +2375,9 @@ def _check_vault_protection_metadata(metadata, lease) -> None:
     """Compare common protection to the independently opened owner record."""
     from the_hive.hive.config import _protection_config
 
-    lease.require_accepted()
+    record = lease.read_accepted_record()
     previous = _protection_config(
-        base64.b64decode(lease.record["config_bytes_base64"], validate=True)
+        base64.b64decode(record["config_bytes_base64"], validate=True)
     ).vault_metadata
     if (
         type(metadata) is not RegisteredMetadata

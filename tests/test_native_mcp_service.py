@@ -684,3 +684,57 @@ class NativeServiceGenerationTest(unittest.TestCase):
             os.environ.pop("NOTIFY_SOCKET", None)
             with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_notify_address"):
                 native_mcp_service._notify_ready(managed=True)
+
+    def test_pool_status_refreshes_only_after_the_registry_changes(self) -> None:
+        from unittest.mock import call, patch
+        from the_hive import native_mcp_service, native_pool_status
+
+        one_second = 1_000_000_000
+        with (
+            patch.object(native_mcp_service, "monotonic_ns", side_effect=(
+                0, one_second // 2, one_second, 2 * one_second,
+            )),
+            patch.object(native_pool_status, "pool_source_stamp", side_effect=(
+                ((1,),), ((1,),), ((2,),),
+            )),
+            patch.object(native_pool_status, "read_native_pool_status", side_effect=(
+                "Hive pool v2 461 32 30 2 1", "Hive pool v2 462 32 30 3 2",
+            )) as read,
+            patch.object(native_mcp_service, "_notify_manager") as notify,
+        ):
+            refresh = native_mcp_service._pool_status_refresh()
+            for _ in range(4):
+                refresh()
+
+        self.assertEqual(read.call_count, 2)
+        self.assertEqual(notify.call_args_list, [
+            call(b"STATUS=Hive pool v2 461 32 30 2 1", required=True),
+            call(b"STATUS=Hive pool v2 462 32 30 3 2", required=True),
+        ])
+
+    def test_pool_status_withdraws_stale_counts_and_rechecks_after_a_read_error(self) -> None:
+        from unittest.mock import call, patch
+        from the_hive import native_mcp_service, native_pool_status
+
+        one_second = 1_000_000_000
+        with (
+            patch.object(native_mcp_service, "monotonic_ns", side_effect=(
+                0, one_second, 2 * one_second,
+            )),
+            patch.object(native_pool_status, "pool_source_stamp", side_effect=(
+                ((1,),), ((2,),), ((2,),),
+            )),
+            patch.object(native_pool_status, "read_native_pool_status", side_effect=(
+                "Hive pool v2 461 32 30 2 1", OSError(), "Hive pool v2 462 32 30 3 2",
+            )),
+            patch.object(native_mcp_service, "_notify_manager") as notify,
+        ):
+            refresh = native_mcp_service._pool_status_refresh()
+            for _ in range(3):
+                refresh()
+
+        self.assertEqual(notify.call_args_list, [
+            call(b"STATUS=Hive pool v2 461 32 30 2 1", required=True),
+            call(b"STATUS=Hive pool v2 unavailable", required=True),
+            call(b"STATUS=Hive pool v2 462 32 30 3 2", required=True),
+        ])

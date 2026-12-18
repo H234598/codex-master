@@ -254,6 +254,39 @@ def test_goddess_report_systemd_units_are_bounded_and_retryable():
     assert "RandomizedDelaySec=5m" in timer
 
 
+def test_fleet_overview_requires_both_services_active_for_native_pool(monkeypatch):
+    from subprocess import CompletedProcess
+    import pytest
+    from the_hive import server
+
+    monkeypatch.setattr(server.Path, "is_socket", lambda _path: True)
+    state = "active"
+
+    def show(argv, **kwargs):
+        assert argv[:3] == ["/usr/bin/systemctl", "--system", "--no-pager"]
+        return CompletedProcess(argv, 0, stdout=(
+            "Id=the-hive-native-mcp.service\nActiveState=active\n"
+            "StatusText=Hive pool v2 461 32 30 2 1\n\n"
+            f"Id=the-hive-home-broker.service\nActiveState={state}\nStatusText=\n"
+        ))
+
+    monkeypatch.setattr(server.subprocess, "run", show)
+    result = json.loads(server._fleet_overview_local_admin(active_only=True, format="json"))
+    assert result["generation"] == 461
+    assert result["agents"] == result["series"] == []
+    assert result["pool"]["enabled_accounts"] == 30
+
+    state = "inactive"
+    with pytest.raises(server.AgentError, match="fleet_overview_unavailable"):
+        server._fleet_overview_local_admin(active_only=True, format="json")
+
+    def timed_out(argv, **kwargs):
+        raise server.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(server.subprocess, "run", timed_out)
+    assert server._read_live_native_pool() is None
+
+
 def test_fleet_overview_compact_and_limit_filter_are_structured(monkeypatch):
     monkeypatch.setattr(
         server,

@@ -10,6 +10,55 @@ import pytest
 from the_hive.hive.state import HiveStateError, HiveStateStore
 
 
+@pytest.mark.parametrize("kind", ["bootstrap_seed", "accepted"])
+def test_vault_read_accepted_record_revalidates_once_and_copies(monkeypatch, kind):
+    from the_hive.hive.state import VaultProtectionError, _VaultLease
+
+    record = {"kind": kind, "values": ["held"]}
+    lease = object.__new__(_VaultLease)
+    lease._closed = True
+    lease._shared = SimpleNamespace(expected=(None, None, [{"record": record}]))
+    calls = []
+    monkeypatch.setattr(lease, "revalidate", lambda: calls.append("checked"))
+
+    if kind == "bootstrap_seed":
+        with pytest.raises(VaultProtectionError, match="vault_protection_seed_only"):
+            lease.read_accepted_record()
+    else:
+        returned = lease.read_accepted_record()
+        assert returned == record
+        returned["values"].append("local")
+        assert record["values"] == ["held"]
+
+    assert calls == ["checked"]
+
+
+def test_held_project_location_revalidates_its_access_once_on_exit():
+    from the_hive.hive.runtime import HiveRuntime
+
+    checks = []
+    access = SimpleNamespace(revalidate=lambda: checks.append("access"))
+    location = SimpleNamespace(relative_parts=(), dir_fd=3, revalidate=access.revalidate)
+    access.location = lambda _kind: location
+    binding = SimpleNamespace(common_git_identity=SimpleNamespace(key="common"))
+    registry = SimpleNamespace(
+        _bindings={"repo": binding},
+        _config_generation="config",
+        storage_generation="storage",
+        get=lambda _repo: binding,
+        storage_access=lambda *_args, **_kwargs: nullcontext(access),
+    )
+    config = SimpleNamespace(
+        repositories=[{"repo_id": "repo"}], digest="config",
+        revalidate_digest=lambda: None,
+    )
+    runtime = SimpleNamespace(config=config, repositories=registry)
+    with HiveRuntime.hold_lifecycle_project_accesses(runtime) as accesses:
+        assert accesses["repo"] is access
+        checks.clear()
+    assert checks == ["access"]
+
+
 @pytest.mark.parametrize("shared_owner", (False, True))
 def test_lifecycle_revalidates_each_distinct_owner(shared_owner: bool) -> None:
     from the_hive.hive.lifecycle_owner import revalidate_sources
