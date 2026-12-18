@@ -7,6 +7,7 @@ from hashlib import sha256
 import os
 from secrets import token_hex
 import stat
+from time import time
 
 from the_hive import fleet_home_broker_install_host_v2 as host
 from the_hive import fleet_home_broker_install_stage_v2 as stage
@@ -290,7 +291,7 @@ def _advance_v1_auth(
     record: dict,
     previous_scope: dict,
     require_masks: Callable[[], None],
-    project_access: Callable[[], tuple[ProfileCredentialBinding, bytes]],
+    project_access: Callable[[], tuple[ProfileCredentialBinding, bytes, int]],
 ) -> dict:
     mcs_pair = previous_scope["mcs_pair"]
     target = agent_start_home_path_for_mcs(mcs_pair)
@@ -306,6 +307,10 @@ def _advance_v1_auth(
             if stage._identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != home_pin:
                 raise stage._InstallStageError("host_v1_auth_renewal_unverified")
 
+        def verify_expiry(expires_at: int) -> None:
+            if type(expires_at) is not int or expires_at <= time():
+                raise stage._InstallStageError("host_v1_auth_renewal_expired")
+
         verify_home()
         renewal = record.get("v1_auth_renewal")
         payload = None
@@ -313,13 +318,15 @@ def _advance_v1_auth(
             if record["committed"]:
                 raise stage._InstallStageError("host_v1_auth_renewal_unverified")
             old_file = _v1_auth_file_pin(home, "auth.json", previous_scope["auth_sha256"], mcs_pair)
-            source, payload = project_access()
+            source, payload, expires_at = project_access()
+            verify_expiry(expires_at)
             digest = sha256(payload).hexdigest()
             if digest == previous_scope["auth_sha256"]:
                 return previous_scope
             renewal = {
                 "auth_sha256": digest,
                 "source_binding": source.binding_id,
+                "expires_at": expires_at,
                 "previous_file": list(old_file),
                 "file": None,
             }
@@ -336,6 +343,7 @@ def _advance_v1_auth(
             else:
                 if list(installed) != renewal["file"]:
                     raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+                verify_expiry(renewal["expires_at"])
                 verify_home()
                 os.fsync(home)
                 return {**previous_scope, "auth_sha256": digest}
@@ -349,17 +357,40 @@ def _advance_v1_auth(
                 raise stage._InstallStageError("host_v1_auth_renewal_unverified")
 
         verify_previous_file()
+        if renewal["expires_at"] <= time():
+            source, payload, expires_at = project_access()
+            verify_expiry(expires_at)
+            try:
+                expired_file = _v1_auth_file_pin(home, temporary, digest, mcs_pair)
+            except FileNotFoundError:
+                pass
+            else:
+                if renewal["file"] not in (None, list(expired_file)):
+                    raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+                verify_previous_file()
+                if _v1_auth_file_pin(home, temporary, digest, mcs_pair) != expired_file:
+                    raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+                os.unlink(temporary, dir_fd=home)
+                os.fsync(home)
+            digest = sha256(payload).hexdigest()
+            temporary = ".the-hive-v1-auth-" + digest
+            renewal.update(auth_sha256=digest, source_binding=source.binding_id, expires_at=expires_at, file=None)
+            _write(journal, _RECEIPT, record)
+
         try:
             staged_file = _v1_auth_file_pin(home, temporary, digest, mcs_pair)
         except FileNotFoundError:
             if renewal["file"] is not None:
                 raise stage._InstallStageError("host_v1_auth_renewal_unverified") from None
             if payload is None:
-                source, payload = project_access()
+                source, payload, expires_at = project_access()
+                verify_expiry(expires_at)
                 digest = sha256(payload).hexdigest()
                 temporary = ".the-hive-v1-auth-" + digest
-                if (renewal["auth_sha256"], renewal["source_binding"]) != (digest, source.binding_id):
-                    renewal.update(auth_sha256=digest, source_binding=source.binding_id)
+                if (renewal["auth_sha256"], renewal["source_binding"], renewal["expires_at"]) != (
+                    digest, source.binding_id, expires_at,
+                ):
+                    renewal.update(auth_sha256=digest, source_binding=source.binding_id, expires_at=expires_at)
                     _write(journal, _RECEIPT, record)
             staged_file = _stage_v1_auth(home, temporary, payload, digest, mcs_pair)
         if renewal["file"] is None:
@@ -371,6 +402,7 @@ def _advance_v1_auth(
         verify_previous_file()
         if _v1_auth_file_pin(home, temporary, digest, mcs_pair) != staged_file:
             raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+        verify_expiry(renewal["expires_at"])
         os.replace(temporary, "auth.json", src_dir_fd=home, dst_dir_fd=home)
         os.fsync(home)
         verify_home()
@@ -500,7 +532,7 @@ def apply_prepared_control_release_successor(
         legacy = selection._legacy_source_from_selection(authority)
         read_legacy, _ = held.enter_context(selection._lease_legacy_source(root, legacy))
 
-        def project_access() -> tuple[ProfileCredentialBinding, bytes]:
+        def project_access() -> tuple[ProfileCredentialBinding, bytes, int]:
             from the_hive.fleet_root_system_bus import _decode_pool_snapshot
             from the_hive.fleet_v1_boot_owner import _project_renewed_v1_access
 
@@ -535,6 +567,9 @@ def apply_prepared_control_release_successor(
             read_legacy()
             require_admission_mount(runtime, legacy.admission_lock_identity + legacy.owner)
             selection._require_protected_v1_stage(root, _OWNER, stage_scope)
+            renewal = record.get("v1_auth_renewal")
+            if renewal is not None and renewal["expires_at"] <= time():
+                raise stage._InstallStageError("host_v1_auth_renewal_expired")
             if stage._read_host_asset_pin(root, registry, _OWNER) != registry_pin:
                 raise stage._InstallStageError(_ERROR)
             if worker_ledger is not None:

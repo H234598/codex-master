@@ -43,6 +43,7 @@ from the_hive.codex_usage_credential_authority import (
     _OpenAIProfileQualificationInput,
     _STATE_DIRECTORY_BACKING_ID,
     _StagedV1CanaryAuth,
+    _decode_base64url,
     _binding_id as _valid_worker_binding_id,
 )
 from the_hive.fleet_agent_launcher import _check_v2_program, _check_v2_staged_auth_file
@@ -1575,7 +1576,7 @@ def _project_renewed_v1_access(
     operator_owner: tuple[int, int],
     snapshot: FleetSnapshotV2,
     stage: dict,
-) -> tuple[ProfileCredentialBinding, bytes]:
+) -> tuple[ProfileCredentialBinding, bytes, int]:
     """Project renewed access for the same enrolled GPT1 backend."""
     from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
 
@@ -1605,7 +1606,10 @@ def _project_renewed_v1_access(
         ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
         with credentials._lock:
             credentials._require_open()
-            return qualified, credentials._managed_access_only_auth(entry, qualified.binding_id)
+            payload = credentials._managed_access_only_auth(entry, qualified.binding_id)
+        token = json.loads(payload)["tokens"]["access_token"]
+        expiry = json.loads(_decode_base64url(token.split(".")[1]))["exp"]
+        return qualified, payload, expiry
 
 
 def qualify_worker_gpt1(

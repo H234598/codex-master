@@ -14,14 +14,15 @@ from the_hive import fleet_home_broker_successor_v2 as successor
 from the_hive import fleet_home_broker_install_selinux_v2 as selinux_install
 from the_hive.codex_usage_credential_authority import ProfileCredentialBinding
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError
 from the_hive.fleet_registry import FleetSnapshot
 from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.worker_spawn_ledger import LedgerRevision, SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _encode_state
 
 
-@pytest.mark.parametrize("interrupt", [False, True])
-def test_v1_auth_renewal_recovers_without_reopening_source(tmp_path, monkeypatch, interrupt):
+@pytest.mark.parametrize("interrupt", [None, "published", "expired_before_publish"])
+def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, monkeypatch, interrupt):
     root = tmp_path / "pid1"
     home = root / "v1"
     home.mkdir(parents=True, mode=0o700)
@@ -29,6 +30,7 @@ def test_v1_auth_renewal_recovers_without_reopening_source(tmp_path, monkeypatch
     receipts.mkdir(mode=0o700)
     old_auth = b"old authenticated access"
     new_auth = b"renewed authenticated access"
+    latest = b"requalified authenticated access"
     old = home / "auth.json"
     old.write_bytes(old_auth)
     old.chmod(0o400)
@@ -61,29 +63,54 @@ def test_v1_auth_renewal_recovers_without_reopening_source(tmp_path, monkeypatch
     record = {"committed": False}
     projections = []
     replace_file = os.replace
+    clock = 1000
+    monkeypatch.setattr(successor, "time", lambda: clock)
 
     def project_access():
-        projections.append(True)
-        return source, new_auth
+        projections.append(clock)
+        return source, new_auth if clock == 1000 else latest, clock + 1
 
     def replace_and_interrupt(name, target, **kwargs):
+        if target == "auth.json" and interrupt == "expired_before_publish":
+            raise RuntimeError("interrupted while publishing auth")
         replace_file(name, target, **kwargs)
         if target == "auth.json":
-            raise RuntimeError("interrupted after publishing auth")
+            raise RuntimeError("interrupted while publishing auth")
 
     with ExitFds(root, home, receipts) as (root_fd, _, receipts_fd):
         if interrupt:
             monkeypatch.setattr(successor.os, "replace", replace_and_interrupt)
-            with pytest.raises(RuntimeError, match="after publishing auth"):
+            with pytest.raises(RuntimeError, match="while publishing auth"):
                 successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
             record = successor._read(receipts_fd, successor._RECEIPT)
             monkeypatch.setattr(successor.os, "replace", replace_file)
+        if interrupt == "expired_before_publish":
+            assert old.read_bytes() == old_auth
+            clock = 1002
         renewed = successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
-        assert renewed == {**original, "auth_sha256": sha256(new_auth).hexdigest()}
-        assert projections == [True]
-        assert old.read_bytes() == new_auth
+        expected = latest if clock == 1002 else new_auth
+        assert renewed == {**original, "auth_sha256": sha256(expected).hexdigest()}
+        assert projections == ([1000, 1002] if clock == 1002 else [1000])
+        assert old.read_bytes() == expected
         assert record["v1_auth_renewal"]["source_binding"] == source.binding_id
         assert not list(home.glob(".the-hive-v1-auth-*"))
+
+
+def test_v1_auth_staging_write_error_leaves_no_credential_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(successor, "_V1_BACKING_OWNER", (os.geteuid(), os.getegid()))
+
+    def fail_before_yield(*_args):
+        raise OSError("test credential metadata error")
+
+    monkeypatch.setattr(successor.os, "fchmod", fail_before_yield)
+    home = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    payload = b"private synthetic access"
+    try:
+        with pytest.raises(FleetHomeV2CutoverError, match="fleet_home_v2_stage_invalid"):
+            successor._stage_v1_auth(home, "auth", payload, sha256(payload).hexdigest(), "c1,c9")
+        assert not list(tmp_path.iterdir())
+    finally:
+        os.close(home)
 
 
 @pytest.mark.parametrize("scenario", ["regular", "bootstrap", "foreign_account", "missing_renewal"])
@@ -417,7 +444,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             require_masks()
             assert renew_auth and previous_stage == stage_scope
             expected_stage = renewed_scope
-            record["v1_auth_renewal"] = {"source_binding": renewed_binding}
+            record["v1_auth_renewal"] = {"source_binding": renewed_binding, "expires_at": 2**40}
             successor._write(descriptor, successor._RECEIPT, record)
             return renewed_scope
 

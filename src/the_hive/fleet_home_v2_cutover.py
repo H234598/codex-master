@@ -369,9 +369,19 @@ class LocalFleetHomeV2Filesystem:
                 or current.size != len(data)
             ):
                 raise FleetHomeV2CutoverError("fleet_home_v2_stage_invalid")
-        except FleetHomeV2CutoverError:
-            raise
-        except OSError as exc:
+        except (FleetHomeV2CutoverError, OSError) as exc:
+            try:
+                opened = os.fstat(file_fd)
+                named = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino):
+                    os.unlink(name, dir_fd=parent_fd)
+                    self.fsync_directory(parent_fd)
+            except FileNotFoundError:
+                pass
+            except OSError as cleanup:
+                raise FleetHomeV2CutoverError("fleet_home_v2_stage_cleanup_failed") from cleanup
+            if isinstance(exc, FleetHomeV2CutoverError):
+                raise
             raise FleetHomeV2CutoverError("fleet_home_v2_stage_invalid") from exc
         else:
             yield file_fd
