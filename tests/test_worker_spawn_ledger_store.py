@@ -90,6 +90,23 @@ def _next(state, **changes):
     )
 
 
+def _mock_worker_observer(monkeypatch, owner, *, uid, gid, home):
+    account = SimpleNamespace(pw_name="operator", pw_gid=gid, pw_dir=str(home))
+    monkeypatch.setattr(owner.pwd, "getpwuid", lambda actual_uid: account if actual_uid == uid else None)
+    monkeypatch.setattr(owner.os, "getgrouplist", lambda user, group: [group + 1, group])
+
+
+def test_worker_observer_rejects_a_mismatched_registered_account(tmp_path, monkeypatch):
+    from the_hive import native_worker_project_owner as owner
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
+
+    _mock_worker_observer(monkeypatch, owner, uid=1000, gid=1000, home=tmp_path)
+    with pytest.raises(WorkerProjectHandoffError, match="worker_project_observer_unverified"):
+        owner._vault_observer_process_options(
+            uid=1000, gid=1000, home=str(tmp_path), user="different",
+        )
+
+
 @pytest.mark.parametrize("outcome", ("restore", "replay", "changed_plan"))
 def test_native_worker_return_acknowledges_only_restored_or_already_completed_use(state_root, monkeypatch, outcome):
     from the_hive import native_worker_project_owner as owner
@@ -120,6 +137,7 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
     touched = []
 
     def launch(argv, **kwargs):
+        assert kwargs["extra_groups"] == (gid, gid + 1)
         private, original = kwargs["pass_fds"]
         assert original == owner_pidfd and str(private) in argv
         code = (
@@ -142,6 +160,7 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
         assert raw == plan
         touched.append(True)
 
+    _mock_worker_observer(monkeypatch, owner, uid=uid, gid=gid, home=state_root)
     monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
     monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
     monkeypatch.setattr(owner.subprocess, "Popen", launch)
@@ -1215,7 +1234,7 @@ def test_native_project_owner_borrows_a_descriptor_from_the_operator_child(state
     children = []
 
     def launch(argv, **scope):
-        assert (scope["user"], scope["group"], scope["extra_groups"]) == (uid, gid, ())
+        assert (scope["user"], scope["group"], scope["extra_groups"]) == (uid, gid, (gid, gid + 1))
         child_fd, original_fd = scope["pass_fds"]
         assert original_fd == owner_pidfd and str(child_fd) in argv
         code = (
@@ -1232,6 +1251,7 @@ def test_native_project_owner_borrows_a_descriptor_from_the_operator_child(state
         children.append(child)
         return child
 
+    _mock_worker_observer(monkeypatch, owner, uid=uid, gid=gid, home=state_root)
     monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
     monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
     monkeypatch.setattr(owner, "run_worker_host_mount_operation", lambda operation: operation())

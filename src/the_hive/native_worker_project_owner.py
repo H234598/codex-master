@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import pwd
 import socket
 import stat
 import select
@@ -203,6 +204,29 @@ def _worker_capacity_ready(gate: dict) -> bool:
     )
 
 
+def _vault_observer_process_options(
+    *, uid: int, gid: int, home: str, user: str,
+) -> dict[str, object]:
+    """Run the pinned Host owner as the desktop Vault observer."""
+    try:
+        account = pwd.getpwuid(uid)
+        if (account.pw_name, account.pw_gid, account.pw_dir) != (user, gid, home):
+            raise WorkerProjectHandoffError("worker_project_observer_unverified")
+        groups = tuple(sorted(set(os.getgrouplist(user, gid))))
+    except (KeyError, OSError) as exc:
+        raise WorkerProjectHandoffError("worker_project_observer_unverified") from exc
+    return {
+        "user": uid,
+        "group": gid,
+        "extra_groups": groups,
+        "cwd": "/",
+        "env": {
+            "HOME": home, "USER": user, "LOGNAME": user,
+            "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+        },
+    }
+
+
 def serve_capacity_child() -> int:
     """Keep the existing probe publication lock held through one broker effect."""
     from the_hive.hive.hourly_probe import probe_capacity_guard
@@ -331,10 +355,9 @@ def read_operator_worker_assignment(
     child = run_worker_host_mount_operation(partial(
         subprocess.run,
         [sys.executable, "-I", "-B", "-c", _AUTHORIZATION_CHILD, str(image / "src")],
-        user=uid, group=gid, extra_groups=(), cwd="/",
-        env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=remaining / 1e9, check=False,
+        **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
     ))
     if child.returncode != 0:
         raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
@@ -571,10 +594,10 @@ def plan_operator_worker_project(
             subprocess.run,
             [sys.executable, "-I", "-B", "-c", _PROJECT_PLAN_CHILD, str(image / "src"),
              str(operator.fileno()), str(broker_pid), str(broker_pidfd), *(str(value) for value in projection)],
-            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=(operator.fileno(), broker_pidfd),
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=(operator.fileno(), broker_pidfd),
             input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=remaining / 1e9, check=False,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
     header, _, plan = child.stdout.partition(b"\n")
     if not projection[2] and child.returncode == 0 and child.stdout == b"OK":
@@ -651,10 +674,10 @@ def bind_operator_worker_runtime(
             subprocess.run,
             [sys.executable, "-I", "-B", "-c", _PROJECT_BIND_CHILD, str(image / "src"),
              *(str(fd) for fd in held)],
-            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=held,
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=held,
             input=observed.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=remaining / 1e9, check=False,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
     if child.returncode != 0 or not 1 <= len(child.stdout) <= _LEASE_BYTES:
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
@@ -835,9 +858,9 @@ def return_operator_worker_project(
             subprocess.Popen,
             [sys.executable, "-I", "-B", "-c", _PROJECT_RETURN_CHILD, str(image / "src"),
              *(str(fd) for fd in child_fds), str(deadline_ns)],
-            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=child_fds,
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=child_fds,
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
         held.callback(_stop_worker, worker)
         child.close()
@@ -912,9 +935,9 @@ def borrow_operator_worktree(
             subprocess.Popen,
             [sys.executable, "-I", "-B", "-c", _CHILD, str(image / "src"),
              str(child.fileno()), str(owner_pidfd), request.encode().hex(), str(deadline_ns)],
-            user=uid, group=gid, extra_groups=(), pass_fds=(child.fileno(), owner_pidfd), cwd="/",
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=(child.fileno(), owner_pidfd),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
         held.callback(_stop_worker, worker)
         held.callback(supervisor.close)
