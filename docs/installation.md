@@ -207,6 +207,13 @@ Repeating preparation verifies the existing package and preserves its inode.
 Host unit and policy installation, active release selection, and boot approval
 require their own qualified owner steps.
 
+For an authorized `host-successor` that uses `--renew-v1-gpt1`, invoke the
+verified operator with `/usr/bin/python3 -IB`. The credential owner uses
+the system-installed D-Bus and signature verification libraries. Isolated
+mode continues to exclude the user's site-packages and Python environment
+overrides. The Root operator must verify that these libraries are available
+before entering the quiescence window for the successor.
+
 ## After an authorized installation
 
 Use `./scripts/the-hive-runtime-service verify --home <absolute-home>` for the

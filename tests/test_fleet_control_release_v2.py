@@ -1422,6 +1422,25 @@ def test_root_entry_rejects_mixed_bundle_bytes_before_runtime_import(tmp_path):
         read_approved(str(tmp_path), digest)
 
 
+def test_root_entry_requires_system_site_packages_for_gpt1_renewal(tmp_path):
+    script = Path(__file__).parents[1] / "scripts/the-hive-home-broker-release-v2"
+    result = subprocess.run(
+        [
+            sys.executable, "-ISB", str(script), "host-successor",
+            "--artifact-dir", str(tmp_path / "must-not-open"),
+            "--manifest-sha256", "a" * 64,
+            "--previous-manifest-sha256", "b" * 64,
+            "--canary-mcs-pair", "c109,c497",
+            "--renew-v1-gpt1",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "--renew-v1-gpt1 requires isolated system Python with site-packages enabled (-IB)" in result.stderr
+
+
 def test_root_entry_rejects_bad_review_pin_before_native_import(tmp_path, monkeypatch):
     script = Path(__file__).parents[1] / "scripts/the-hive-home-broker-release-v2"
     publish = runpy.run_path(str(script))["_publish_review"]
@@ -1462,8 +1481,11 @@ _, archives = operator['_read_approved_release'](sys.argv[2], sys.argv[3])
 with operator['_lease_approved_runtime'](archives):
     from the_hive.fleet_home_broker_selection_v2 import apply_prepared_control_release_pool_selection
     from the_hive.fleet_home_broker_successor_v2 import apply_prepared_control_release_successor
+    from the_hive import runtime_process
     from the_hive.selection import TaskKind
 
+assert runtime_process.__file__.startswith('/proc/self/fd/')
+assert 'the_hive.maintenance_reference_scan' not in sys.modules
 assert callable(apply_prepared_control_release_pool_selection)
 assert callable(apply_prepared_control_release_successor)
 assert TaskKind.SIMPLE.value == 'simple'

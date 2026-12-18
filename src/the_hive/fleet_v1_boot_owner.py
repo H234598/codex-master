@@ -11,6 +11,7 @@ from io import BytesIO
 import json
 import os
 from pathlib import Path
+import pwd
 from secrets import token_hex
 import socket
 import stat
@@ -42,6 +43,7 @@ from the_hive.codex_usage_credential_authority import (
     _OpenAIProfileQualificationInput,
     _STATE_DIRECTORY_BACKING_ID,
     _StagedV1CanaryAuth,
+    _decode_base64url,
     _binding_id as _valid_worker_binding_id,
 )
 from the_hive.fleet_agent_launcher import _check_v2_program, _check_v2_staged_auth_file
@@ -54,7 +56,7 @@ from the_hive.fleet_control_release_v2 import (
     encode_control_release_v2,
     verify_systemd_units_payload,
 )
-from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent, _systemctl
+from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent, _read_receipt, _systemctl
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS as _INSTALL_DIRECTORY_FLAGS,
     _ControlReleaseHostAsset,
@@ -68,6 +70,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
 from the_hive.fleet_home_broker_selection_v2 import (
+    _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
     _regular_pool_base_bytes,
     _require_protected_v1_stage,
@@ -147,6 +150,7 @@ def _require_installed_v1_selection(
     stage: dict,
     *,
     publish: bool = False,
+    accept_renewed_access: bool = False,
 ):
     owner = (0, 0)
     with ExitStack() as locked:
@@ -162,14 +166,29 @@ def _require_installed_v1_selection(
                 _open_at(install, name, _INSTALL_DIRECTORY_FLAGS)
             )
             fcntl.flock(receipts, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            selected_stage = stage
+            if accept_renewed_access:
+                receipt = _read_receipt(receipts, owner, name=_POOL_SELECTION_RECEIPT)
+                if receipt is not None:
+                    authority = receipt["scope"]["authority"]
+                    current_stage = authority["v1_stage"]
+                    if current_stage != stage:
+                        if (
+                            {**current_stage, "auth_sha256": stage["auth_sha256"]} != stage
+                            or not _valid_worker_binding_id(authority["v1_auth_source_binding"])
+                        ):
+                            root._fail("control2_boot_activation_selection_mismatch")
+                        selected_stage = current_stage
             legacy, selected_sha256 = _require_selected_v1_stage(
-                install, receipts, owner, release, boot, registry_sha256, stage
+                install, receipts, owner, release, boot, registry_sha256, selected_stage
             )
             read_legacy_source, admission_fd = locked.enter_context(
                 _lease_legacy_source(pid1_root, legacy)
             )
-            _require_protected_v1_stage(pid1_root, owner, stage)
-        except (OSError, _InstallStageError, LegacyAdmissionFenceError):
+            _require_protected_v1_stage(pid1_root, owner, selected_stage)
+            if selected_stage is not stage:
+                stage["auth_sha256"] = selected_stage["auth_sha256"]
+        except (KeyError, OSError, TypeError, ValueError, _InstallStageError, LegacyAdmissionFenceError):
             root._fail("control2_boot_activation_selection_mismatch")
 
         def verify_legacy_source() -> FleetSnapshot:
@@ -428,6 +447,7 @@ def _qualify_installed_v1(
             boot,
             sha256(raw_registry).hexdigest() if queen_mcp_peer is not None else None,
             selected_stage,
+            accept_renewed_access=queen_mcp_peer is None,
         ) as (read_legacy, legacy, _, selected_sha256):
             legacy_admission = legacy.admission_lock_identity + legacy.owner
             if queen_mcp_peer is None:
@@ -570,7 +590,7 @@ def _qualify_installed_v1(
             "broker_group": broker_group,
             "runtime_directory": asdict(runtime),
             "credential_binding_id": profile.credential_binding_id,
-            "staged_auth_sha256": staged_auth.auth_sha256,
+            "staged_auth_sha256": selected_stage["auth_sha256"],
             "backend_account_sha256": staged_auth.account_sha256,
             "home_parent": asdict(home_parent),
             "home": asdict(pending.home),
@@ -1501,14 +1521,26 @@ def plan_worker_project_once(
 def _lease_worker_credentials(
     authority: _InstalledWorkerProjectAuthority, operator_home: Path, operator_uid: int, operator_gid: int,
 ) -> Iterator[tuple[Path, CodexUsageCredentialAuthority]]:
-    if authority.operator_owner != (operator_uid, operator_gid) or not operator_home.is_absolute():
+    if authority.operator_owner != (operator_uid, operator_gid):
+        root._fail("root_worker_home_scope_unverified")
+    with _lease_codex_usage_credentials(
+        authority.pid1_root, operator_home, operator_uid, operator_gid,
+    ) as credentials:
+        yield credentials
+
+
+@contextmanager
+def _lease_codex_usage_credentials(
+    pid1_root: int, operator_home: Path, operator_uid: int, operator_gid: int,
+) -> Iterator[tuple[Path, CodexUsageCredentialAuthority]]:
+    if not operator_home.is_absolute():
         root._fail("root_worker_home_scope_unverified")
     usage = operator_home / ".local/share/codex-usage"
     with ExitStack() as held:
-        profiles = root._openat2(authority.pid1_root, str(usage / "profiles").removeprefix("/"), root._DIRECTORY_FLAGS)
+        profiles = root._openat2(pid1_root, str(usage / "profiles").removeprefix("/"), root._DIRECTORY_FLAGS)
         held.callback(os.close, profiles)
         key = root._openat2(
-            authority.pid1_root, "var/lib/codex-master-home-broker/.v1-gpt1-qualification/binding.key",
+            pid1_root, "var/lib/codex-master-home-broker/.v1-gpt1-qualification/binding.key",
             os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
         )
         held.callback(os.close, key)
@@ -1537,6 +1569,47 @@ def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier
         _open_at(parent, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC) as jwks,
     ):
         return _OpenAIAccessTokenVerifier(jwks)
+
+
+def _project_renewed_v1_access(
+    pid1_root: int,
+    operator_owner: tuple[int, int],
+    snapshot: FleetSnapshotV2,
+    stage: dict,
+) -> tuple[ProfileCredentialBinding, bytes, int]:
+    """Project renewed access for the same enrolled GPT1 backend."""
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    uid, gid = operator_owner
+    operator = pwd.getpwuid(uid)
+    if operator.pw_gid != gid or stage["profile"] != "GPT1":
+        root._fail("control2_v1_credential_renewal_unverified")
+    registered_binding = stage["credential_binding_id"]
+    routes = [
+        account_ref
+        for account_ref, profile_id, binding in registered_worker_account_profiles(snapshot)
+        if profile_id == "GPT1" and binding == registered_binding
+    ]
+    if len(routes) != 1:
+        root._fail("control2_v1_credential_renewal_unverified")
+    with _lease_codex_usage_credentials(
+        pid1_root, Path(operator.pw_dir), uid, gid,
+    ) as (usage, credentials):
+        account_id = _usage_account_for_profile(usage, "GPT1", uid)
+        backend = _queen_usage_account(usage, account_id, uid)["backend_account_id"]
+        if sha256(backend.encode("ascii")).hexdigest() != stage["account_sha256"]:
+            root._fail("control2_v1_credential_renewal_unverified")
+        entry = _OpenAIProfileQualificationInput(
+            routes[0], "GPT1", backend, True,
+            access_verifier=_worker_openai_access_verifier(pid1_root),
+        )
+        ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
+        with credentials._lock:
+            credentials._require_open()
+            payload = credentials._managed_access_only_auth(entry, qualified.binding_id)
+        token = json.loads(payload)["tokens"]["access_token"]
+        expiry = json.loads(_decode_base64url(token.split(".")[1]))["exp"]
+        return qualified, payload, expiry
 
 
 def qualify_worker_gpt1(

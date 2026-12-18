@@ -149,8 +149,10 @@ def test_producer_releases_ram_only_after_bound_post_exit_reference_proof(monkey
         finish_ram_teardown=finish_ram,
         finish_producer=finish_producer,
     )
-    monkeypatch.setattr(runtime, "begin_producer_teardown", lambda *_args, **_kwargs: root)
-    monkeypatch.setattr(runtime, "inspect_after_producer_exit", post_exit)
+    from the_hive import maintenance_reference_scan
+
+    monkeypatch.setattr(maintenance_reference_scan, "begin_producer_teardown", lambda *_args, **_kwargs: root)
+    monkeypatch.setattr(maintenance_reference_scan, "inspect_after_producer_exit", post_exit)
     monkeypatch.setattr(runtime.os, "waitid", waitid)
     monkeypatch.setattr(runtime.selectors, "DefaultSelector", ReadyAfterTeardown)
     monkeypatch.setattr(owner, "_command", commands.append)

@@ -70,15 +70,6 @@ from the_hive.runtime_layout import (
     RuntimeLayout,
     validate_runtime_metadata,
 )
-from the_hive.maintenance_reference_scan import (
-    ACTIVE,
-    CLEAR,
-    REFERENCE_OBSERVER_SOCKET,
-    begin_producer_teardown,
-    inspect_after_producer_exit,
-    inspect_producer_remotely,
-)
-
 
 DEFAULT_STDOUT_LIMIT = 256 * 1024
 DEFAULT_STDERR_LIMIT = 64 * 1024
@@ -2997,6 +2988,8 @@ def _producer_reference_visibility(*, require_mount_view: bool = False) -> None:
     Namespace/mount identities are checked again against the actual mount on
     completion. This qualification does not promise that permissions stay valid.
     """
+    from the_hive.maintenance_reference_scan import CLEAR, REFERENCE_OBSERVER_SOCKET, inspect_producer_remotely
+
     # A nested PID view cannot qualify host reference absence. The real user
     # manager must be visible with the same PID namespace through its bound
     # runtime socket. SO_PEERCRED is kernel supplied (an invisible ancestor has
@@ -4968,6 +4961,8 @@ class ProjectProducer:
             # disk references remain the maintenance owner's separate gate.
             self._quality.revalidate_disk_completion(self)
             return
+        from the_hive.maintenance_reference_scan import ACTIVE, CLEAR, REFERENCE_OBSERVER_SOCKET, inspect_producer_remotely
+
         namespace, ram_device, start = self._producer_reference_target()
         verdict = inspect_producer_remotely(
             REFERENCE_OBSERVER_SOCKET,
@@ -4999,6 +4994,9 @@ class ProjectProducer:
             self._finish(resources)
 
     def _finish(self, resources: contextlib.ExitStack) -> None:
+        from the_hive.maintenance_reference_scan import (
+            ACTIVE, CLEAR, REFERENCE_OBSERVER_SOCKET, begin_producer_teardown, inspect_after_producer_exit,
+        )
         from the_hive.worktree_lifecycle import (
             RamRuntimeEndEvidence,
             RamDurableResultsEvidence,
