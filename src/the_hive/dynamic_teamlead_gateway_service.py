@@ -224,7 +224,8 @@ def _serve_regular_start(
 
         try:
             reply = request_regular_teamlead_start(
-                bus, authorization, deadline_ns=deadline_ns, on_challenge=request_model,
+                bus, authorization, deadline_ns=deadline_ns,
+                on_challenge=request_model if authorization.worker_delivery is None else None,
             )
         except (dbus.DBusException, ValueError, OSError, NativeBindingError):
             reply = None

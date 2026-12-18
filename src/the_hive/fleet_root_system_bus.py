@@ -7561,6 +7561,8 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("control2_ingress_unavailable")
                         recent[proof.request_id] = proof.issued_ns + _QUEEN_SCOPE_LIFETIME_NS
                         require_current()
+                        if proof.worker_delivery is not None:
+                            _fail("native_teamlead_delivery_unavailable")
                         requested = False
 
                         def request_model(model: RegularModelChallenge) -> bool:

@@ -28,7 +28,7 @@ from the_hive.dynamic_teamlead_model_evidence import (
 from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, SystemBusDynamicTeamleadStartControl
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 from the_hive.native_owner_dispatch import current_native_owner
-from the_hive.queen_start_authorization import send_gateway_queen_start_authorization
+from the_hive.queen_start_authorization import QueenWorkerDelivery, send_gateway_queen_start_authorization
 
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
 _PROBE_REQUEST_ID = re.compile(r"(?!0{32})[0-9a-f]{32}", re.ASCII)
@@ -213,6 +213,7 @@ def _send_regular_authorization(
     endpoint: socket.socket, deadline_ns: int, *, resume_thread_id: str | None = None,
     review_assignment_id: str | None = None,
     include_thread_id: bool = False,
+    worker_delivery: QueenWorkerDelivery | None = None,
 ) -> str:
     registrar = current_native_owner().registrar
     if registrar is None:
@@ -226,6 +227,7 @@ def _send_regular_authorization(
             resume_thread_id=resume_thread_id,
             review_assignment_id=review_assignment_id,
             include_thread_id=include_thread_id,
+            worker_delivery=worker_delivery,
         )
         return authorization.request_id
 
@@ -251,6 +253,7 @@ def _prepare_regular_model(
 def lease_installed_gateway_start_control(
     *, resume_thread_id: str | None = None, review_assignment_id: str | None = None,
     include_thread_id: bool = False,
+    worker_delivery: QueenWorkerDelivery | None = None,
 ) -> Iterator[
     SystemBusDynamicTeamleadStartControl | None
 ]:
@@ -263,7 +266,8 @@ def lease_installed_gateway_start_control(
             binding = _read_client_binding(runtime)
             _require_current_mcp(binding)
             if (
-                (resume_thread_id is not None or review_assignment_id is not None or include_thread_id)
+                (resume_thread_id is not None or review_assignment_id is not None
+                 or include_thread_id or worker_delivery is not None)
                 and type(binding) is not RegularGatewayMCPBinding
             ):
                 raise GatewaySocketError("gateway_client_binding_invalid")
@@ -282,10 +286,12 @@ def lease_installed_gateway_start_control(
                     _send_regular_authorization, endpoint, resume_thread_id=resume_thread_id,
                     review_assignment_id=review_assignment_id,
                     include_thread_id=include_thread_id,
+                    worker_delivery=worker_delivery,
                 )
-                prepare_regular = partial(
-                    _prepare_regular_model, resuming=resume_thread_id is not None,
-                )
+                if worker_delivery is None:
+                    prepare_regular = partial(
+                        _prepare_regular_model, resuming=resume_thread_id is not None,
+                    )
             elif binding.probe_request_id is not None:
                 prepare = partial(
                     prepare_start_model_evidence,

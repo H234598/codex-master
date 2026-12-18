@@ -93,6 +93,7 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
 @pytest.mark.skipif(os.getuid() == 0, reason="The Gateway caller is non-root")
 @pytest.mark.parametrize("drift", (
     None, "worker", "request", "fd", "resume", "sealed_resume", "review", "sealed_review", "both",
+    "delivery", "sealed_delivery", "delivery_and_resume",
 ))
 def test_gateway_reads_only_the_connected_workers_start_scope(
     monkeypatch, tmp_path, drift,
@@ -111,6 +112,7 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
             "b" * 32, "queen", "repository", peer, grant.monotonic_ns(),
         )
         thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
+        delivery = grant.QueenWorkerDelivery("c" * 32, "tl-" + "d" * 32)
         stored = scope
         if drift == "worker":
             stored = replace(
@@ -122,6 +124,8 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
             stored = replace(scope, resume_thread_id=thread_id)
         elif drift == "sealed_review":
             stored = replace(scope, review_assignment_id=thread_id)
+        elif drift == "sealed_delivery":
+            stored = replace(scope, worker_delivery=delivery)
         sealed = os.memfd_create("start-scope", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         held.callback(os.close, sealed)
         os.write(sealed, grant.encode_queen_start_authorization(stored))
@@ -145,10 +149,11 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
             held.enter_context(side)
             side.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         options = {
-            "resume_thread_id": thread_id if drift in {"resume", "both"} else None,
+            "resume_thread_id": thread_id if drift in {"resume", "both", "delivery_and_resume"} else None,
             "review_assignment_id": thread_id if drift in {"review", "both"} else None,
+            "worker_delivery": delivery if drift in {"delivery", "delivery_and_resume"} else None,
         }
-        if drift == "both":
+        if drift in {"both", "delivery_and_resume"}:
             with pytest.raises(NativeBindingError, match="queen_start_authorization_invalid"):
                 grant.send_gateway_queen_start_authorization(
                     caller, scope, sealed, deadline_ns=deadline, **options,
@@ -158,7 +163,7 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
                 gateway.recv(1)
             return
         grant.send_gateway_queen_start_authorization(caller, scope, sealed, deadline_ns=deadline, **options)
-        if drift in (None, "resume", "review"):
+        if drift in (None, "resume", "review", "delivery"):
             with grant.lease_gateway_queen_start_authorization(
                 gateway, deadline_ns=deadline,
             ) as observed:
