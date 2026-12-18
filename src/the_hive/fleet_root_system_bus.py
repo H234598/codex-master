@@ -7,7 +7,6 @@ from contextlib import AbstractContextManager, ExitStack, closing, contextmanage
 from dataclasses import asdict, dataclass, replace, field as dataclass_field
 from datetime import UTC, datetime, timedelta
 import ctypes
-from enum import Enum
 from functools import partial
 from hashlib import sha256
 import json
@@ -80,7 +79,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     _send as _send_gateway_peer_packet,
     require_gateway_socket_peer,
 )
-from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, _MODEL_CHALLENGE
+from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, _MODEL_CHALLENGE, confirmed_thread_id
 from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerCoordinatorDenied,
     DynamicWorkerPreStartPortV1,
@@ -4105,8 +4104,9 @@ class _RootManagedAgentSession(_NonTransferable):
             self._launch_resources.close()
 
 
-class _RegularPoolStartOutcome(Enum):
-    ADOPTED = "adopted"
+@dataclass(frozen=True, slots=True)
+class _RegularPoolStarted:
+    thread_id: str
 
 
 def _require_worker_family_exit(session: _RootManagedAgentSession, stop: int) -> None:
@@ -7224,7 +7224,7 @@ class HomeBrokerControlService(dbus.service.Object):
             deadline: int,
             require_current: Callable[[], None],
             request_model: Callable[[RegularModelChallenge], bool],
-        ) -> bool | _RegularPoolStartOutcome:
+        ) -> bool | _RegularPoolStarted:
             review = None
             review_cancelled = None
             if proof.review_assignment_id is not None:
@@ -7413,7 +7413,7 @@ class HomeBrokerControlService(dbus.service.Object):
                             account_releasable = True
                             # An accepted review must reach its result collector even if the
                             # requesting process exits before the regular ingress can reply.
-                            return True if review is not None else _RegularPoolStartOutcome.ADOPTED
+                            return True if review is not None else _RegularPoolStarted(session.thread.thread_id)
                         finally:
                             if not adopted:
                                 if type(session) is _RootManagedAgentSession:
@@ -7435,7 +7435,7 @@ class HomeBrokerControlService(dbus.service.Object):
     def run_regular_starts(
         self,
         helper: _Pid1UnitFileSpec,
-        start: Callable[..., bool | _RegularPoolStartOutcome],
+        start: Callable[..., bool | _RegularPoolStarted],
         *,
         model_challenges: bool = False,
     ) -> None:
@@ -7583,8 +7583,12 @@ class HomeBrokerControlService(dbus.service.Object):
                         started = start(*args, request_model) if model_challenges else start(*args)
                         if started is True:
                             require_current()
-                        if started is True or started is _RegularPoolStartOutcome.ADOPTED:
+                        if started is True or type(started) is _RegularPoolStarted:
                             result = _started_dynamic_teamlead_control2_result()
+                        if type(started) is _RegularPoolStarted and proof.include_thread_id:
+                            require_current()
+                            if confirmed_thread_id(started.thread_id):
+                                result = (3, "started", started.thread_id)
             except Exception as error:
                 _report_control2_failure(error)
             finally:
