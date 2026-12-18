@@ -372,28 +372,38 @@ def _advance_v1_auth(
             except stage._InstallStageError:
                 pass
             else:
-                if list(installed) != renewal["file"]:
+                installed_pin = list(installed)
+                is_previous = (
+                    digest == renewal.get("previous_auth_sha256", previous_scope["auth_sha256"])
+                    and installed_pin == renewal["previous_file"]
+                )
+                if installed_pin != renewal["file"] and not is_previous:
                     raise stage._InstallStageError("host_v1_auth_renewal_unverified")
-                verify_home()
-                if renewal.get("expires_at", 0) > time():
-                    os.fsync(home)
-                    return {**previous_scope, "auth_sha256": digest}
-                if record["committed"]:
-                    raise stage._InstallStageError("host_v1_auth_renewal_expired")
-                source, payload, expires_at = project_access()
-                verify_expiry(expires_at)
-                _retain_interrupted_pool_receipt(
-                    journal, record, {**previous_scope, "auth_sha256": digest},
-                )
-                renewal.update(
-                    auth_sha256=sha256(payload).hexdigest(),
-                    source_binding=source.binding_id,
-                    expires_at=expires_at,
-                    previous_auth_sha256=digest,
-                    previous_file=list(installed),
-                    file=None,
-                )
-                _write(journal, _RECEIPT, record)
+                if installed_pin == renewal["file"]:
+                    verify_home()
+                    installed_scope = {**previous_scope, "auth_sha256": digest}
+                    if renewal.get("expires_at", 0) > time():
+                        os.fsync(home)
+                        return installed_scope
+                    if record["committed"]:
+                        raise stage._InstallStageError("host_v1_auth_renewal_expired")
+                    source, payload, expires_at = project_access()
+                    verify_expiry(expires_at)
+                    _retain_interrupted_pool_receipt(journal, record, installed_scope)
+                    next_digest = sha256(payload).hexdigest()
+                    renewal.update(source_binding=source.binding_id, expires_at=expires_at)
+                    if next_digest == digest:
+                        os.fsync(home)
+                        verify_home()
+                        _write(journal, _RECEIPT, record)
+                        return installed_scope
+                    renewal.update(
+                        auth_sha256=next_digest,
+                        previous_auth_sha256=digest,
+                        previous_file=installed_pin,
+                        file=None,
+                    )
+                    _write(journal, _RECEIPT, record)
         if record["committed"]:
             raise stage._InstallStageError("host_v1_auth_renewal_unverified")
 

@@ -23,7 +23,8 @@ from the_hive.worker_spawn_ledger_store import _encode_state
 
 @pytest.mark.parametrize(
     "interrupt",
-    [None, "published", "expired_before_publish", "expired_after_publish", "legacy_pending", "foreign_receipt"],
+    [None, "published", "expired_before_publish", "expired_after_publish", "legacy_pending", "foreign_receipt",
+     "legacy_installed_same_access", "same_digest_before_exchange"],
 )
 def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, monkeypatch, interrupt):
     root = tmp_path / "pid1"
@@ -81,7 +82,7 @@ def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, m
         if target == "auth.json":
             raise RuntimeError("interrupted while publishing auth")
 
-    with ExitFds(root, home, receipts) as (root_fd, _, receipts_fd):
+    with ExitFds(root, home, receipts) as (root_fd, home_fd, receipts_fd):
         successor._write(receipts_fd, successor.stage._POOL_SELECTION_RECEIPT, old_pool)
         if interrupt:
             monkeypatch.setattr(successor.os, "replace", replace_and_interrupt)
@@ -103,6 +104,21 @@ def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, m
                 partial_pool["scope"]["authority"]["v1_auth_source_binding"] = "hmac-sha256:" + "f" * 64
             successor._write(receipts_fd, successor.stage._POOL_SELECTION_RECEIPT, partial_pool)
             clock = 1002
+        if interrupt == "legacy_installed_same_access":
+            installed_inode = old.stat().st_ino
+            del record["v1_auth_renewal"]["expires_at"]
+            successor._write(receipts_fd, successor._RECEIPT, record)
+        if interrupt == "same_digest_before_exchange":
+            digest = sha256(new_auth).hexdigest()
+            next_file = successor._stage_v1_auth(
+                home_fd, ".the-hive-v1-auth-" + digest, new_auth, digest, "c1,c9",
+            )
+            previous = old.stat()
+            record["v1_auth_renewal"].update(
+                previous_auth_sha256=digest, previous_file=[previous.st_dev, previous.st_ino],
+                file=list(next_file),
+            )
+            successor._write(receipts_fd, successor._RECEIPT, record)
         if interrupt == "foreign_receipt":
             with pytest.raises(successor.stage._InstallStageError, match="host_v1_auth_renewal_unverified"):
                 successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
@@ -112,7 +128,11 @@ def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, m
         renewed = successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
         expected = latest if clock == 1002 else new_auth
         assert renewed == {**original, "auth_sha256": sha256(expected).hexdigest()}
-        assert projections == ([1000, 1002] if clock == 1002 else [1000])
+        if interrupt == "legacy_installed_same_access":
+            assert projections == [1000, 1000]
+            assert old.stat().st_ino == installed_inode
+        else:
+            assert projections == ([1000, 1002] if clock == 1002 else [1000])
         assert old.read_bytes() == expected
         assert record["v1_auth_renewal"]["source_binding"] == source.binding_id
         if interrupt == "expired_after_publish":
