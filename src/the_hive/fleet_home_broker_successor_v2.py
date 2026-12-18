@@ -285,6 +285,37 @@ def _stage_v1_auth(
     return identity
 
 
+def _continued_pool_receipt(record: dict, pointer_identity: list[int], stage_scope: dict) -> dict:
+    pool = record["pool"]
+    scope = pool["scope"]
+    authority = scope["authority"]
+    renewal = record.get("v1_auth_renewal")
+    if renewal is not None:
+        authority = {
+            **authority, "v1_stage": stage_scope,
+            "v1_auth_source_binding": renewal["source_binding"],
+        }
+    return {
+        **pool,
+        "scope": {**scope, "release": record["incoming"], "authority": authority},
+        "pointer": {**pool["pointer"], "identity": pointer_identity},
+    }
+
+
+def _retain_interrupted_pool_receipt(journal: int, record: dict, installed_stage: dict) -> None:
+    observed = _read(journal, stage._POOL_SELECTION_RECEIPT)
+    if observed == record["pool"]:
+        record.pop("interrupted_pool_receipt", None)
+        return
+    expected = _continued_pool_receipt(record, record["pointer"], installed_stage)
+    if observed is None:
+        raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+    observed_digest = sha256(host._encoded(observed)).hexdigest()
+    if observed != expected and observed_digest != record.get("interrupted_pool_receipt"):
+        raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+    record["interrupted_pool_receipt"] = observed_digest
+
+
 def _advance_v1_auth(
     root: int,
     journal: int,
@@ -327,15 +358,15 @@ def _advance_v1_auth(
                 "auth_sha256": digest,
                 "source_binding": source.binding_id,
                 "expires_at": expires_at,
+                "previous_auth_sha256": previous_scope["auth_sha256"],
                 "previous_file": list(old_file),
                 "file": None,
             }
             record["v1_auth_renewal"] = renewal
             _write(journal, _RECEIPT, record)
 
-        digest = renewal["auth_sha256"]
-        temporary = ".the-hive-v1-auth-" + digest
         if renewal["file"] is not None:
+            digest = renewal["auth_sha256"]
             try:
                 installed = _v1_auth_file_pin(home, "auth.json", digest, mcs_pair)
             except stage._InstallStageError:
@@ -343,21 +374,40 @@ def _advance_v1_auth(
             else:
                 if list(installed) != renewal["file"]:
                     raise stage._InstallStageError("host_v1_auth_renewal_unverified")
-                verify_expiry(renewal["expires_at"])
                 verify_home()
-                os.fsync(home)
-                return {**previous_scope, "auth_sha256": digest}
+                if renewal.get("expires_at", 0) > time():
+                    os.fsync(home)
+                    return {**previous_scope, "auth_sha256": digest}
+                if record["committed"]:
+                    raise stage._InstallStageError("host_v1_auth_renewal_expired")
+                source, payload, expires_at = project_access()
+                verify_expiry(expires_at)
+                _retain_interrupted_pool_receipt(
+                    journal, record, {**previous_scope, "auth_sha256": digest},
+                )
+                renewal.update(
+                    auth_sha256=sha256(payload).hexdigest(),
+                    source_binding=source.binding_id,
+                    expires_at=expires_at,
+                    previous_auth_sha256=digest,
+                    previous_file=list(installed),
+                    file=None,
+                )
+                _write(journal, _RECEIPT, record)
         if record["committed"]:
             raise stage._InstallStageError("host_v1_auth_renewal_unverified")
 
         def verify_previous_file() -> None:
             verify_home()
-            old_file = _v1_auth_file_pin(home, "auth.json", previous_scope["auth_sha256"], mcs_pair)
+            original_digest = renewal.get("previous_auth_sha256", previous_scope["auth_sha256"])
+            old_file = _v1_auth_file_pin(home, "auth.json", original_digest, mcs_pair)
             if list(old_file) != renewal["previous_file"]:
                 raise stage._InstallStageError("host_v1_auth_renewal_unverified")
 
         verify_previous_file()
-        if renewal["expires_at"] <= time():
+        digest = renewal["auth_sha256"]
+        temporary = ".the-hive-v1-auth-" + digest
+        if renewal.get("expires_at", 0) <= time():
             source, payload, expires_at = project_access()
             verify_expiry(expires_at)
             try:
@@ -387,7 +437,7 @@ def _advance_v1_auth(
                 verify_expiry(expires_at)
                 digest = sha256(payload).hexdigest()
                 temporary = ".the-hive-v1-auth-" + digest
-                if (renewal["auth_sha256"], renewal["source_binding"], renewal["expires_at"]) != (
+                if (renewal["auth_sha256"], renewal["source_binding"], renewal.get("expires_at")) != (
                     digest, source.binding_id, expires_at,
                 ):
                     renewal.update(auth_sha256=digest, source_binding=source.binding_id, expires_at=expires_at)
@@ -568,7 +618,7 @@ def apply_prepared_control_release_successor(
             require_admission_mount(runtime, legacy.admission_lock_identity + legacy.owner)
             selection._require_protected_v1_stage(root, _OWNER, stage_scope)
             renewal = record.get("v1_auth_renewal")
-            if renewal is not None and renewal["expires_at"] <= time():
+            if renewal is not None and renewal.get("expires_at", 0) <= time():
                 raise stage._InstallStageError("host_v1_auth_renewal_expired")
             if stage._read_host_asset_pin(root, registry, _OWNER) != registry_pin:
                 raise stage._InstallStageError(_ERROR)
@@ -670,19 +720,7 @@ def apply_prepared_control_release_successor(
             stage_scope = _advance_v1_auth(
                 root, journal, record, previous_stage, require_masks, project_access,
             )
-        renewed_authority = authority
-        if "v1_auth_renewal" in record:
-            renewed_authority = {
-                **authority,
-                "v1_stage": stage_scope,
-                "v1_auth_source_binding": record["v1_auth_renewal"]["source_binding"],
-            }
-        pool = {
-            **record["pool"], "scope": {
-                **record["pool"]["scope"], "release": incoming, "authority": renewed_authority,
-            },
-            "pointer": {**record["pool"]["pointer"], "identity": list(pointer[1])},
-        }
+        pool = _continued_pool_receipt(record, list(pointer[1]), stage_scope)
         for name, old_receipt, new_receipt in (
             (host._POLICY_RECEIPT, record["policy"], policy),
             (host._RECEIPT, record["host"], host_receipt),
@@ -691,7 +729,11 @@ def apply_prepared_control_release_successor(
             loaded = _read(journal, name)
             if loaded == new_receipt:
                 continue
-            if loaded != old_receipt or record["committed"]:
+            previous_pool_renewal = (
+                name == stage._POOL_SELECTION_RECEIPT and loaded is not None
+                and sha256(host._encoded(loaded)).hexdigest() == record.get("interrupted_pool_receipt")
+            )
+            if (loaded != old_receipt and not previous_pool_renewal) or record["committed"]:
                 raise stage._InstallStageError(_ERROR)
             _write(journal, name, new_receipt)
         verify()

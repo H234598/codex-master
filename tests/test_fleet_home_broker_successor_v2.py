@@ -21,7 +21,10 @@ from the_hive.worker_spawn_ledger import LedgerRevision, SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _encode_state
 
 
-@pytest.mark.parametrize("interrupt", [None, "published", "expired_before_publish"])
+@pytest.mark.parametrize(
+    "interrupt",
+    [None, "published", "expired_before_publish", "expired_after_publish", "legacy_pending", "foreign_receipt"],
+)
 def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, monkeypatch, interrupt):
     root = tmp_path / "pid1"
     home = root / "v1"
@@ -60,7 +63,8 @@ def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, m
         "auth_sha256": sha256(old_auth).hexdigest(),
         "account_sha256": "c" * 64,
     }
-    record = {"committed": False}
+    old_pool = {"scope": {"authority": {"v1_stage": original}}, "pointer": {"identity": [1, 9]}}
+    record = {"committed": False, "pool": old_pool, "incoming": "d" * 64, "pointer": [1, 10]}
     projections = []
     replace_file = os.replace
     clock = 1000
@@ -71,28 +75,48 @@ def test_v1_auth_renewal_recovers_and_requalifies_expired_projection(tmp_path, m
         return source, new_auth if clock == 1000 else latest, clock + 1
 
     def replace_and_interrupt(name, target, **kwargs):
-        if target == "auth.json" and interrupt == "expired_before_publish":
+        if target == "auth.json" and interrupt in {"expired_before_publish", "legacy_pending"}:
             raise RuntimeError("interrupted while publishing auth")
         replace_file(name, target, **kwargs)
         if target == "auth.json":
             raise RuntimeError("interrupted while publishing auth")
 
     with ExitFds(root, home, receipts) as (root_fd, _, receipts_fd):
+        successor._write(receipts_fd, successor.stage._POOL_SELECTION_RECEIPT, old_pool)
         if interrupt:
             monkeypatch.setattr(successor.os, "replace", replace_and_interrupt)
             with pytest.raises(RuntimeError, match="while publishing auth"):
                 successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
             record = successor._read(receipts_fd, successor._RECEIPT)
             monkeypatch.setattr(successor.os, "replace", replace_file)
-        if interrupt == "expired_before_publish":
+        if interrupt in {"expired_before_publish", "legacy_pending"}:
             assert old.read_bytes() == old_auth
+            if interrupt == "legacy_pending":
+                del record["v1_auth_renewal"]["expires_at"]
+                successor._write(receipts_fd, successor._RECEIPT, record)
             clock = 1002
+        if interrupt in {"expired_after_publish", "foreign_receipt"}:
+            assert old.read_bytes() == new_auth
+            expired_stage = {**original, "auth_sha256": sha256(new_auth).hexdigest()}
+            partial_pool = successor._continued_pool_receipt(record, record["pointer"], expired_stage)
+            if interrupt == "foreign_receipt":
+                partial_pool["scope"]["authority"]["v1_auth_source_binding"] = "hmac-sha256:" + "f" * 64
+            successor._write(receipts_fd, successor.stage._POOL_SELECTION_RECEIPT, partial_pool)
+            clock = 1002
+        if interrupt == "foreign_receipt":
+            with pytest.raises(successor.stage._InstallStageError, match="host_v1_auth_renewal_unverified"):
+                successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
+            assert old.read_bytes() == new_auth
+            assert successor._read(receipts_fd, successor.stage._POOL_SELECTION_RECEIPT) == partial_pool
+            return
         renewed = successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
         expected = latest if clock == 1002 else new_auth
         assert renewed == {**original, "auth_sha256": sha256(expected).hexdigest()}
         assert projections == ([1000, 1002] if clock == 1002 else [1000])
         assert old.read_bytes() == expected
         assert record["v1_auth_renewal"]["source_binding"] == source.binding_id
+        if interrupt == "expired_after_publish":
+            assert record["interrupted_pool_receipt"] == sha256(successor.host._encoded(partial_pool)).hexdigest()
         assert not list(home.glob(".the-hive-v1-auth-*"))
 
 
@@ -170,7 +194,8 @@ def test_v1_regular_preparation_adopts_only_the_recorded_same_account_access(
 
 @pytest.mark.parametrize(
     "interrupt",
-    [None, "policy", "host_asset", "receipts", "credential_receipts", "pointer", "parked_pointer", "registry_replaced",
+    [None, "policy", "host_asset", "receipts", "credential_receipts", "expired_credential_receipts",
+     "pointer", "parked_pointer", "registry_replaced",
      "context_drift", "invalid_layout", "ledger_intent", "ledger_published", "worker_registry_advanced", "worker_registry_tampered",
      "worker_unit_added", "foreign_worker_unit"],
 )
@@ -255,9 +280,12 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     new_policy_digest = sha256(b"new policy").hexdigest()
     state_lock = {"boot_id": "same boot", "root": [1, 21], "lock": [1, 22], "volume": None}
     stage_scope = {"mcs_pair": mcs}
-    renew_auth = interrupt == "credential_receipts"
+    expires_after_receipt = interrupt == "expired_credential_receipts"
+    renew_auth = interrupt == "credential_receipts" or expires_after_receipt
     renewed_scope = {**stage_scope, "auth_sha256": "d" * 64}
     renewed_binding = "hmac-sha256:" + "e" * 64
+    refreshed_scope = {**stage_scope, "auth_sha256": "f" * 64}
+    refreshed_binding = "hmac-sha256:" + "b" * 64
     expected_stage = stage_scope
     authority = {
         "boot": state_lock["boot_id"], "v1_stage": stage_scope,
@@ -377,7 +405,10 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 interrupted = True
                 assert not ledger_path.exists()
                 raise InterruptedError("after recording intent to publish the worker ledger")
-            if name == stage._POOL_SELECTION_RECEIPT and interrupt in {"receipts", "credential_receipts"} and not interrupted:
+            if (
+                name == stage._POOL_SELECTION_RECEIPT
+                and (interrupt == "receipts" or renew_auth) and not interrupted
+            ):
                 interrupted = True
                 raise InterruptedError("after updating receipts")
 
@@ -443,10 +474,15 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             nonlocal expected_stage
             require_masks()
             assert renew_auth and previous_stage == stage_scope
-            expected_stage = renewed_scope
-            record["v1_auth_renewal"] = {"source_binding": renewed_binding, "expires_at": 2**40}
+            if expires_after_receipt and interrupted:
+                if expected_stage == renewed_scope:
+                    successor._retain_interrupted_pool_receipt(descriptor, record, expected_stage)
+                expected_stage, binding = refreshed_scope, refreshed_binding
+            else:
+                expected_stage, binding = renewed_scope, renewed_binding
+            record["v1_auth_renewal"] = {"source_binding": binding, "expires_at": 2**40}
             successor._write(descriptor, successor._RECEIPT, record)
-            return renewed_scope
+            return expected_stage
 
         monkeypatch.setattr(selection, "_require_protected_v1_stage", verify_v1_stage)
         monkeypatch.setattr(successor, "_advance_v1_auth", advance_v1_auth)
@@ -526,7 +562,11 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         assert loaded(successor._WORKER_LEDGER_RECEIPT)["complete"] is True
         assert ledger_path.read_bytes() == enrolled_ledger
         assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["authority"] == (
-            {**authority, "v1_stage": renewed_scope, "v1_auth_source_binding": renewed_binding}
+            {
+                **authority,
+                "v1_stage": expected_stage,
+                "v1_auth_source_binding": refreshed_binding if expires_after_receipt else renewed_binding,
+            }
             if renew_auth else authority
         )
         assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["targets"][0][2] == sha256(original_registry).hexdigest()
