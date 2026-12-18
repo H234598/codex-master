@@ -577,11 +577,11 @@ def test_worker_assignment_requires_the_catalog_workpackage_capability(tmp_path)
 
 
 def test_queen_prepares_a_replayable_worker_order_for_the_bound_project(tmp_path, monkeypatch):
-    from contextlib import nullcontext
     import subprocess
     from types import SimpleNamespace
 
     from the_hive import server
+    from the_hive import native_owner_dispatch
     from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentQuery
     from the_hive.native_worker_project_owner import _authorize_worker_assignment
     from the_hive.queen_role import QueenProcessBinding
@@ -598,15 +598,28 @@ def test_queen_prepares_a_replayable_worker_order_for_the_bound_project(tmp_path
         subprocess.run(["git", *command], cwd=repository.local_root, check=True)
     state = HiveStateStore(tmp_path / "state")
     hive = SimpleNamespace(state=state, repositories=repositories, principals=authority.context.principals, authority=authority)
-    gate = server.ResourceGateRuntime(state, "boot", lambda: NOW, lambda: 1, None, None, hive_runtime=hive)
     home = tmp_path / "Queen1"
     binding = QueenProcessBinding("queen-codex-master", "codex-master", "GPT1", "lease", None)
     monkeypatch.setattr(server, "active_codex_home_path", lambda: home)
     monkeypatch.setattr(server, "_is_isolated_queen_home", lambda path: path == home)
     monkeypatch.setattr(server, "_queen_process_role_for_mcp", lambda path, requester: binding)
-    monkeypatch.setattr(server, "_resource_gate_composer_scope", nullcontext)
     monkeypatch.setattr(server, "_SUPERVISED_MCP_REQUESTER", SimpleNamespace(get=lambda: (1, 2)))
-    monkeypatch.setattr(server, "_RESOURCE_GATE_RUNTIME", SimpleNamespace(get=lambda: gate))
+
+    def publish(payload):
+        try:
+            result = server._publish_pool_worker_order(hive, binding.principal_id, json.loads(payload), lambda: None)
+        except server.AgentError as exc:
+            result = {"error": str(exc)}
+        return json.dumps(result).encode()
+
+    def forbidden_composer():
+        pytest.fail("the protected MCP must not open the Host project state")
+
+    monkeypatch.setattr(server, "_resource_gate_composer_scope", forbidden_composer)
+    monkeypatch.setattr(
+        native_owner_dispatch, "current_native_owner",
+        lambda: SimpleNamespace(registrar=SimpleNamespace(publish_worker_order=publish)),
+    )
     visible = server._masterjet_visible_tools(server.TOOLS)
     assert any(tool["name"] == "worker_order_prepare" for tool in visible)
     args = {

@@ -107,6 +107,56 @@ def test_worker_observer_rejects_a_mismatched_registered_account(tmp_path, monke
         )
 
 
+@pytest.mark.parametrize("authorized", (False, True))
+def test_host_worker_publication_waits_for_current_queen(tmp_path, monkeypatch, authorized):
+    from the_hive import native_worker_project_owner as owner
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
+
+    uid, gid = os.getuid(), os.getgid()
+    if not uid or not gid:
+        pytest.skip("operator child test requires a non-root identity")
+    actual_popen = subprocess.Popen
+    executable = sys.executable
+    authorizations = []
+
+    def launch(argv, **scope):
+        assert scope["extra_groups"] == (gid, gid + 1)
+        child_fd, = scope["pass_fds"]
+        assert str(child_fd) in argv
+        code = (
+            "import json,socket,sys; s=socket.socket(fileno=int(sys.argv[1])); "
+            "assert json.loads(s.recv(256))==['queen-codex-master','codex-master',{'request_id':'example'}]; "
+            "s.sendall(b'QC'); assert s.recv(3)==b'OK'; "
+            "s.sendall(b'{\"status\":\"ready\"}'); assert s.recv(3)==b'OK'"
+        )
+        return actual_popen([executable, "-c", code, str(child_fd)], pass_fds=(child_fd,))
+
+    def require_current():
+        authorizations.append(True)
+        if not authorized:
+            raise WorkerProjectHandoffError("fixture_queen_authorization_revoked")
+
+    _mock_worker_observer(monkeypatch, owner, uid=uid, gid=gid, home=tmp_path)
+    monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
+    monkeypatch.setattr(owner, "run_worker_host_mount_operation", lambda operation: operation())
+    monkeypatch.setattr(owner.subprocess, "Popen", launch)
+
+    def publish():
+        return owner.publish_operator_worker_order(
+            b'{"request_id":"example"}', "queen-codex-master", "codex-master",
+            require_current, monotonic_ns() + 5_000_000_000,
+            image=tmp_path, uid=uid, gid=gid, home=str(tmp_path), user="operator",
+        )
+
+    if authorized:
+        assert publish() == b'{"status":"ready"}'
+    else:
+        with pytest.raises(WorkerProjectHandoffError, match="fixture_queen_authorization_revoked"):
+            publish()
+    assert authorizations == [True]
+
+
 @pytest.mark.parametrize("outcome", ("restore", "replay", "changed_plan"))
 def test_native_worker_return_acknowledges_only_restored_or_already_completed_use(state_root, monkeypatch, outcome):
     from the_hive import native_worker_project_owner as owner

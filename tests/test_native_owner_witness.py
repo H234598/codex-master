@@ -519,6 +519,46 @@ def test_queen_start_client_holds_the_supervisor_descriptor(monkeypatch):
             os.fstat(descriptor)
 
 
+@pytest.mark.parametrize("authorized", (False, True))
+def test_worker_order_publication_uses_supervisor_owned_channel(authorized):
+    from concurrent.futures import ThreadPoolExecutor
+    from the_hive import native_owner_witness as witness
+
+    with ExitStack() as cleanup:
+        supervisor = _pin(cleanup, os.getpid())
+        child, root = witness.open_registration_control_pair()
+        cleanup.enter_context(child)
+        cleanup.enter_context(root)
+        factory = object.__new__(witness.NativeRegistrationChannelFactory)
+        factory._control, factory._supervisor = child, supervisor
+        factory._lock = threading.Lock()
+        channels = []
+
+        def prepare(channel):
+            channels.append(channel)
+            return authorized
+
+        def respond():
+            assert witness.offer_registration_channel(
+                root, owner=supervisor, prepare_worker_order=prepare,
+            ) is None
+            if authorized:
+                with channels[0] as channel:
+                    channel.settimeout(2)
+                    assert channel.recv(128) == b'{"repo_id":"codex-master"}'
+                    channel.sendall(b'{"status":"ready"}')
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            answer = pool.submit(respond)
+            if authorized:
+                assert factory.publish_worker_order(b'{"repo_id":"codex-master"}') == b'{"status":"ready"}'
+            else:
+                with pytest.raises(witness.NativeBindingError, match="native_worker_order_publication_unavailable"):
+                    factory.publish_worker_order(b'{"repo_id":"codex-master"}')
+            answer.result(timeout=3)
+        assert channels[0].fileno() == -1
+
+
 def test_presentation_rechecks_the_home_on_the_held_original(monkeypatch):
     from the_hive import native_owner_witness as witness
 

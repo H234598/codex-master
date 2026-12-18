@@ -6,6 +6,7 @@ import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +17,62 @@ from the_hive.native_owner_witness import (
     _HOME_OBSERVATION, _read_control, _request_registration_channel, _write_control,
     open_registration_control_pair,
 )
+
+
+@pytest.mark.parametrize("revoked", (False, True))
+def test_worker_order_publisher_rechecks_the_live_queen_before_commit(monkeypatch, revoked):
+    from the_hive import queen_role
+
+    with ExitStack() as held:
+        witness = held.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        projects = held.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+        projects.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        for listener in (witness, projects):
+            listener.bind(b"")
+            listener.listen(1)
+        supervisor = held.enter_context(supervised.NativeWitnessSupervisor(witness))
+        original, original_peer = socket.socketpair()
+        held.enter_context(original)
+        held.enter_context(original_peer)
+        root, client = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        held.enter_context(root)
+        held.enter_context(client)
+        root.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        client.settimeout(4)
+        pidfd = os.pidfd_open(os.getpid())
+        held.callback(os.close, pidfd)
+        process = NativeWitnessProcess(os.getpid(), os.getuid(), os.getgid(), pidfd)
+        owner = SimpleNamespace(process=process, requester=(object(), original))
+        binding = SimpleNamespace(principal_id="queen-codex-master", repository_id="codex-master")
+        observed = [("Queen1", binding)]
+        published = []
+
+        @contextmanager
+        def pin(connection, *, uid):
+            assert uid == process.uid
+            yield object()
+
+        def publish(payload, queen, repo, require_current, deadline_ns):
+            assert (queen, repo) == ("queen-codex-master", "codex-master")
+            if revoked:
+                observed[0] = None
+            require_current()
+            published.append(payload)
+            return b'{"status":"ready"}'
+
+        monkeypatch.setattr(supervised, "pin_native_mcp_requester", pin)
+        monkeypatch.setattr(queen_role, "observe_supervised_queen", lambda *_: observed[0])
+        supervisor.add_worker_project_listener(
+            projects, authorize=lambda _: None, serve=lambda _: None, publish=publish,
+        )
+        assert supervisor._accept_worker_order_publication(owner, root)
+        client.sendall(b'{"repo_id":"codex-master"}')
+        reply = client.recv(256)
+        assert published == ([] if revoked else [b'{"repo_id":"codex-master"}'])
+        assert reply == (
+            b'{"error": "native_worker_order_publication_unavailable"}' if revoked
+            else b'{"status":"ready"}'
+        )
 
 
 def test_worker_project_preparation_does_not_block_the_native_witness():

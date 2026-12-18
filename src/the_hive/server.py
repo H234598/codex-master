@@ -49290,6 +49290,45 @@ class _NativeCodexAssignmentStart:
 
 
 def _prepare_pool_worker_order(args: Mapping[str, Any]) -> dict[str, Any]:
+    from the_hive.native_original import NativeBindingError
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    home = active_codex_home_path()
+    if not requester or not _is_isolated_queen_home(home):
+        raise AgentError("native_assignment_queen_required")
+    binding = _queen_process_role_for_mcp(home, requester)
+    if binding is None or binding.repository_id != args["repo_id"]:
+        raise AgentError("native_assignment_queen_project_unbound")
+
+    try:
+        owner = current_native_owner()
+        if owner.registrar is None:
+            raise NativeBindingError("native_worker_order_publication_unavailable")
+        payload = json.dumps(args, separators=(",", ":"), ensure_ascii=True).encode()
+        result = json.loads(owner.registrar.publish_worker_order(payload))
+    except (NativeBindingError, OSError, RuntimeError, ValueError) as exc:
+        raise AgentError("native_start_project_owner_unavailable") from exc
+    if type(result) is not dict:
+        raise AgentError("native_start_project_owner_unavailable")
+    if "error" in result:
+        reason = result["error"]
+        if not isinstance(reason, str):
+            raise AgentError("native_start_project_owner_unavailable")
+        raise AgentError(reason)
+    expected = {
+        "status": "ready", "teamlead_id": args["teamlead_id"],
+        "worker_id": f"dw-{args['request_id']}", "request_id": args["request_id"],
+        "repo_id": args["repo_id"], "work_package_id": f"work-{args['request_id']}", "version": 1,
+    }
+    if result != expected:
+        raise AgentError("native_start_project_owner_unavailable")
+    return result
+
+
+def _publish_pool_worker_order(
+    hive: HiveRuntime, queen_id: str, args: Mapping[str, Any], require_current: Callable[[], None],
+) -> dict[str, Any]:
     from the_hive.fleet_worker_order_ingress import WORKER_ORDER_REQUEST_ID
     from the_hive.hive.control_plane_store import HiveControlPlaneStore
     from the_hive.hive.dispatch import WorkPackage
@@ -49300,47 +49339,33 @@ def _prepare_pool_worker_order(args: Mapping[str, Any]) -> dict[str, Any]:
     request, repo, teamlead = (args[key] for key in ("request_id", "repo_id", "teamlead_id"))
     if WORKER_ORDER_REQUEST_ID.fullmatch(request) is None or re.fullmatch(r"tl-[0-9a-f]{32}", teamlead) is None:
         raise AgentError("worker_order_identifiers_invalid")
-    requester = _SUPERVISED_MCP_REQUESTER.get()
-    home = active_codex_home_path()
-    if not requester or not _is_isolated_queen_home(home):
-        raise AgentError("native_assignment_queen_required")
-    binding = _queen_process_role_for_mcp(home, requester)
-    if binding is None or binding.repository_id != repo:
-        raise AgentError("native_assignment_queen_project_unbound")
-
     order = TeamleadWorkerOrder(request, repo, f"work-{request}", 1)
     order.encode()
-    with _resource_gate_composer_scope():
-        gate = _RESOURCE_GATE_RUNTIME.get()
-        if not isinstance(gate, ResourceGateRuntime) or gate.hive_runtime is None:
-            raise AgentError("native_start_project_owner_unavailable")
-        hive = gate.hive_runtime
-        declaration = hive.repositories.get(repo)
-        if not hive.repositories.validate(repo).allowed:
-            raise AgentError("repository_not_eligible")
-        if not scope_check(args["scope"], args["write_paths"], declaration.local_root)["allowed"]:
-            raise AgentError("native_assignment_scope_denied")
-        hive.repositories.scope_digest(repo, "write", args["write_paths"])
-        try:
-            with hive.state.locked():
-                if _queen_process_role_for_mcp(home, requester) != binding:
-                    raise AgentError("native_assignment_queen_project_unbound")
-                lead, _ = hive.principals.register_native_assignment_roles(
-                    queen_id=binding.principal_id, repo_id=repo, dispatch_id=f"dispatch-{request}",
-                    agent_id=f"dw-{request}", runtime_teamlead_id=teamlead,
-                )
-                package = WorkPackage(
-                    order.work_package_id, f"dispatch-{request}", lead.principal_id, args["task"],
-                    tuple(args["scope"]), tuple(args["write_paths"]),
-                    ("Complete the task within the declared scope.",), (), "teamlead_commit", (),
-                    {"complexity": args.get("complexity", TaskComplexity.UNKNOWN.value)}, "ready",
-                )
-                HiveWorkDispatcher(HiveControlPlaneStore(hive.state)).publish_worker_workpackage(
-                    authority=hive.authority, queen_id=binding.principal_id, repo_id=repo,
-                    workpackage=package, now=_dt.datetime.now(_dt.timezone.utc),
-                )
-        except (PrincipalError, HiveWorkDispatcherError) as exc:
-            raise AgentError(str(exc)) from exc
+    declaration = hive.repositories.get(repo)
+    if not hive.repositories.validate(repo).allowed:
+        raise AgentError("repository_not_eligible")
+    if not scope_check(args["scope"], args["write_paths"], declaration.local_root)["allowed"]:
+        raise AgentError("native_assignment_scope_denied")
+    hive.repositories.scope_digest(repo, "write", args["write_paths"])
+    try:
+        with hive.state.locked():
+            require_current()
+            lead, _ = hive.principals.register_native_assignment_roles(
+                queen_id=queen_id, repo_id=repo, dispatch_id=f"dispatch-{request}",
+                agent_id=f"dw-{request}", runtime_teamlead_id=teamlead,
+            )
+            package = WorkPackage(
+                order.work_package_id, f"dispatch-{request}", lead.principal_id, args["task"],
+                tuple(args["scope"]), tuple(args["write_paths"]),
+                ("Complete the task within the declared scope.",), (), "teamlead_commit", (),
+                {"complexity": args.get("complexity", TaskComplexity.UNKNOWN.value)}, "ready",
+            )
+            HiveWorkDispatcher(HiveControlPlaneStore(hive.state)).publish_worker_workpackage(
+                authority=hive.authority, queen_id=queen_id, repo_id=repo,
+                workpackage=package, now=_dt.datetime.now(_dt.timezone.utc),
+            )
+    except (PrincipalError, HiveWorkDispatcherError) as exc:
+        raise AgentError(str(exc)) from exc
     return {
         "status": "ready", "teamlead_id": teamlead, "worker_id": f"dw-{request}",
         "request_id": request, "repo_id": repo, "work_package_id": order.work_package_id, "version": order.expected_version,

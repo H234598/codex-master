@@ -28,6 +28,8 @@ _RECORD = struct.Struct("=iII")
 _FD_BYTES = array.array("i").itemsize
 _CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(4 * _FD_BYTES)
 _DEADLINE_SECONDS = 5.0
+WORKER_PUBLICATION_BYTES = 65_536
+WORKER_PUBLICATION_SECONDS = 45
 
 
 @dataclass(frozen=True)
@@ -719,6 +721,11 @@ class NativeLaunchRegistrar:
             return nullcontext()
         return self.open_channel.lease_queen_start_authorization()
 
+    def publish_worker_order(self, payload: bytes) -> bytes:
+        if type(self.open_channel) is not NativeRegistrationChannelFactory:
+            raise NativeBindingError("native_worker_order_publication_unavailable")
+        return self.open_channel.publish_worker_order(payload)
+
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         return (type(self.open_channel) is NativeRegistrationChannelFactory
                 and self.open_channel.observe_codex_pane(original_pid, pane_pid, home))
@@ -863,6 +870,7 @@ def offer_registration_channel(
     observe_pane: Callable[[int, bytes], bool] | None = None,
     observe_queen: Callable[[int, bytes], bool] | None = None,
     authorize_queen_start: Callable[[], int | None] | None = None,
+    prepare_worker_order: Callable[[socket.socket], bool] | None = None,
     prepare: Callable[[socket.socket], Callable[[], None]] | None = None,
     wait: bool = True,
 ) -> socket.socket | None:
@@ -903,6 +911,20 @@ def offer_registration_channel(
             finally:
                 if descriptor is not None:
                     os.close(descriptor)
+            return None
+        if phase == b"wop1":
+            parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with child, ExitStack() as pending:
+                pending.callback(parent.close)
+                parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                child.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                accepted = prepare_worker_order is not None and prepare_worker_order(parent)
+                if accepted:
+                    pending.pop_all()
+                _write_control(
+                    control, b"wopr" if accepted else b"none", nonce, deadline=deadline,
+                    descriptor=child.fileno() if accepted else None, wait=wait,
+                )
             return None
         if phase != b"reg2":
             raise NativeBindingError("native_witness_control_binding")
@@ -987,6 +1009,39 @@ class NativeRegistrationChannelFactory:
     def __call__(self) -> socket.socket:
         with self._lock:
             return _request_registration_channel(self._control, self._supervisor)
+
+    def publish_worker_order(self, payload: bytes) -> bytes:
+        from the_hive.dynamic_teamlead_gateway_socket import _receive_peer_packet, _send
+
+        if type(payload) is not bytes or not 1 <= len(payload) <= WORKER_PUBLICATION_BYTES:
+            raise NativeBindingError("native_worker_order_publication_invalid")
+        received: list[int] = []
+        try:
+            with self._lock:
+                nonce = os.urandom(16)
+                deadline = time.monotonic() + _DEADLINE_SECONDS
+                _write_control(self._control, b"wop1", nonce, deadline=deadline)
+                phase, echoed = _read_control(
+                    self._control, self._supervisor, deadline=deadline,
+                    fd_count=(0, 1), received=received,
+                )
+                if echoed != nonce or (phase, len(received)) not in ((b"none", 0), (b"wopr", 1)):
+                    self._control.close()
+                    raise NativeBindingError("native_witness_control_binding")
+                if not received:
+                    raise NativeBindingError("native_worker_order_publication_unavailable")
+            with socket.socket(fileno=received.pop()) as channel:
+                channel.setblocking(False)
+                deadline_ns = time.monotonic_ns() + WORKER_PUBLICATION_SECONDS * 10**9
+                peer = self._supervisor
+                _send(channel, peer.pidfd, payload, deadline_ns)
+                return _receive_peer_packet(
+                    channel, (peer.pid, peer.uid, peer.gid), peer.pidfd,
+                    deadline_ns, limit=WORKER_PUBLICATION_BYTES,
+                )
+        finally:
+            for descriptor in received:
+                os.close(descriptor)
 
     def observe_codex_home(self, pid: int, home: Path) -> bool | None:
         if type(pid) is not int or not 0 < pid < 2**31 or not home.is_absolute():
