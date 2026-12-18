@@ -3103,6 +3103,11 @@ class _VaultLease:
         if self._shared.expected[2][-1]["record"]["kind"] == "bootstrap_seed":
             raise VaultProtectionError("vault_protection_seed_only")
 
+    def read_accepted_record(self):
+        """Return a copy of the accepted record from one held-owner check."""
+        self.require_accepted()
+        return json.loads(_vault_encode(self._shared.expected[2][-1]["record"]))
+
     def close(self):
         global _VAULT_ACTIVE
         with _VAULT_GUARD:

@@ -124,6 +124,10 @@ class _SimulatedHostCheckpoint:
     def require_accepted(self):
         self.revalidate()
 
+    def read_accepted_record(self):
+        self.require_accepted()
+        return self._record
+
     def revalidate(self):
         if self._closed:
             raise HiveStateError("test_checkpoint_closed")
