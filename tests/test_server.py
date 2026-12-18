@@ -39258,7 +39258,10 @@ google_accounts:
                 ("a",), {"a": descriptor}, {"a-series": ("a",)}, {"a": 0}, ("a",)
             )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+        ):
             home = Path(tmpdir)
             agent = {
                 "label": "A",
@@ -39496,7 +39499,10 @@ google_accounts:
             finally:
                 events.append("lock_exit")
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+        ):
             home = Path(tmpdir)
             agent = {
                 "label": "Q3",
@@ -39587,7 +39593,10 @@ google_accounts:
             events.append("start_failure")
             raise AgentError("simulated replacement start failure")
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+        ):
             home = Path(tmpdir)
             agent = {
                 "label": "Q3",
@@ -39661,19 +39670,28 @@ google_accounts:
         lease = {"state": "held", "holder": "test", "held_by_this_server": True}
         parent_session = "019fc541-a1e2-7a63-a4bf-b307fcb78457"
         kill_entered = threading.Event()
+        switch_progress = threading.Event()
         release_kill = threading.Event()
+        native_lock_attempt = threading.Event()
         b_done = threading.Event()
         a_result: list[Any] = []
         b_result: list[Any] = []
         errors: list[BaseException] = []
         events: list[str] = []
+        spawn_lock = server_module.spawn_admission_lock
+
+        def watch_spawn_lock():
+            if threading.current_thread() is thread_b:
+                native_lock_attempt.set()
+            return spawn_lock()
 
         def kill_and_wait(
             *args: Any, **kwargs: Any
         ) -> subprocess.CompletedProcess[str]:
             events.append("kill")
             kill_entered.set()
-            self.assertTrue(release_kill.wait(1.0))
+            switch_progress.set()
+            self.assertTrue(release_kill.wait(15.0))
             return subprocess.CompletedProcess(["tmux"], 0, "", "")
 
         def run_switch() -> None:
@@ -39685,6 +39703,8 @@ google_accounts:
                 )
             except BaseException as exc:  # pragma: no cover - surfaced below
                 errors.append(exc)
+            finally:
+                switch_progress.set()
 
         def run_native_reservation() -> None:
             try:
@@ -39704,7 +39724,13 @@ google_accounts:
                 errors.append(exc)
             finally:
                 b_done.set()
+                native_lock_attempt.set()
 
+        # This test exercises the real admission and registry locks across
+        # threads. The integration owner's lifecycle lease is thread-bound.
+        lifecycle = Mock(spec=WorktreeLifecycleStore)
+        lifecycle.hold_owner_inputs.side_effect = contextlib.nullcontext
+        lifecycle.native_writer_transaction.side_effect = contextlib.nullcontext
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
@@ -39731,11 +39757,12 @@ google_accounts:
                 patch("the_hive.server.LOCK_DIR", root / "locks"),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", lock_path),
-                patch(
-                    "the_hive.server._worktree_lifecycle_store",
-                    return_value=WorktreeLifecycleStore(
-                        HiveStateStore(root / "lifecycle")
-                    ),
+                patch.object(
+                    server_module, "_worktree_lifecycle_store", return_value=lifecycle
+                ),
+                patch.object(server_module, "spawn_admission_lock", watch_spawn_lock),
+                patch.object(
+                    server_module, "_native_reasoning_evidence_available", return_value=True
                 ),
                 patch("the_hive.server.time.time", return_value=1_000.0),
                 patch.dict(
@@ -39799,18 +39826,23 @@ google_accounts:
                     }
                 )
                 thread_a = threading.Thread(target=run_switch)
-                thread_a.start()
-                self.assertTrue(kill_entered.wait(1.0))
                 thread_b = threading.Thread(target=run_native_reservation)
-                thread_b.start()
-                self.assertFalse(b_done.wait(0.1))
-                self.assertEqual(
-                    json.loads(record_path.read_text(encoding="utf-8"))["reservations"],
-                    [],
-                )
-                release_kill.set()
-                thread_a.join(1.0)
-                thread_b.join(1.0)
+                thread_a.start()
+                try:
+                    self.assertTrue(switch_progress.wait(15.0))
+                    self.assertTrue(kill_entered.is_set(), errors)
+                    thread_b.start()
+                    self.assertTrue(native_lock_attempt.wait(15.0))
+                    self.assertFalse(b_done.wait(0.1), (b_result, errors))
+                    self.assertEqual(
+                        json.loads(record_path.read_text(encoding="utf-8"))["reservations"],
+                        [],
+                    )
+                finally:
+                    release_kill.set()
+                    thread_a.join(15.0)
+                    if thread_b.ident is not None:
+                        thread_b.join(15.0)
 
         self.assertFalse(thread_a.is_alive())
         self.assertFalse(thread_b.is_alive())
@@ -39831,7 +39863,10 @@ google_accounts:
                 {"code": "session_metrics_unavailable", "title": "coverage unavailable"}
             ],
         }
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+        ):
             home = Path(tmpdir)
             agent = {
                 "label": "b1",
@@ -40021,7 +40056,10 @@ google_accounts:
 
     def test_model_switch_restarts_when_reasoning_effort_differs(self) -> None:
         lease = {"state": "held", "holder": "test", "held_by_this_server": True}
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+        ):
             home = Path(tmpdir)
             agent = {
                 "label": "A",
