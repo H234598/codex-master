@@ -178,6 +178,45 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
         future.result(2)
 
 
+def test_teamlead_worker_tool_timeout_before_first_write_leaves_the_stream_reusable(kernel_credentials):
+    from contextlib import nullcontext
+    from the_hive.fleet_native_codex_readback import NativeCodexManagedThread, submit_managed_teamlead_order
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    channel, peer = socket.socketpair()
+    thread = NativeCodexManagedThread("teamlead", _SELECTION, (), b"", teamlead_worker_orders=True)
+    order = TeamleadWorkerOrder("a" * 32, "repository", "work-" + "a" * 32, 1)
+    with channel, peer:
+        with pytest.raises(NativeCodexReadbackError) as error:
+            submit_managed_teamlead_order(
+                channel, kernel_credentials, thread, order,
+                deadline_ns=monotonic_ns() - 1, cancelled=Event(), authorize=nullcontext,
+            )
+        assert error.value.stage == "native_codex_worker_tool_status_not_sent"
+        assert error.value.thread == thread
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
+
+
+def test_teamlead_turn_readback_preserves_only_notifications_after_completion(kernel_credentials):
+    from the_hive.fleet_native_codex_readback import wait_managed_worker_turn
+
+    prior = {"method": "turn/started", "params": {"threadId": "teamlead"}}
+    complete = {"method": "turn/completed", "params": {
+        "threadId": "teamlead", "turn": {"id": "delivery", "status": "completed"},
+    }}
+    later = {"method": "thread/status/changed", "params": {"threadId": "teamlead"}}
+    accepted = NativeCodexReviewTurn("delivery", (prior, complete, later), b"")
+    channel, peer = socket.socketpair()
+    with channel, peer:
+        remaining, buffered = wait_managed_worker_turn(
+            channel, kernel_credentials, "teamlead", accepted, cancelled=Event(),
+        )
+    assert remaining == (later,)
+    assert buffered == b""
+
+
 def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(kernel_credentials):
     from contextlib import nullcontext
     from the_hive.fleet_native_codex_readback import NativeCodexManagedThread, submit_managed_teamlead_order

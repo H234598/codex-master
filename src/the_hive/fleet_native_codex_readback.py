@@ -1,7 +1,7 @@
 """Bounded native Codex initialization and readback on the attested stream."""
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import json
@@ -827,20 +827,25 @@ def _require_teamlead_worker_order_tool(
     try:
         if ticket is None:
             ticket = token_hex(16)
-            exchange.send({
+            exchange.send_authorized({
                 "id": ticket, "method": "mcpServerStatus/list",
                 "params": {"threadId": thread.thread_id, "serverName": WORKER_ORDER_MCP_NAME, "limit": 1},
-            })
+            }, nullcontext)
             sent = True
         data = exchange.response(ticket, pending=notifications, check_deadline_after=False).get("data")
     except (OSError, ValueError, RecursionError, struct.error) as error:
-        if sent and isinstance(error, NativeCodexReadbackError) and error.stage == "native_codex_readback_deadline":
+        stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+        if stage == "native_codex_readback_deadline" and sent:
             retained = replace(
                 thread, pending_worker_tool_status=ticket,
                 notifications=tuple(notifications), buffered=bytes(exchange._buffer),
             )
             raise NativeCodexReadbackError(
                 "native_codex_worker_tool_status_pending", stage="native_codex_worker_tool_status_pending", thread=retained,
+            ) from None
+        if not sent and stage in {"native_codex_readback_deadline", "native_codex_authorized_send_not_attempted"}:
+            raise NativeCodexReadbackError(
+                "native_codex_worker_tool_status_not_sent", stage="native_codex_worker_tool_status_not_sent", thread=thread,
             ) from None
         raise NativeCodexReadbackError(
             "native_codex_worker_tool_stream_unconfirmed", stage="native_codex_worker_tool_stream_unconfirmed",
