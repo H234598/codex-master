@@ -280,6 +280,12 @@ def test_fleet_overview_requires_both_services_active_for_native_pool(monkeypatc
     with pytest.raises(server.AgentError, match="fleet_overview_unavailable"):
         server._fleet_overview_local_admin(active_only=True, format="json")
 
+    def timed_out(argv, **kwargs):
+        raise server.subprocess.TimeoutExpired(argv, kwargs["timeout"])
+
+    monkeypatch.setattr(server.subprocess, "run", timed_out)
+    assert server._read_live_native_pool() is None
+
 
 def test_fleet_overview_compact_and_limit_filter_are_structured(monkeypatch):
     monkeypatch.setattr(

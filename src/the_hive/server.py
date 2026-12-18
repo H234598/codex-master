@@ -45240,15 +45240,18 @@ def _read_live_native_pool() -> tuple[int, FleetPoolCounts] | None:
     root_unit = "the-hive-home-broker.service"
     if not Path("/run/dbus/system_bus_socket").is_socket():
         return None
-    result = subprocess.run(
-        [
-            "/usr/bin/systemctl", "--system", "--no-pager", "show",
-            "--property=Id,ActiveState,StatusText", native_unit, root_unit,
-        ],
-        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"},
-        text=True, timeout=2, check=False,
-    )
+    try:
+        result = subprocess.run(
+            [
+                "/usr/bin/systemctl", "--system", "--no-pager", "show",
+                "--property=Id,ActiveState,StatusText", native_unit, root_unit,
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"},
+            text=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
     units = {
         row.get("Id"): row
         for section in result.stdout.split("\n\n")
