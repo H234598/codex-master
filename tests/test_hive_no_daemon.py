@@ -1,5 +1,6 @@
 """Focused Codex 0.161 daemon isolation contracts for managed Hive homes."""
 
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -117,6 +118,7 @@ def test_clean_home_ignores_personal_artifacts(tmp_path: Path) -> None:
 def test_daemon_guard_fails_closed_on_ambiguous_home_state(
     tmp_path: Path,
     kind: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     home = tmp_path / "hive"
     home.mkdir(mode=0o700)
@@ -136,7 +138,9 @@ def test_daemon_guard_fails_closed_on_ambiguous_home_state(
         (home / "ipc").mkdir(mode=0o700)
         sock = socket.socket(socket.AF_UNIX)
         try:
-            sock.bind(str(home / "ipc" / "ipc.sock"))
+            with monkeypatch.context() as local:
+                local.chdir(home)
+                sock.bind("ipc/ipc.sock")
             with pytest.raises(
                 server.AgentError, match="managed_codex_daemon_artifact_present"
             ):
@@ -571,56 +575,36 @@ def test_codex_0161_parser_accepts_start_and_resume_flag(tmp_path: Path) -> None
     )
 
 
-def test_daemon_artifact_blocks_start_before_enrollment(tmp_path: Path) -> None:
-    pool = tmp_path / "pool"
-    home = pool / "q1"
-    (home / "ipc").mkdir(parents=True)
-    home.chmod(0o700)
-    (home / "ipc").chmod(0o700)
-    (home / "ipc" / "ipc.sock").touch()
-    descriptor = _agent(home)
-    with (
-        patch.object(server, "AGENT_POOL_ROOT", pool),
-        patch.object(server, "require_fleet_recovery_ready"),
-        patch.object(server, "canonical_agent_id", return_value="q1"),
-        patch.object(server, "_reject_legacy_teamlead_start_target"),
-        patch.object(server, "_ollama_descriptor", return_value=None),
-        patch.object(server, "ensure_state"),
-        patch.object(
-            server,
-            "agent_config",
-            return_value={"runner": home / "codex", "home": home, "session": "s"},
-        ),
-        patch.object(
-            server,
-            "current_agent_inventory",
-            return_value=SimpleNamespace(agents={"q1": descriptor}),
-        ),
-        patch.object(server, "enroll_managed_principal") as enroll,
-    ):
-        with pytest.raises(
-            server.AgentError, match="managed_codex_daemon_artifact_present"
-        ):
-            server._start_agent_unlocked("q1", agent_class="teamleiterin")
-    enroll.assert_not_called()
-
-
-@pytest.mark.parametrize("config", (None, "[features]\ndaemon_auto_start = true\n"))
-def test_unhardened_config_blocks_start_before_enrollment(
+@pytest.mark.parametrize(
+    ("config", "has_artifact", "reason"),
+    [
+        ("[features]\ndaemon_auto_start = false\n", True, "managed_codex_daemon_artifact_present"),
+        (None, False, "managed_codex_daemon_config_invalid"),
+        ("[features]\ndaemon_auto_start = true\n", False, "managed_codex_daemon_config_invalid"),
+    ],
+)
+def test_managed_start_checks_daemon_state_before_session_access(
     tmp_path: Path,
     config: str | None,
+    has_artifact: bool,
+    reason: str,
 ) -> None:
     pool = tmp_path / "pool"
-    home = pool / "q1"
+    home = pool / "v1"
     home.mkdir(parents=True, mode=0o700)
+    artifact = home / "ipc" / "ipc.sock"
+    if has_artifact:
+        artifact.parent.mkdir(mode=0o700)
+        artifact.touch()
     if config is not None:
         _write_config(home, config)
-    descriptor = _agent(home)
+    descriptor = replace(
+        _agent(home), agent_id="v1", series_prefix="v", label="V 1", model="gpt-6.2-sol"
+    )
     with (
         patch.object(server, "AGENT_POOL_ROOT", pool),
         patch.object(server, "require_fleet_recovery_ready"),
-        patch.object(server, "canonical_agent_id", return_value="q1"),
-        patch.object(server, "_reject_legacy_teamlead_start_target"),
+        patch.object(server, "canonical_agent_id", return_value=descriptor.agent_id),
         patch.object(server, "_ollama_descriptor", return_value=None),
         patch.object(server, "ensure_state"),
         patch.object(
@@ -631,13 +615,15 @@ def test_unhardened_config_blocks_start_before_enrollment(
         patch.object(
             server,
             "current_agent_inventory",
-            return_value=SimpleNamespace(agents={"q1": descriptor}),
+            return_value=SimpleNamespace(agents={descriptor.agent_id: descriptor}),
         ),
-        patch.object(server, "enroll_managed_principal") as enroll,
+        patch.object(server, "tmux_alive") as session_status,
     ):
-        with pytest.raises(
-            server.AgentError, match="managed_codex_daemon_config_invalid"
-        ):
-            server._start_agent_unlocked("q1", agent_class="teamleiterin")
-    enroll.assert_not_called()
+        with pytest.raises(server.AgentError, match=reason):
+            server._start_agent_unlocked(
+                descriptor.agent_id, agent_class="spezialistin",
+                model=descriptor.model, model_reasoning_effort="high",
+            )
+    session_status.assert_not_called()
+    assert artifact.exists() is has_artifact
     assert (home / "config.toml").exists() is (config is not None)

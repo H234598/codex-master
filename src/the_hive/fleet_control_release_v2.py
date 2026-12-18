@@ -116,6 +116,10 @@ _BASE_ROLE_MODES = {
 _REQUIRED_RUNTIME_PATHS = frozenset(
     {"bin/the-hive-home-broker", "src/the_hive/__init__.py"}
 )
+_RUNTIME_POLICY_PATHS = (
+    "src/the_hive/markdown/common.md",
+    "src/the_hive/markdown/runtime-migration-policy-v1.json",
+)
 
 
 class ControlReleaseV2Error(ValueError):
@@ -364,26 +368,28 @@ def _validate_member_mode(role: str, path: object, mode: object) -> None:
         for part in parts
     ):
         _invalid()
-    if role != "python_runtime":
-        if _FIXED_ROLE_MODES[role].get(path) != mode:
-            _invalid()
-        return
+    expected_mode = (
+        _runtime_member_mode(path, parts) if role == "python_runtime"
+        else _FIXED_ROLE_MODES[role].get(path)
+    )
+    if expected_mode != mode:
+        _invalid()
+
+
+def _runtime_member_mode(path: str, parts: list[str]) -> int | None:
+    if path in _RUNTIME_POLICY_PATHS:
+        return 0o644
+    parent, name = parts[0], parts[-1]
     if len(parts) > 2 and parts[:2] == ["src", "the_hive"]:
-        if parts[-1].endswith(".py") and len(parts[-1]) > 3 and mode == 0o644:
-            return
-    elif len(parts) == 2 and parts[0] == "bin":
-        if (
-            parts[1].startswith("the-hive-")
-            and len(parts[1]) > len("the-hive-")
-            and "." not in parts[1]
-            and mode == 0o755
-        ):
-            return
-    _invalid()
+        return 0o644 if name.endswith(".py") and len(name) > 3 else None
+    if len(parts) == 2 and parent == "bin":
+        if name.startswith("the-hive-") and name != "the-hive-" and "." not in name:
+            return 0o755
+    return None
 
 
 def _allow_empty_member(role: str, path: str) -> bool:
-    return role == "python_runtime" and path.startswith("src/the_hive/")
+    return role == "python_runtime" and path.startswith("src/the_hive/") and path.endswith(".py")
 
 
 def _path_key(path: str) -> bytes:

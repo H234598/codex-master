@@ -23,6 +23,10 @@ _FAILURE = "the-hive V2 bootstrap verification failed"
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MEMBER_COMPONENT = re.compile(r"[a-zA-Z0-9_.@-]{1,255}", re.ASCII)
 _ROLES = ("python_runtime", "root_helpers", "selinux_policy", "systemd_units")
+_RUNTIME_POLICY_MEMBERS = {
+    ("src", "the_hive", "markdown", "common.md"),
+    ("src", "the_hive", "markdown", "runtime-migration-policy-v1.json"),
+}
 _ABI = {
     "broker_protocol": "CHPB/2",
     "system_bus_interface": "org.the_hive.HomeBrokerControl2",
@@ -249,7 +253,7 @@ def _member_mode(parts: tuple[str, ...]) -> int:
         for part in parts
     ):
         _fail()
-    if (
+    if parts in _RUNTIME_POLICY_MEMBERS or (
         len(parts) > 2
         and parts[:2] == ("src", "the_hive")
         and len(parts[-1]) > 3
