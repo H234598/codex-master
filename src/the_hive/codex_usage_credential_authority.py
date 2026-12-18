@@ -28,6 +28,7 @@ from the_hive.fleet_home_v2_cutover import (
     LocalFleetHomeV2Filesystem,
 )
 from the_hive.fleet_registry import MAX_ACCOUNTS, _ACCOUNT_ID_RE as _FLEET_ACCOUNT_ID_RE
+from the_hive.usage_snapshot import AUTHORITY_POOL_ID_RE
 
 
 MAX_AUTH_BYTES = 1024 * 1024
@@ -418,6 +419,8 @@ def _validate_openai_auth_json(
 
 def _validate_openai_profile_batch(
     entries: tuple[_OpenAIProfileQualificationInput, ...],
+    *,
+    account_ref_pattern: re.Pattern[str] = _FLEET_ACCOUNT_ID_RE,
 ) -> None:
     if type(entries) is not tuple or not 1 <= len(entries) <= MAX_ACCOUNTS:
         _fail("invalid_credential_qualification")
@@ -430,7 +433,7 @@ def _validate_openai_profile_batch(
         if (
             type(entry) is not _OpenAIProfileQualificationInput
             or type(entry.fleet_account_ref) is not str
-            or _FLEET_ACCOUNT_ID_RE.fullmatch(entry.fleet_account_ref) is None
+            or account_ref_pattern.fullmatch(entry.fleet_account_ref) is None
             or type(entry.expected_backend_account_id) is not str
             or _ACCOUNT_ID_RE.fullmatch(entry.expected_backend_account_id) is None
             or type(entry.active_canary) is not bool
@@ -920,7 +923,9 @@ class CodexUsageCredentialAuthority:
         home_fd: int, home_identity: DirectoryIdentity,
     ) -> Iterator[QueenAccessLease]:
         """Publish access-only auth in the pinned Home for the owner's process lifetime."""
-        _validate_openai_profile_batch((qualification,))
+        _validate_openai_profile_batch(
+            (qualification,), account_ref_pattern=AUTHORITY_POOL_ID_RE
+        )
         expected_binding = _binding_id(expected_binding)
         if type(self) is not CodexUsageCredentialAuthority or type(home_identity) is not DirectoryIdentity:
             _fail("credential_stage_unverified")
