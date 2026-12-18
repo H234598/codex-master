@@ -43,7 +43,6 @@ handoffs; it does not use Wiki navigation.
 - [Authentication-copy boundary](auth-copy.md)
 - [Hive operations](operations/hive-operations.md)
 - [Selection operations](operations/selection-operations.md)
-- [Pilot provisioner](operations/hive-pilot-provisioner.md)
 - [Home-broker boundary](operations/the-hive-home-broker.md)
 - [Goddess reporting](operations/goddess-reporting.md)
 - [Resource monitor (H4)](operations/resource-monitor.md) — optional

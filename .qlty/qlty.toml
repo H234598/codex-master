@@ -65,7 +65,6 @@ file_types.shell.globs = [
   "bin/the-hive-resource-monitor",
   "scripts/install-agent-pool",
   "scripts/install-gemini-cli",
-  "scripts/the-hive-hive-pilot-provisioner",
 ]
 
 exclude_patterns = [
