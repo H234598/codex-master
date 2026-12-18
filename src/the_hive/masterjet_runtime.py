@@ -3,6 +3,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Protocol
 
+from the_hive.dynamic_teamlead_root_ipc import confirmed_thread_id
+
 
 def _unavailable() -> dict[str, int | str]:
     return {
@@ -17,6 +19,12 @@ def _sparse_result(value: object) -> dict[str, int | str]:
     if type(value) is not dict:
         return _unavailable()
     schema_version = value.get("schema_version")
+    if type(schema_version) is int and schema_version == 3:
+        thread_id = value.get("thread_id")
+        expected = {
+            "schema_version": 3, "status": "started", "reason_code": "none", "thread_id": thread_id,
+        }
+        return expected if confirmed_thread_id(thread_id) and value == expected else _v2_invalid()
     if (type(schema_version) is int and schema_version == 2) or (
         not (type(schema_version) is int and schema_version == 1)
         and "reason_code" in value

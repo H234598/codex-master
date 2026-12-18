@@ -104,6 +104,21 @@ def test_control_remains_reusable_after_exchange_error() -> None:
     assert exchange.calls == [((), {}), ((), {})]
 
 
+@pytest.mark.parametrize("include_thread_id", [False, True])
+@pytest.mark.parametrize("thread_id", ["019de489-f2de-7e78-9aef-9753d389f710", "not-a-thread"])
+def test_control_releases_only_requested_canonical_thread_ids(include_thread_id, thread_id):
+    control = SystemBusDynamicTeamleadStartControl(
+        RecordingExchange([(3, "started", thread_id)]), include_thread_id=include_thread_id,
+    )
+    result = control.start_dynamic_teamlead()
+    if include_thread_id and thread_id != "not-a-thread":
+        assert result == {
+            "schema_version": 3, "status": "started", "reason_code": "none", "thread_id": thread_id,
+        }
+    else:
+        assert result == INVALID
+
+
 @pytest.mark.parametrize(
     "response",
     (

@@ -98,6 +98,11 @@ def test_dynamic_teamlead_start_static_tool_contract_and_catalog_risk() -> None:
                 "description": "Canonical UUID of an existing Root-prepared review assignment.",
                 "maxLength": 36,
             },
+            "include_thread_id": {
+                "type": "boolean",
+                "description": "Return the Root-confirmed thread ID for a new start.",
+                "default": False,
+            },
         },
         "additionalProperties": False,
     }
