@@ -124,6 +124,8 @@ from the_hive.fleet_registry import (
 )
 from the_hive.fleet_overview import (
     FleetOverviewAgentContext,
+    FleetOverviewSnapshot,
+    FleetPoolCounts,
     build_fleet_overview,
     enrich_fleet_overview_usage,
     render_fleet_overview,
@@ -45231,6 +45233,40 @@ def print_json(payload: Any) -> int:
     return 0
 
 
+def _read_live_native_pool() -> tuple[int, FleetPoolCounts] | None:
+    from the_hive.native_pool_status import STATUS_PREFIX, decode_native_pool_status
+
+    native_unit = "the-hive-native-mcp.service"
+    root_unit = "the-hive-home-broker.service"
+    if not Path("/run/dbus/system_bus_socket").is_socket():
+        return None
+    result = subprocess.run(
+        [
+            "/usr/bin/systemctl", "--system", "--no-pager", "show",
+            "--property=Id,ActiveState,StatusText", native_unit, root_unit,
+        ],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/usr/sbin", "LC_ALL": "C"},
+        text=True, timeout=2, check=False,
+    )
+    units = {
+        row.get("Id"): row
+        for section in result.stdout.split("\n\n")
+        if (row := parse_systemctl_show(section))
+    }
+    native = units.get(native_unit, {})
+    status = native.get("StatusText", "")
+    if not status.startswith(STATUS_PREFIX):
+        return None
+    if (
+        result.returncode
+        or native.get("ActiveState") != "active"
+        or units.get(root_unit, {}).get("ActiveState") != "active"
+    ):
+        raise AgentError("fleet_overview_unavailable")
+    return decode_native_pool_status(status)
+
+
 def _fleet_overview_local_admin(
     *,
     active_only: bool,
@@ -45250,6 +45286,23 @@ def _fleet_overview_local_admin(
     )
     paths = FleetPaths.from_state_root(STATE_ROOT)
     try:
+        native_pool = _read_live_native_pool()
+        if native_pool is not None:
+            generation, counts = native_pool
+            created_at = selected_clock()
+            if (
+                not isinstance(created_at, _dt.datetime)
+                or created_at.tzinfo is None
+                or created_at.utcoffset() != _dt.timedelta(0)
+            ):
+                raise AgentError("fleet_overview_unavailable")
+            return render_fleet_overview(
+                FleetOverviewSnapshot(
+                    generation, created_at, "registry_only",
+                    (), (), (), ("usage_unavailable",), pool=counts,
+                ),
+                format=format,
+            )
         with _fleet_registry_read_lock(paths.lock):
             created_at = selected_clock()
             if (

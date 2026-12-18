@@ -85,6 +85,17 @@ class FleetPoolCounts:
     runtime_principals: int
     enabled_runtime_principals: int
 
+    @classmethod
+    def from_snapshot(cls, snapshot: FleetSnapshotV2) -> FleetPoolCounts:
+        return cls(
+            accounts=len(snapshot.accounts),
+            enabled_accounts=sum(account.enabled for account in snapshot.accounts),
+            runtime_principals=len(snapshot.runtime_principals),
+            enabled_runtime_principals=sum(
+                principal.enabled for principal in snapshot.runtime_principals
+            ),
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class FleetOverviewSnapshot:
@@ -666,14 +677,7 @@ def build_fleet_overview(
     )
     pool = None
     if type(snapshot) is FleetSnapshotV2 and not snapshot.series:
-        pool = FleetPoolCounts(
-            accounts=len(snapshot.accounts),
-            enabled_accounts=sum(account.enabled for account in snapshot.accounts),
-            runtime_principals=len(snapshot.runtime_principals),
-            enabled_runtime_principals=sum(
-                principal.enabled for principal in snapshot.runtime_principals
-            ),
-        )
+        pool = FleetPoolCounts.from_snapshot(snapshot)
     base_overview = FleetOverviewSnapshot(
         snapshot.generation,
         created_at,
