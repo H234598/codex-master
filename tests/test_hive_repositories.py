@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -111,6 +112,28 @@ def test_symlinked_root_and_parent_are_not_accepted(tmp_path: Path) -> None:
     result = RepositoryRegistry([binding]).validate("repo-one")
     assert result.allowed is False
     assert result.reason_code == "repository_root_untrusted"
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can list search-only directories")
+def test_storage_directory_allows_traversal_through_search_only_parent(
+    tmp_path: Path,
+) -> None:
+    parent = tmp_path / "search-only"
+    directory = parent / "runtime"
+    directory.mkdir(parents=True)
+    (directory / "config.json").touch()
+    parent.chmod(0o100)
+    try:
+        with pytest.raises(PermissionError):
+            os.listdir(parent)
+        opened = repositories._open_data_directory(directory)
+        try:
+            assert os.listdir(opened.fd) == ["config.json"]
+            opened.revalidate()
+        finally:
+            opened.close()
+    finally:
+        parent.chmod(0o700)
 
 
 @pytest.mark.parametrize(
