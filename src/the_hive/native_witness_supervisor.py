@@ -7,6 +7,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 import errno
+import json
 import os
 import selectors
 import socket
@@ -15,7 +16,8 @@ import time
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeMcpRequester, NativeWitnessProcess,
-    NativeWitnessRegistry, _PinQuery, _VERIFY_NONCE_SIZE,
+    NativeWitnessRegistry, WORKER_PUBLICATION_SECONDS, receive_worker_publication_request,
+    _PinQuery, _VERIFY_NONCE_SIZE,
     _live_identity, offer_registration_channel, pin_native_mcp_requester,
     register_transferred_g5_launch, verify_registered_executable,
 )
@@ -72,6 +74,8 @@ class _WorkerProjectIngress:
     executor: ThreadPoolExecutor
     ready_fd: int
     active: Future[None] | None = None
+    publish: Callable[[bytes, str, str, Callable[[], None], int], bytes] | None = None
+    publication: Future[None] | None = None
 
 
 class NativeWitnessSupervisor:
@@ -169,6 +173,7 @@ class NativeWitnessSupervisor:
     def add_worker_project_listener(
         self, listener: socket.socket, *, authorize: Callable[[socket.socket], None],
         serve: Callable[[socket.socket], None],
+        publish: Callable[[bytes, str, str, Callable[[], None], int], bytes] | None = None,
     ) -> None:
         """Serve privileged Worker preparation off the Native witness event loop."""
         if (
@@ -179,6 +184,7 @@ class NativeWitnessSupervisor:
             or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
             or not callable(authorize)
             or not callable(serve)
+            or (publish is not None and not callable(publish))
         ):
             raise NativeBindingError("native_worker_project_ingress")
         listener.setblocking(False)
@@ -189,8 +195,60 @@ class NativeWitnessSupervisor:
             self._selector.register(ready, selectors.EVENT_READ, ("worker_project_ready", None))
             held.callback(self._selector.unregister, ready)
             self._selector.register(listener, selectors.EVENT_READ, ("worker_project", None))
-            self._worker_projects = _WorkerProjectIngress(listener, authorize, serve, worker, ready)
+            self._worker_projects = _WorkerProjectIngress(listener, authorize, serve, worker, ready, publish=publish)
             held.pop_all()
+
+    def _accept_worker_order_publication(self, owner: _Owner, channel: socket.socket) -> bool:
+        from the_hive.dynamic_teamlead_gateway_socket import _send
+        from the_hive.queen_role import observe_supervised_queen
+
+        ingress = self._worker_projects
+        if (
+            ingress is None or ingress.publish is None or owner.requester is None
+            or (ingress.publication is not None and not ingress.publication.done())
+        ):
+            return False
+        publish = ingress.publish
+        with ExitStack() as held:
+            peer_channel = held.enter_context(owner.requester[1].dup())
+            requester = held.enter_context(pin_native_mcp_requester(peer_channel, uid=owner.process.uid))
+            initial = observe_supervised_queen(requester, peer_channel)
+            if initial is None:
+                return False
+            _, binding = initial
+            pidfd = os.dup(owner.process.pidfd)
+            held.callback(os.close, pidfd)
+            record = (owner.process.pid, owner.process.uid, owner.process.gid)
+            deadline_ns = time.monotonic_ns() + WORKER_PUBLICATION_SECONDS * 10**9
+            channel.setblocking(False)
+
+            def require_current() -> None:
+                _live_identity(pidfd, record[0])
+                observed = observe_supervised_queen(requester, peer_channel)
+                if observed is None or observed[1] != binding:
+                    raise NativeBindingError("native_worker_order_publication_unavailable")
+
+            lifetime = held.pop_all()
+
+            def serve_once() -> None:
+                with lifetime, channel:
+                    try:
+                        args = receive_worker_publication_request(channel, record, pidfd, deadline_ns)
+                        require_current()
+                        reply = publish(args, binding.principal_id, binding.repository_id, require_current, deadline_ns)
+                    except (OSError, ValueError, RuntimeError):
+                        reply = json.dumps({"error": "native_worker_order_publication_unavailable"}).encode()
+                    try:
+                        _send(channel, pidfd, reply, deadline_ns)
+                    except (OSError, ValueError):
+                        pass
+
+            try:
+                ingress.publication = ingress.executor.submit(serve_once)
+            except BaseException:
+                lifetime.close()
+                raise
+        return True
 
     def _accept_worker_project(self, ingress: _WorkerProjectIngress) -> None:
         connection = self._accept(ingress.listener)
@@ -335,6 +393,12 @@ class NativeWitnessSupervisor:
                 self._selector.register(connection, selectors.EVENT_READ, ("register", owner))
                 return lambda: self._selector.unregister(stream_fd)
 
+            def prepare_worker_order(connection: socket.socket) -> bool:
+                try:
+                    return self._accept_worker_order_publication(owner, connection)
+                except (OSError, ValueError, RuntimeError):
+                    return False
+
             fresh = offer_registration_channel(
                 owner.control, owner=owner.process,
                 observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
@@ -343,6 +407,7 @@ class NativeWitnessSupervisor:
                 ),
                 observe_queen=lambda pid, home: self._observe_queen(owner, pid, home),
                 authorize_queen_start=lambda: self._authorize_queen_start(owner),
+                prepare_worker_order=prepare_worker_order,
                 prepare=prepare, wait=False,
             )
             if fresh is not None:

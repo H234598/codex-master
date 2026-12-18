@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import pwd
 import socket
 import stat
 import select
@@ -35,7 +36,10 @@ from the_hive.fleet_worker_project_handoff import (
     WorkerProjectHandoff, WorkerProjectHandoffError, WorkerRuntimeUse, _read_worker_project_permissions,
     lease_project_peer_fd, send_worker_permission_bytes,
 )
-from the_hive.native_owner_witness import _hold_socket_peer_pidfd, _live_identity
+from the_hive.native_owner_witness import (
+    WORKER_PUBLICATION_BYTES, WORKER_PUBLICATION_REPLY_BYTES, WORKER_PUBLICATION_SECONDS,
+    _hold_socket_peer_pidfd, _live_identity, receive_worker_publication_request, send_worker_publication_request,
+)
 from the_hive.native_mcp_child_launcher import _stop_worker
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.worker_spawn_ledger import PrincipalRole, VerifiedPrincipalV2, WorkerPermissionReceipt
@@ -74,6 +78,11 @@ _CAPACITY_CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from the_hive.native_worker_project_owner import serve_capacity_child; "
     "raise SystemExit(serve_capacity_child())"
+)
+_ORDER_PUBLICATION_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "from the_hive.native_worker_project_owner import serve_worker_order_publication; "
+    "raise SystemExit(serve_worker_order_publication())"
 )
 
 
@@ -201,6 +210,120 @@ def _worker_capacity_ready(gate: dict) -> bool:
         # model and account before it can consume this resource admission.
         or (gate.get("allowed") is False and gate.get("reason_code") == "probe_model_evidence_required")
     )
+
+
+def _vault_observer_process_options(
+    *, uid: int, gid: int, home: str, user: str,
+) -> dict[str, object]:
+    """Run the pinned Host owner as the desktop Vault observer."""
+    try:
+        account = pwd.getpwuid(uid)
+        if (account.pw_name, account.pw_gid, account.pw_dir) != (user, gid, home):
+            raise WorkerProjectHandoffError("worker_project_observer_unverified")
+        groups = tuple(sorted(set(os.getgrouplist(user, gid))))
+    except (KeyError, OSError) as exc:
+        raise WorkerProjectHandoffError("worker_project_observer_unverified") from exc
+    return {
+        "user": uid,
+        "group": gid,
+        "extra_groups": groups,
+        "cwd": "/",
+        "env": {
+            "HOME": home, "USER": user, "LOGNAME": user,
+            "PATH": "/usr/bin:/bin", "LC_ALL": "C",
+        },
+    }
+
+
+def serve_worker_order_publication() -> int:
+    """Publish through the pinned Host owner after one fresh Queen authorization."""
+    from the_hive.server import (
+        AgentError, _publish_pool_worker_order, build_current_hive_runtime,
+        public_error_payload, validate_tool_call,
+    )
+
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 2:
+        raise WorkerProjectHandoffError("worker_order_publication_unverified")
+    with socket.socket(fileno=int(sys.argv[1])) as channel:
+        channel.settimeout(WORKER_PUBLICATION_SECONDS)
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        root_peer = _CREDENTIALS.unpack(
+            channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size),
+        )
+        if root_peer[0] <= 0 or root_peer[1:] != (0, 0):
+            raise WorkerProjectHandoffError("worker_order_publication_unverified")
+        try:
+            with _hold_socket_peer_pidfd(channel) as pidfd:
+                deadline_ns = monotonic_ns() + WORKER_PUBLICATION_SECONDS * 10**9
+                request = receive_worker_publication_request(channel, root_peer, pidfd, deadline_ns)
+            queen, repo, args = json.loads(request)
+            if type(queen) is not str or type(repo) is not str or type(args) is not dict:
+                raise AgentError("native_worker_order_publication_invalid")
+            _, validated = validate_tool_call("worker_order_prepare", args)
+            if validated["repo_id"] != repo:
+                raise AgentError("native_assignment_queen_project_unbound")
+
+            def require_current() -> None:
+                channel.sendall(b"QC")
+                if channel.recv(3) != b"OK":
+                    raise AgentError("native_assignment_queen_project_unbound")
+
+            with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+                result = _publish_pool_worker_order(runtime, queen, validated, require_current)
+        except Exception as exc:
+            result = public_error_payload(exc)
+        channel.sendall(json.dumps(result, separators=(",", ":"), ensure_ascii=True).encode())
+        if channel.recv(3) != b"OK":
+            raise WorkerProjectHandoffError("worker_order_publication_unconfirmed")
+    return 0
+
+
+def publish_operator_worker_order(
+    payload: bytes, queen_id: str, repository_id: str,
+    require_current: Callable[[], None], deadline_ns: int, *,
+    image: Path, uid: int, gid: int, home: str, user: str,
+) -> bytes:
+    if os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute():
+        raise WorkerProjectHandoffError("worker_order_publication_unverified")
+    try:
+        args = json.loads(payload)
+        if type(args) is not dict:
+            raise ValueError
+        request = json.dumps([queen_id, repository_id, args], separators=(",", ":"), ensure_ascii=False).encode()
+    except (ValueError, RecursionError):
+        raise WorkerProjectHandoffError("worker_order_publication_invalid") from None
+    if len(request) > WORKER_PUBLICATION_BYTES or monotonic_ns() >= deadline_ns:
+        raise WorkerProjectHandoffError("worker_order_publication_invalid")
+    with ExitStack() as held:
+        native, operator = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        held.enter_context(native)
+        held.enter_context(operator)
+        native.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        operator.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        native.setblocking(False)
+        child = run_worker_host_mount_operation(partial(
+            subprocess.Popen,
+            [sys.executable, "-I", "-B", "-c", _ORDER_PUBLICATION_CHILD, str(image / "src"), str(operator.fileno())],
+            pass_fds=(operator.fileno(),), stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
+        ))
+        held.callback(_stop_worker, child)
+        operator.close()
+        pidfd = os.pidfd_open(child.pid)
+        held.callback(os.close, pidfd)
+        send_worker_publication_request(native, pidfd, request, deadline_ns)
+        credentials = (child.pid, uid, gid)
+        result = _receive_peer_packet(native, credentials, pidfd, deadline_ns, limit=WORKER_PUBLICATION_REPLY_BYTES)
+        authorized = result == b"QC"
+        if authorized:
+            require_current()
+            _send(native, pidfd, b"OK", deadline_ns)
+            result = _receive_peer_packet(native, credentials, pidfd, deadline_ns, limit=WORKER_PUBLICATION_REPLY_BYTES)
+        response = json.loads(result)
+        if type(response) is not dict or (response.get("status") == "ready" and not authorized):
+            raise WorkerProjectHandoffError("worker_order_publication_invalid")
+        _send(native, pidfd, b"OK", deadline_ns)
+        return result
 
 
 def serve_capacity_child() -> int:
@@ -331,10 +454,9 @@ def read_operator_worker_assignment(
     child = run_worker_host_mount_operation(partial(
         subprocess.run,
         [sys.executable, "-I", "-B", "-c", _AUTHORIZATION_CHILD, str(image / "src")],
-        user=uid, group=gid, extra_groups=(), cwd="/",
-        env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=remaining / 1e9, check=False,
+        **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
     ))
     if child.returncode != 0:
         raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
@@ -571,10 +693,10 @@ def plan_operator_worker_project(
             subprocess.run,
             [sys.executable, "-I", "-B", "-c", _PROJECT_PLAN_CHILD, str(image / "src"),
              str(operator.fileno()), str(broker_pid), str(broker_pidfd), *(str(value) for value in projection)],
-            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=(operator.fileno(), broker_pidfd),
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=(operator.fileno(), broker_pidfd),
             input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=remaining / 1e9, check=False,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
     header, _, plan = child.stdout.partition(b"\n")
     if not projection[2] and child.returncode == 0 and child.stdout == b"OK":
@@ -651,10 +773,10 @@ def bind_operator_worker_runtime(
             subprocess.run,
             [sys.executable, "-I", "-B", "-c", _PROJECT_BIND_CHILD, str(image / "src"),
              *(str(fd) for fd in held)],
-            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=held,
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=held,
             input=observed.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=remaining / 1e9, check=False,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
     if child.returncode != 0 or not 1 <= len(child.stdout) <= _LEASE_BYTES:
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
@@ -835,9 +957,9 @@ def return_operator_worker_project(
             subprocess.Popen,
             [sys.executable, "-I", "-B", "-c", _PROJECT_RETURN_CHILD, str(image / "src"),
              *(str(fd) for fd in child_fds), str(deadline_ns)],
-            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=child_fds,
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=child_fds,
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
         held.callback(_stop_worker, worker)
         child.close()
@@ -912,9 +1034,9 @@ def borrow_operator_worktree(
             subprocess.Popen,
             [sys.executable, "-I", "-B", "-c", _CHILD, str(image / "src"),
              str(child.fileno()), str(owner_pidfd), request.encode().hex(), str(deadline_ns)],
-            user=uid, group=gid, extra_groups=(), pass_fds=(child.fileno(), owner_pidfd), cwd="/",
-            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            pass_fds=(child.fileno(), owner_pidfd),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
         held.callback(_stop_worker, worker)
         held.callback(supervisor.close)

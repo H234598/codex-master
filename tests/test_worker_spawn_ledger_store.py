@@ -90,6 +90,77 @@ def _next(state, **changes):
     )
 
 
+def _mock_worker_observer(monkeypatch, owner, *, uid, gid, home):
+    account = SimpleNamespace(pw_name="operator", pw_gid=gid, pw_dir=str(home))
+    monkeypatch.setattr(owner.pwd, "getpwuid", lambda actual_uid: account if actual_uid == uid else None)
+    monkeypatch.setattr(owner.os, "getgrouplist", lambda user, group: [group + 1, group])
+
+
+def test_worker_observer_rejects_a_mismatched_registered_account(tmp_path, monkeypatch):
+    from the_hive import native_worker_project_owner as owner
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
+
+    _mock_worker_observer(monkeypatch, owner, uid=1000, gid=1000, home=tmp_path)
+    with pytest.raises(WorkerProjectHandoffError, match="worker_project_observer_unverified"):
+        owner._vault_observer_process_options(
+            uid=1000, gid=1000, home=str(tmp_path), user="different",
+        )
+
+
+@pytest.mark.parametrize("outcome", ("revoked", "ready", "premature_reply"))
+def test_host_worker_publication_waits_for_current_queen(tmp_path, monkeypatch, outcome):
+    from the_hive import native_worker_project_owner as owner
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
+
+    uid, gid = os.getuid(), os.getgid()
+    if not uid or not gid:
+        pytest.skip("operator child test requires a non-root identity")
+    actual_popen = subprocess.Popen
+    executable = sys.executable
+    authorizations = []
+
+    def launch(argv, **scope):
+        assert scope["extra_groups"] == (gid, gid + 1)
+        child_fd, = scope["pass_fds"]
+        assert str(child_fd) in argv
+        read_request = (
+            "import json,socket,sys; s=socket.socket(fileno=int(sys.argv[1])); "
+            "size=int.from_bytes(s.recv(4),'big'); frame=s.recv(size+1); "
+            "assert len(frame)==size+1 and frame.startswith(b'+'); "
+            "assert json.loads(frame[1:])==['queen-codex-master','codex-master',{'request_id':'example'}]; "
+        )
+        authorize = "" if outcome == "premature_reply" else "s.sendall(b'QC'); assert s.recv(3)==b'OK'; "
+        reply = "s.sendall(b'{\"status\":\"ready\"}'); assert s.recv(3)==b'OK'"
+        code = read_request + authorize + reply
+        return actual_popen([executable, "-c", code, str(child_fd)], pass_fds=(child_fd,))
+
+    def require_current():
+        authorizations.append(True)
+        if outcome == "revoked":
+            raise WorkerProjectHandoffError("fixture_queen_authorization_revoked")
+
+    _mock_worker_observer(monkeypatch, owner, uid=uid, gid=gid, home=tmp_path)
+    monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
+    monkeypatch.setattr(owner, "run_worker_host_mount_operation", lambda operation: operation())
+    monkeypatch.setattr(owner.subprocess, "Popen", launch)
+
+    def publish():
+        return owner.publish_operator_worker_order(
+            b'{"request_id":"example"}', "queen-codex-master", "codex-master",
+            require_current, monotonic_ns() + 5_000_000_000,
+            image=tmp_path, uid=uid, gid=gid, home=str(tmp_path), user="operator",
+        )
+
+    if outcome == "ready":
+        assert publish() == b'{"status":"ready"}'
+    else:
+        expected = "fixture_queen_authorization_revoked" if outcome == "revoked" else "worker_order_publication_invalid"
+        with pytest.raises(WorkerProjectHandoffError, match=expected):
+            publish()
+    assert authorizations == ([] if outcome == "premature_reply" else [True])
+
+
 @pytest.mark.parametrize("outcome", ("restore", "replay", "changed_plan"))
 def test_native_worker_return_acknowledges_only_restored_or_already_completed_use(state_root, monkeypatch, outcome):
     from the_hive import native_worker_project_owner as owner
@@ -120,6 +191,7 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
     touched = []
 
     def launch(argv, **kwargs):
+        assert kwargs["extra_groups"] == (gid, gid + 1)
         private, original = kwargs["pass_fds"]
         assert original == owner_pidfd and str(private) in argv
         code = (
@@ -142,6 +214,7 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
         assert raw == plan
         touched.append(True)
 
+    _mock_worker_observer(monkeypatch, owner, uid=uid, gid=gid, home=state_root)
     monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
     monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
     monkeypatch.setattr(owner.subprocess, "Popen", launch)
@@ -1215,7 +1288,7 @@ def test_native_project_owner_borrows_a_descriptor_from_the_operator_child(state
     children = []
 
     def launch(argv, **scope):
-        assert (scope["user"], scope["group"], scope["extra_groups"]) == (uid, gid, ())
+        assert (scope["user"], scope["group"], scope["extra_groups"]) == (uid, gid, (gid, gid + 1))
         child_fd, original_fd = scope["pass_fds"]
         assert original_fd == owner_pidfd and str(child_fd) in argv
         code = (
@@ -1232,6 +1305,7 @@ def test_native_project_owner_borrows_a_descriptor_from_the_operator_child(state
         children.append(child)
         return child
 
+    _mock_worker_observer(monkeypatch, owner, uid=uid, gid=gid, home=state_root)
     monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
     monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
     monkeypatch.setattr(owner, "run_worker_host_mount_operation", lambda operation: operation())

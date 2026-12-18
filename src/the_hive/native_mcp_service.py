@@ -334,6 +334,24 @@ def _managed_worker_project_owner(
     return serve
 
 
+def _managed_worker_order_publisher(
+    image: Path, account: pwd.struct_passwd, *, manifest_digest: str,
+) -> Callable[[bytes, str, str, Callable[[], None], int], bytes]:
+    def publish(payload, queen_id, repo_id, require_current, deadline_ns):
+        from the_hive.native_worker_project_owner import lease_worker_operator_image, publish_operator_worker_order
+
+        with lease_worker_operator_image(
+            image, uid=account.pw_uid, gid=account.pw_gid, manifest_digest=manifest_digest,
+        ) as view:
+            return publish_operator_worker_order(
+                payload, queen_id, repo_id, require_current, deadline_ns,
+                image=view, uid=account.pw_uid, gid=account.pw_gid,
+                home=account.pw_dir, user=account.pw_name,
+            )
+
+    return publish
+
+
 def serve_native_mcp_supervisor(
     *, image: Path, private_origin: Path, manifest_digest: str, uid: int,
     native_codex: tuple[Path, str] | None = None,
@@ -375,8 +393,10 @@ def serve_native_mcp_supervisor(
         supervisor = held.enter_context(NativeWitnessSupervisor(witness))
         supervisor.add_mcp_listener(ingress, authority=DelegatedNativeG5Slice(uid, scope, descriptor),
                                     launch=launch)
+        publish_worker_order = None
         if worker_project_owner is None and hold_release is not None:
             worker_project_owner = _managed_worker_project_owner(image, account, manifest_digest=manifest_digest)
+            publish_worker_order = _managed_worker_order_publisher(image, account, manifest_digest=manifest_digest)
         if worker_project_owner is not None:
             from the_hive.fleet_worker_project_handoff import require_worker_project_broker
 
@@ -385,6 +405,7 @@ def serve_native_mcp_supervisor(
             ))
             supervisor.add_worker_project_listener(
                 projects, authorize=require_worker_project_broker, serve=worker_project_owner,
+                publish=publish_worker_order,
             )
         stop = False
 
