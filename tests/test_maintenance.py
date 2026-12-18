@@ -3424,6 +3424,50 @@ def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrati
     assert fresh.binding == next_preview.binding == new_binding
 
 
+@pytest.mark.parametrize(
+    ("ended_at", "busy", "expected_reason"),
+    (
+        (None, None, "runtime_end_evidence_unavailable"),
+        (1, "active", "worktree_in_use"),
+        (1, "claim", "maintenance_claim_active"),
+        (10 * 86400 - 1, None, "below_inactivity_threshold"),
+        (10 * 86400 + 1, None, "runtime_end_time_in_future"),
+    ),
+)
+def test_preview_defers_tree_reads_for_protected_or_recent_worktrees(
+    tmp_path, monkeypatch, ended_at, busy, expected_reason,
+):
+    source = tmp_path / "worktree"
+    source.mkdir()
+    binding = SimpleNamespace(
+        canonical_source_path=source, git_common_directory=tmp_path / "common",
+    )
+    lifecycle = SimpleNamespace(
+        binding_for_source=lambda _path: binding,
+        last_use_ended_at=lambda _binding: ended_at,
+        snapshot=lambda: SimpleNamespace(
+            active_uses=(SimpleNamespace(binding=binding),) if busy == "active" else (),
+            maintenance_claims=(SimpleNamespace(candidate=binding),) if busy == "claim" else (),
+        ),
+        temporary_producers=lambda _binding: (),
+    )
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("the preview read files from a worktree it had already ruled out")
+
+    for member in ("_git_layout", "_tree_manifest", "_allocated_bytes"):
+        monkeypatch.setattr(maintenance_module, member, forbidden)
+    (preview,) = scan_candidates(
+        (ProjectPolicy(source, (tmp_path,), tmp_path / "archive"),),
+        lifecycle,
+        now=10 * 86400,
+    )
+
+    assert preview.eligible is False
+    assert preview.reasons == (expected_reason,)
+    assert preview.allocated_bytes is preview.source_identity is preview.source_manifest_sha256 is None
+
+
 @pytest.mark.parametrize("with_snapshot", (False, True))
 @pytest.mark.parametrize(
     ("age", "allocated", "expected_reason"),
