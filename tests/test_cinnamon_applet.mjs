@@ -980,7 +980,7 @@ test("ollama action opens exact control center page", () => {
   applet._ollamaManageItem.activate();
 
   assert.deepEqual(Array.from(fixture.launcherSpawns[0].argv), [
-    "/home/tester/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+    "/home/tester/.local/lib/the-hive-runtime/the-hive-mcp",
     "control-center-launch",
     "--page",
     "ollama",
@@ -993,7 +993,7 @@ test("overview argv is shell-free and adds only explicit session flag", () => {
   const firstApplet = first.main({ uuid: "the-hive@H234598" }, "top", 24, 1);
   firstApplet._refreshOverview();
   assert.deepEqual(Array.from(first.launcherSpawns[0].argv), [
-    "/tmp/overview-home/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+    "/tmp/overview-home/.local/lib/the-hive-runtime/the-hive-mcp",
     "fleet",
     "overview",
     "--format",
@@ -1005,7 +1005,7 @@ test("overview argv is shell-free and adds only explicit session flag", () => {
   const secondApplet = second.main({ uuid: "the-hive@H234598" }, "top", 24, 1);
   secondApplet._refreshOverview();
   assert.deepEqual(Array.from(second.launcherSpawns[0].argv), [
-    "/home/tester/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+    "/home/tester/.local/lib/the-hive-runtime/the-hive-mcp",
     "fleet",
     "overview",
     "--format",
@@ -1617,7 +1617,7 @@ test("builds fixed mcp argv and validierte ids", async () => {
   const launch = launcherSpawns.at(-1);
   assert.equal(
     launch.argv[0],
-    "/tmp/home/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+    "/tmp/home/.local/lib/the-hive-runtime/the-hive-mcp",
   );
   assert.equal(launch.argv[1], "applet-status");
   assert.equal(launch.argv[2], "--schema-version");
@@ -1674,7 +1674,7 @@ test("control-center uses one fixed bounded detach helper", () => {
   controlCenterItem.activate();
   assert.equal(fixture.subprocesses.length, 1);
   assert.deepEqual(Array.from(fixture.launcherSpawns[0].argv), [
-    "/home/tester/.local/lib/the-hive-runtime/bin/the-hive-mcp",
+    "/home/tester/.local/lib/the-hive-runtime/the-hive-mcp",
     "control-center-launch",
   ]);
   assert.deepEqual(Array.from(fixture.launcherSpawns[0].envCalls), [
@@ -3783,7 +3783,7 @@ test("fleet status terminal uses Ghostty by default and the configured executabl
     "-e",
     "/bin/bash",
     "-c",
-    "'/home/tester/.local/lib/the-hive-runtime/bin/the-hive-mcp' status all --agents-limit 30 ; printf '\\n\\nZum Schließen Enter drücken ... '; read -r",
+    "'/home/tester/.local/lib/the-hive-runtime/the-hive-mcp' status all --agents-limit 30 ; printf '\\n\\nZum Schließen Enter drücken ... '; read -r",
   ]);
 
   fixture.setSetting("terminal-command", "gnome-terminal");
@@ -3793,7 +3793,7 @@ test("fleet status terminal uses Ghostty by default and the configured executabl
     "--",
     "/bin/bash",
     "-c",
-    "'/home/tester/.local/lib/the-hive-runtime/bin/the-hive-mcp' status all --agents-limit 30 ; printf '\\n\\nZum Schließen Enter drücken ... '; read -r",
+    "'/home/tester/.local/lib/the-hive-runtime/the-hive-mcp' status all --agents-limit 30 ; printf '\\n\\nZum Schließen Enter drücken ... '; read -r",
   ]);
 
   fixture.setSetting("terminal-command", "konsole");
@@ -3803,7 +3803,7 @@ test("fleet status terminal uses Ghostty by default and the configured executabl
     "-e",
     "/bin/bash",
     "-c",
-    "'/home/tester/.local/lib/the-hive-runtime/bin/the-hive-mcp' status all --agents-limit 30 ; printf '\\n\\nZum Schließen Enter drücken ... '; read -r",
+    "'/home/tester/.local/lib/the-hive-runtime/the-hive-mcp' status all --agents-limit 30 ; printf '\\n\\nZum Schließen Enter drücken ... '; read -r",
   ]);
 });
 
