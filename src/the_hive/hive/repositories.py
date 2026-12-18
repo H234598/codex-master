@@ -74,10 +74,16 @@ def _open_directory(path: Path) -> int:
     """Walk from an open root without following symlink components."""
     _validate_storage_root(path)
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = os.open("/", flags)
+    search_flags = flags | os.O_PATH
+    parts = path.parts[1:]
+    fd = os.open("/", search_flags if parts else flags)
     try:
-        for part in path.parts[1:]:
-            following = os.open(part, flags, dir_fd=fd)
+        # Ancestors only need search permission. The returned directory must
+        # remain readable for callers that inspect or enumerate its entries.
+        for index, part in enumerate(parts, start=1):
+            following = os.open(
+                part, flags if index == len(parts) else search_flags, dir_fd=fd
+            )
             previous, fd = fd, following
             os.close(previous)
         return fd
