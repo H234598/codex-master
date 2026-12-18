@@ -587,6 +587,7 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
                 f"Type=notify\nNotifyAccess=main\nTimeoutStopFailureMode={timeout_mode}\n"
             )
         if arguments[0] == "daemon-reload":
+            assert calls[-2] == ("restorecon", str(target))
             assert target.read_bytes() == raw
             loaded = True
         if arguments[0] == "enable":
@@ -605,6 +606,8 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         return ""
 
     monkeypatch.setitem(consumer, "_systemctl", manager)
+    monkeypatch.setitem(consumer, "_restore_native_unit_context",
+                        lambda path: calls.append(("restorecon", path)))
     monkeypatch.setitem(consumer, "_native_unit_running_candidate", lambda candidate: candidate == raw and running_candidate)
     unit_pin = hashlib.sha256(raw).hexdigest() if case != "wrong_unit_pin" else "0" * 64
 

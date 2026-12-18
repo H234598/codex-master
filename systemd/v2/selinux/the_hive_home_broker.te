@@ -177,7 +177,8 @@ allow init_t the_hive_home_broker_t:dbus send_msg;
 allow init_t { the_hive_v2_managed_unit_t the_hive_v2_broker_unit_t }:file { getattr ioctl map open read };
 # The service manager probes regular Unit files with TCGETS2 while reading.
 allowxperm init_t { the_hive_v2_managed_unit_t the_hive_v2_broker_unit_t }:file ioctl 0x542a;
-# The native launcher handoff verifies the broker invocation in PID1.
+# The native launcher verifies the broker invocation, and the broker observes
+# the Native MCP supervisor in PID1 without managing its unit.
 allow the_hive_home_broker_t the_hive_v2_broker_unit_t:service status;
 # Read back the live broker process label through its pinned process descriptor.
 allow the_hive_home_broker_t self:process getattr;
