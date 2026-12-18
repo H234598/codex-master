@@ -10,6 +10,7 @@ from struct import Struct, iter_unpack
 from threading import current_thread
 from time import monotonic_ns
 from typing import NoReturn
+from uuid import UUID
 
 from the_hive.dynamic_teamlead_root_ipc import (
     RegularModelChallenge,
@@ -21,6 +22,8 @@ from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 _CREDENTIALS = Struct("=iII")
 _REQUEST = b"\x02\x00"
 _STARTED = b"\x02\x01"
+_STARTED_WITH_THREAD = b"\x03\x01"
+_STARTED_WITH_THREAD_BYTES = len(_STARTED_WITH_THREAD) + 16
 _UNAVAILABLE = b"\x02\x02"
 _ACKNOWLEDGED = b"\x02\x03"
 _MODEL_REQUEST = b"\x02\x04"
@@ -198,6 +201,7 @@ class _GatewayExchange:
         prepare: Callable[[int], None] | None,
         send_authorization: Callable[[int], str | None] | None,
         prepare_regular: Callable[[RegularModelChallenge, int], None] | None,
+        include_thread_id: bool,
     ) -> None:
         self._channel = channel
         self._peer = peer
@@ -206,6 +210,7 @@ class _GatewayExchange:
         self._prepare = prepare
         self._send_authorization = send_authorization
         self._prepare_regular = prepare_regular
+        self._include_thread_id = include_thread_id
         self._owner_thread = current_thread()
         self._used = False
 
@@ -225,7 +230,8 @@ class _GatewayExchange:
         else:
             _wait(self._channel, self._pidfd, select.POLLOUT, self._deadline_ns)
             request_id = self._send_authorization(self._deadline_ns)
-        limit = 2 if self._prepare_regular is None else 2 + _MODEL_CHALLENGE_LIMIT
+        result_limit = _STARTED_WITH_THREAD_BYTES if self._include_thread_id else 2
+        limit = result_limit if self._prepare_regular is None else 2 + _MODEL_CHALLENGE_LIMIT
         reply = _receive(
             self._channel, self._peer, self._pidfd, self._deadline_ns, limit=limit
         )
@@ -242,13 +248,21 @@ class _GatewayExchange:
             else:
                 response = _MODEL_READY
             _send(self._channel, self._pidfd, response, self._deadline_ns)
-            reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns)
-        if reply not in (_STARTED, _UNAVAILABLE):
+            reply = _receive(
+                self._channel, self._peer, self._pidfd, self._deadline_ns, limit=result_limit,
+            )
+        if self._include_thread_id and (
+            len(reply) == _STARTED_WITH_THREAD_BYTES and reply.startswith(_STARTED_WITH_THREAD)
+        ):
+            result = 3, "started", str(UUID(bytes=reply[len(_STARTED_WITH_THREAD):]))
+        elif reply == _STARTED:
+            result = 2, "started", "none"
+        elif reply == _UNAVAILABLE:
+            result = 2, "unavailable", "dynamic_teamlead_runtime_unavailable"
+        else:
             _fail()
         _send(self._channel, self._pidfd, _ACKNOWLEDGED, self._deadline_ns)
-        if reply == _STARTED:
-            return 2, "started", "none"
-        return 2, "unavailable", "dynamic_teamlead_runtime_unavailable"
+        return result
 
 
 @contextmanager
@@ -260,11 +274,12 @@ def lease_gateway_socket_start_control(
     prepare: Callable[[int], None] | None = None,
     send_authorization: Callable[[int], str | None] | None = None,
     prepare_regular: Callable[[RegularModelChallenge, int], None] | None = None,
+    include_thread_id: bool = False,
 ) -> Iterator[SystemBusDynamicTeamleadStartControl]:
     """Borrow the exclusive Gateway connection from the MCP session owner."""
     if (prepare is not None and send_authorization is not None) or (
-        prepare_regular is not None and send_authorization is None
-    ):
+        (prepare_regular is not None or include_thread_id) and send_authorization is None
+    ) or type(include_thread_id) is not bool:
         _fail()
     with _socket_lease(channel, deadline_ns), _peer_lease(peer) as pidfd:
         exchange = _GatewayExchange(
@@ -275,9 +290,10 @@ def lease_gateway_socket_start_control(
             prepare,
             send_authorization,
             prepare_regular,
+            include_thread_id,
         )
         try:
-            yield SystemBusDynamicTeamleadStartControl(exchange)
+            yield SystemBusDynamicTeamleadStartControl(exchange, include_thread_id=include_thread_id)
         finally:
             exchange._used = True
 

@@ -85,7 +85,8 @@ def test_a3_port_coordinates_prepares_then_executes_once(monkeypatch) -> None:
     ]
 
 
-def test_call_tool_dispatches_dynamic_teamlead_through_injected_runtime() -> None:
+@pytest.mark.parametrize("options", [{}, {"include_thread_id": False}])
+def test_call_tool_dispatches_dynamic_teamlead_through_injected_runtime(options) -> None:
     class Control:
         calls = 0
 
@@ -106,7 +107,7 @@ def test_call_tool_dispatches_dynamic_teamlead_through_injected_runtime() -> Non
     ):
         result = server_module.call_tool(
             "dynamic_teamlead_start",
-            {},
+            options,
             runtime=MasterjetRuntime(control),
         )
 
@@ -202,6 +203,7 @@ def test_call_tool_dynamic_teamlead_runtime_exception_stays_sparse() -> None:
         (True, {}),
         (True, {"resume_thread_id": "019de489-f2de-7e78-9aef-9753d389f710"}),
         (True, {"review_assignment_id": "019de489-f2de-7e78-9aef-9753d389f710"}),
+        (True, {"include_thread_id": True}),
     ),
 )
 def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
@@ -210,6 +212,9 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
     events = []
     responses = []
     role = None
+    result = {"schema_version": 2, "status": "started", "reason_code": "none"}
+    if selector.get("include_thread_id"):
+        result.update(schema_version=3, thread_id="019de489-f2de-7e78-9aef-9753d389f710")
 
     def request(name, identifier=None, arguments=None):
         body = {
@@ -252,7 +257,7 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
     class Control:
         def start_dynamic_teamlead(self):
             events.append("start")
-            return {"schema_version": 2, "status": "started", "reason_code": "none"}
+            return result
 
     @contextmanager
     def lease(**options):
@@ -290,11 +295,7 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
     assert json.loads(responses[4]["result"]["content"][0]["text"]) == {
         "ordinary": True
     }
-    assert json.loads(responses[5]["result"]["content"][0]["text"]) == {
-        "schema_version": 2,
-        "status": "started",
-        "reason_code": "none",
-    }
+    assert json.loads(responses[5]["result"]["content"][0]["text"]) == result
 
 
 def test_queen_status_reports_role_only_for_a_verified_mcp_caller(monkeypatch) -> None:

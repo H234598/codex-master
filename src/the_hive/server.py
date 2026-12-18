@@ -31393,6 +31393,8 @@ def call_tool(
             raise AgentError("regular Hive gateway required for resume")
         if "review_assignment_id" in args:
             raise AgentError("regular Hive gateway required for a prepared review")
+        if bool_arg(args, "include_thread_id", False):
+            raise AgentError("regular Hive gateway required for a thread ID")
         if type(runtime) is MasterjetRuntime:
             return runtime.start_dynamic_teamlead()
         return {
@@ -43110,7 +43112,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dynamic_teamlead_start",
-        "description": "Start a dynamic Teamleiterin, resume a Root-bound native thread, or start a prepared review. Returns only status.",
+        "description": "Start a dynamic Teamleiterin, resume a Root-bound native thread, or start a prepared review. A new start can return its confirmed thread ID.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -43123,6 +43125,11 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Canonical UUID of an existing Root-prepared review assignment.",
                     "maxLength": 36,
+                },
+                "include_thread_id": {
+                    "type": "boolean",
+                    "description": "Return the Root-confirmed thread ID for a new start.",
+                    "default": False,
                 },
             },
             "additionalProperties": False,
@@ -44649,6 +44656,9 @@ def handle_rpc(
                     or resume is not None
                 ):
                     raise AgentError("invalid prepared review ID")
+                include_thread_id = bool_arg(args, "include_thread_id", False)
+                if include_thread_id and (resume is not None or review is not None):
+                    raise AgentError("thread ID readback requires a new start")
                 if runtime is None:
                     from the_hive.dynamic_teamlead_gateway_mcp import (
                         lease_installed_gateway_start_control,
@@ -44656,7 +44666,7 @@ def handle_rpc(
 
                     options = {
                         field: args[field]
-                        for field in ("resume_thread_id", "review_assignment_id")
+                        for field in ("resume_thread_id", "review_assignment_id", "include_thread_id")
                         if field in args
                     }
                     with lease_installed_gateway_start_control(**options) as gateway:

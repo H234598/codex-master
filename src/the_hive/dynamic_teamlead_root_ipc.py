@@ -7,6 +7,7 @@ import re
 from threading import current_thread
 from time import monotonic_ns
 from typing import TYPE_CHECKING, Protocol
+from uuid import UUID
 
 from the_hive.fleet_control_release_v2 import _SYSTEM_BUS_INTERFACE, _SYSTEM_BUS_METHOD
 from the_hive.fleet_registry import _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH, is_dynamic_teamlead_sol_model
@@ -74,7 +75,16 @@ def _invalid_result() -> dict[str, int | str]:
     }
 
 
-def _decode_reply(result: object) -> dict[str, int | str]:
+def confirmed_thread_id(value: object) -> bool:
+    if type(value) is not str or len(value) != 36:
+        return False
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+def _decode_reply(result: object, *, include_thread_id: bool = False) -> dict[str, int | str]:
     if type(result) is not tuple or len(result) != 3:
         return _invalid_result()
 
@@ -86,6 +96,13 @@ def _decode_reply(result: object) -> dict[str, int | str]:
     ):
         return _invalid_result()
 
+    if include_thread_id and (schema_version, status) == (3, "started") and confirmed_thread_id(reason_code):
+        return {
+            "schema_version": 3,
+            "status": "started",
+            "reason_code": "none",
+            "thread_id": reason_code,
+        }
     if (schema_version, status, reason_code) == (2, "started", "none"):
         return {
             "schema_version": 2,
@@ -110,16 +127,18 @@ class SystemBusDynamicTeamleadStartControl:
     _exchange: RootControlExchangeOperations = field(
         init=False, repr=False, compare=False
     )
+    _include_thread_id: bool = field(init=False, repr=False, compare=False)
 
-    def __init__(self, exchange: RootControlExchangeOperations) -> None:
+    def __init__(self, exchange: RootControlExchangeOperations, *, include_thread_id: bool = False) -> None:
         object.__setattr__(self, "_exchange", exchange)
+        object.__setattr__(self, "_include_thread_id", include_thread_id)
 
     def start_dynamic_teamlead(self) -> dict[str, int | str]:
         try:
             operation = getattr(self._exchange, "call_start_dynamic_teamlead")
             if not callable(operation):
                 return _invalid_result()
-            return _decode_reply(operation())
+            return _decode_reply(operation(), include_thread_id=self._include_thread_id)
         except BaseException:
             return _invalid_result()
 
@@ -318,7 +337,7 @@ def request_regular_teamlead_start(
     return _decode_reply(exchange._call_start(
         encode_queen_start_authorization(authorization),
         on_challenge=on_challenge, request_id=authorization.request_id,
-    ))
+    ), include_thread_id=authorization.include_thread_id)
 
 
 @contextmanager

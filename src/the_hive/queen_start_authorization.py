@@ -26,6 +26,7 @@ _REQUEST_ID = re.compile(r"[a-f0-9]{32}", re.ASCII)
 _MAX_BYTES = 1024
 _LIFETIME_NS = 10_000_000_000
 _GATEWAY_REQUEST = b"qgt1"
+_GATEWAY_REQUEST_WITH_THREAD = b"qgt2"
 _GATEWAY_RESUME = b"qgr1"
 _RESUME_THREAD = b"qrid"
 _GATEWAY_REVIEW = b"qgv1"
@@ -46,6 +47,7 @@ class QueenStartAuthorization:
     issued_ns: int
     resume_thread_id: str | None = None
     review_assignment_id: str | None = None
+    include_thread_id: bool = False
 
 
 def encode_queen_start_authorization(authorization: QueenStartAuthorization) -> bytes:
@@ -66,8 +68,14 @@ def encode_queen_start_authorization(authorization: QueenStartAuthorization) -> 
         [peer.pid, peer.uid, peer.gid, peer.pidfs_device, peer.pidfs_inode],
         authorization.issued_ns,
     ]
-    if authorization.resume_thread_id is not None and authorization.review_assignment_id is not None:
+    if type(authorization.include_thread_id) is not bool or sum((
+        authorization.resume_thread_id is not None,
+        authorization.review_assignment_id is not None,
+        authorization.include_thread_id,
+    )) > 1:
         raise NativeBindingError("queen_start_authorization_invalid")
+    if authorization.include_thread_id:
+        fields[0] = 4
     for version, reference in (
         (2, authorization.resume_thread_id), (3, authorization.review_assignment_id),
     ):
@@ -87,12 +95,13 @@ def decode_queen_start_authorization(raw: bytes) -> QueenStartAuthorization:
         if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
             raise NativeBindingError("queen_start_authorization_invalid")
         version, request, principal, repository, peer, issued, *reference = json.loads(raw)
-        if (version, len(reference)) not in {(1, 0), (2, 1), (3, 1)}:
+        if (version, len(reference)) not in {(1, 0), (2, 1), (3, 1), (4, 0)}:
             raise NativeBindingError("queen_start_authorization_invalid")
         authorization = QueenStartAuthorization(
             request, principal, repository, GatewaySocketPeer(*peer), issued,
             resume_thread_id=reference[0] if version == 2 else None,
             review_assignment_id=reference[0] if version == 3 else None,
+            include_thread_id=version == 4,
         )
         if (
             encode_queen_start_authorization(authorization) != raw
@@ -163,6 +172,7 @@ def read_queen_start_authorization(
             authorization.worker != expected_worker
             or authorization.resume_thread_id is not None
             or authorization.review_assignment_id is not None
+            or authorization.include_thread_id
         ):
             raise NativeBindingError("queen_start_authorization_invalid")
         return authorization
@@ -174,13 +184,18 @@ def send_gateway_queen_start_authorization(
     channel: socket.socket, authorization: QueenStartAuthorization,
     descriptor: int, *, deadline_ns: int, resume_thread_id: str | None = None,
     review_assignment_id: str | None = None,
+    include_thread_id: bool = False,
 ) -> None:
     """Send the observed role before requesting model admission."""
     from the_hive.native_owner_witness import _write_control
 
-    if resume_thread_id is not None and review_assignment_id is not None:
+    if type(include_thread_id) is not bool or sum((
+        resume_thread_id is not None, review_assignment_id is not None, include_thread_id,
+    )) > 1:
         raise NativeBindingError("queen_start_authorization_invalid")
     phase, selector, reference = _GATEWAY_REQUEST, None, None
+    if include_thread_id:
+        phase = _GATEWAY_REQUEST_WITH_THREAD
     if resume_thread_id is not None:
         phase, selector, reference = _GATEWAY_RESUME, _RESUME_THREAD, resume_thread_id
     if review_assignment_id is not None:
@@ -221,12 +236,16 @@ def lease_gateway_queen_start_authorization(
                 channel, process, deadline=deadline_ns / 1e9, fd_count=1,
                 received=received,
             )
-            if phase not in {_GATEWAY_REQUEST, _GATEWAY_RESUME, _GATEWAY_REVIEW}:
+            if phase not in {
+                _GATEWAY_REQUEST, _GATEWAY_REQUEST_WITH_THREAD, _GATEWAY_RESUME, _GATEWAY_REVIEW,
+            }:
                 raise NativeBindingError("queen_start_authorization_invalid")
             authorization = read_queen_start_authorization(received[0], peer)
             if nonce != bytes.fromhex(authorization.request_id):
                 raise NativeBindingError("queen_start_authorization_invalid")
-            if phase != _GATEWAY_REQUEST:
+            if phase == _GATEWAY_REQUEST_WITH_THREAD:
+                authorization = replace(authorization, include_thread_id=True)
+            elif phase in {_GATEWAY_RESUME, _GATEWAY_REVIEW}:
                 # The optional selector comes from the same kernel-attested worker.
                 for descriptor in received:
                     os.close(descriptor)

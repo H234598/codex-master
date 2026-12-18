@@ -4506,9 +4506,10 @@ def _call_control2(gateway, root_owner):
     return tuple(reply.get_args_list())
 
 
+@pytest.mark.parametrize("include_thread_id", [False, True])
 @pytest.mark.parametrize("challenge_mode", [None, "ready", "denied"])
 def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
-    private_bus, monkeypatch, live_mcp_pidfd, challenge_mode,
+    private_bus, monkeypatch, live_mcp_pidfd, challenge_mode, include_thread_id,
 ):
     from the_hive.dynamic_teamlead_root_ipc import request_regular_teamlead_start
 
@@ -4531,6 +4532,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
     received = []
     gateway_live = Event()
     ready = Event()
+    thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
 
     @contextmanager
     def private_reader():
@@ -4570,14 +4572,16 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             host.mark_participant_lost(
                 RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
             )
+            return True
         elif challenge_mode is not None:
             assert request_model is not None
             ready = request_model(system_bus.RegularModelChallenge(
                 proof.request_id, "gpt-6.2-sol", "a" * 64,
             ))
             assert ready is (challenge_mode == "ready")
-            return ready
-        return True
+            if not ready:
+                return False
+        return system_bus._RegularPoolStarted(thread_id)
 
     def request(sender, raw, *, destination=None):
         call = _control2_request(destination or broker._bus.get_unique_name())
@@ -4602,6 +4606,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             assert ready.wait(2)
             proof = QueenStartAuthorization(
                 "b" * 32, "queen", "repository", worker, monotonic_ns(),
+                include_thread_id=include_thread_id,
             )
             encode = encode_queen_start_authorization
             unavailable = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
@@ -4628,6 +4633,9 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
                 gw, proof, deadline_ns=monotonic_ns() + 5_000_000_000, on_challenge=prepare_model,
             )
             assert result["status"] == ("unavailable" if challenge_mode == "denied" else "started")
+            assert result.get("thread_id") == (
+                thread_id if include_thread_id and challenge_mode != "denied" else None
+            )
             assert len(visited) == (0 if challenge_mode is None else 1)
             assert request(gw, encode(proof)) == unavailable
             assert received == [proof]
@@ -5039,7 +5047,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             result = operation(proof, -1, monotonic_ns() + 10**9, require_current, request_model)
             if result is True:
                 require_current()
-            return True if result is system_bus._RegularPoolStartOutcome.ADOPTED else result
+            if type(result) is system_bus._RegularPoolStarted:
+                assert result.thread_id == thread_id
+                return True
+            return result
 
         if deliver_review:
             if failure == "review_invalid_input":
