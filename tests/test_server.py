@@ -48114,6 +48114,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48149,6 +48150,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48497,6 +48499,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -49300,6 +49303,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", root),
                 patch("the_hive.server.LOCK_DIR", root / "locks"),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -49349,6 +49353,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", root),
                 patch("the_hive.server.LOCK_DIR", root / "locks"),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
