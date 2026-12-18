@@ -4512,6 +4512,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
     private_bus, monkeypatch, live_mcp_pidfd, challenge_mode, include_thread_id,
 ):
     from the_hive.dynamic_teamlead_root_ipc import request_regular_teamlead_start
+    from the_hive.queen_start_authorization import QueenWorkerDelivery
 
     if not os.getuid() or not os.getgid():
         pytest.skip("Gateway fixture uses an unprivileged peer")
@@ -4530,6 +4531,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
     gateway_fd = 321
     original_pidfd_check = system_bus._require_control2_pidfd
     received = []
+    deliveries = []
     gateway_live = Event()
     ready = Event()
     thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
@@ -4583,6 +4585,13 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
                 return False
         return system_bus._RegularPoolStarted(thread_id)
 
+    def deliver(proof, deadline, require_current):
+        require_current()
+        assert gateway_live.is_set() and deadline > monotonic_ns()
+        assert proof.worker_delivery is not None
+        deliveries.append(proof)
+        return True
+
     def request(sender, raw, *, destination=None):
         call = _control2_request(destination or broker._bus.get_unique_name())
         call.append(dbus.ByteArray(raw), signature="ay")
@@ -4601,6 +4610,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         GLib.idle_add(ready.set)
         future = pool.submit(
             broker.run_regular_starts, helper, consume, model_challenges=challenge_mode is not None,
+            deliver=deliver,
         )
         try:
             assert ready.wait(2)
@@ -4638,6 +4648,15 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             )
             assert len(visited) == (0 if challenge_mode is None else 1)
             assert request(gw, encode(proof)) == unavailable
+            assert received == [proof]
+            delivery = replace(
+                proof, request_id="e" * 32, include_thread_id=False,
+                worker_delivery=QueenWorkerDelivery("a" * 32, "tl-" + "f" * 32),
+            )
+            assert request(other, encode(delivery)) == unavailable
+            assert request(gw, encode(delivery)) == (2, "started", "none")
+            assert request(gw, encode(delivery)) == unavailable
+            assert deliveries == [delivery]
             assert received == [proof]
             revoked = replace(proof, repository_id="revoked", request_id="c" * 32)
             assert request(gw, encode(revoked)) == unavailable
@@ -5034,7 +5053,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             return False
         return failure != "runner_busy" and not (failure == "runner_busy_during_probe" and probes)
 
-    def dispatch(self, _helper, operation, *, model_challenges):
+    def dispatch(self, _helper, operation, *, model_challenges, deliver):
+        assert deliver is None
         assert self is broker and model_challenges is True
 
         def require_current():
@@ -5668,6 +5688,106 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
             sessions.close()
             session.close()
             process.stdin.close()
+
+
+@pytest.mark.parametrize("outcome", ["ready", "unassigned", "unsent", "readback_error"])
+def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkeypatch, outcome):
+    from the_hive.queen_start_authorization import QueenWorkerDelivery
+
+    host = reconciled_host()
+    activity = host.begin_principal_or_agent()
+    request_id = "a" * 32
+    teamlead = "tl-" + "b" * 32
+    calls = []
+    completed = Event()
+
+    with (
+        subprocess.Popen(
+            [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        ) as process,
+        closing(system_bus._RootManagedPoolSessions(host)) as sessions,
+        ExitStack() as lease,
+    ):
+        lease.callback(process.stdin.close)
+        pidfd = os.pidfd_open(process.pid)
+        stream, peer = socket.socketpair()
+        lease.enter_context(peer)
+        with ExitStack() as resources:
+            resources.callback(os.close, pidfd)
+            resources.enter_context(stream)
+            post = system_bus.Pid1PostStart(
+                UNIT, INVOCATION.hex(), *_CGROUP, GENERATION, monotonic_ns(),
+                _UID, _GID, PidfdIdentity(process.pid, _START_TICKS),
+            )
+            identified = system_bus.NativeCodexManagedThread(
+                "existing-thread", AgentStartCodexSelection("gpt-6-sol", "low"), (), b"",
+                teamlead_worker_orders=True,
+            )
+            session = system_bus._RootManagedAgentSession(identified, post, stream, pidfd, resources.pop_all())
+        session.teamlead_scope = "repository", "queen"
+        session.teamlead_identity = SimpleNamespace(agent_id=teamlead)
+        sessions.adopt("account", sessions.claim("account"), session, activity)
+        proof = QueenStartAuthorization(
+            "c" * 32, "queen", "repository", system_bus.GatewaySocketPeer(_PID, _UID, _GID, 5, 6),
+            monotonic_ns(), worker_delivery=QueenWorkerDelivery(request_id, teamlead),
+        )
+
+        def verify_assignment(scope, *, deadline_ns):
+            scope()
+            calls.append("assignment checked")
+            if outcome == "unassigned":
+                raise system_bus.RootSystemBusError("fixture order belongs to another teamlead")
+
+        def verify_live_binding(source_id, order, peer, requester_pidfd):
+            assert order == system_bus.TeamleadWorkerOrder(request_id, "repository", f"work-{request_id}", 1)
+            assert source_id == teamlead and peer.pid == process.pid and requester_pidfd == pidfd
+            calls.append("live binding checked")
+
+        def submit(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd):
+            assert channel is stream and thread.thread_id == "existing-thread"
+            assert credentials == (process.pid, _UID, _GID)
+            assert agent_pidfd == pidfd
+            with authorize():
+                if outcome == "unsent" and "unsent" not in calls:
+                    calls.append("unsent")
+                    raise system_bus.NativeCodexReadbackError(
+                        "fixture deadline", stage="native_codex_authorized_send_not_attempted",
+                    )
+                calls.append("submitted")
+            return object()
+
+        def wait(*args, **kwargs):
+            if outcome == "readback_error":
+                raise system_bus.NativeCodexReadbackError("fixture readback error")
+            return (), b""
+
+        run = sessions._run_teamlead_delivery
+
+        def run_delivery(session):
+            try:
+                run(session)
+            finally:
+                completed.set()
+
+        monkeypatch.setattr(sessions, "_read_worker_assignment", verify_assignment)
+        monkeypatch.setattr(sessions, "_verified_worker_assignment_scope", verify_live_binding)
+        monkeypatch.setattr(sessions, "_run_teamlead_delivery", run_delivery)
+        monkeypatch.setattr(system_bus, "submit_managed_teamlead_order", submit)
+        monkeypatch.setattr(system_bus, "wait_managed_worker_turn", wait)
+        deadline = monotonic_ns() + 2_000_000_000
+        with pytest.raises(system_bus.RootSystemBusError, match="native_teamlead_delivery_unavailable"):
+            sessions.deliver_teamlead_order(replace(proof, repository_id="other"), deadline, lambda: None)
+        assert sessions.deliver_teamlead_order(proof, deadline, lambda: None) is (outcome in {"ready", "readback_error"})
+        assert completed.wait(1)
+        if outcome != "unassigned":
+            assert session.delivery_available is (outcome != "readback_error")
+            assert sessions.deliver_teamlead_order(proof, deadline, lambda: None)
+            checked = ["live binding checked", "assignment checked", "live binding checked"]
+            assert calls == (checked + ["unsent"] if outcome == "unsent" else []) + checked + ["submitted"]
+        else:
+            assert calls == ["live binding checked", "assignment checked"]
+        assert sessions.claim("account") is None
 
 
 def _start_control2(gateway, root_owner):
@@ -6320,6 +6440,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         def verify_managed_thread(
             stream, credentials, selection, mcs_pair, *, agent_id, resume_thread_id,
             deadline_ns, cancelled, authorize, review_workspace, worker_workspace,
+            teamlead_worker_orders,
         ):
             from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
@@ -6328,6 +6449,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert agent_id == principal.principal_id
             assert resume_thread_id is None
             assert not review_workspace and worker_workspace is None
+            assert teamlead_worker_orders is True
             assert deadline_ns > monotonic_ns() and not cancelled.is_set()
             assert manager.reference_held and not stdio_path.exists()
             with authorize():

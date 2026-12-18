@@ -138,6 +138,7 @@ _MUTATING_TOOLS = {
     "agent_release",
     "dynamic_teamlead_start",
     "worker_order_prepare",
+    "worker_order_deliver",
     "agent_send",
     "agent_interrupt",
     "agent_assign",

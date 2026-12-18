@@ -70,7 +70,7 @@ def test_regular_start_only_forwards_a_live_verified_queen_scope(
     monkeypatch, authorized, started,
 ):
     channel, bus = object(), object()
-    proof = SimpleNamespace(worker=object(), include_thread_id=False)
+    proof = SimpleNamespace(worker=object(), include_thread_id=False, worker_delivery=None)
     triggered_at = 100
     deadline = triggered_at + gateway._REGULAR_REQUEST_BUDGET_NS
     monkeypatch.setattr(gateway, "monotonic_ns", lambda: triggered_at)

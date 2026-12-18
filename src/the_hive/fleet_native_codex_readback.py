@@ -1,8 +1,8 @@
 """Bounded native Codex initialization and readback on the attested stream."""
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 import json
 from itertools import chain
@@ -54,9 +54,12 @@ _MAX_CANARY_EVENTS = 512
 class NativeCodexReadbackError(ValueError):
     """The claimed agent did not complete its bounded native readiness probe."""
 
-    def __init__(self, message: str, *, stage: str | None = None) -> None:
+    def __init__(
+        self, message: str, *, stage: str | None = None, thread: "NativeCodexManagedThread | None" = None,
+    ) -> None:
         super().__init__(message)
         self.stage = stage
+        self.thread = thread
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +76,8 @@ class NativeCodexManagedThread:
     notifications: tuple[dict[str, object], ...]
     buffered: bytes
     review_workspace: bool = False
+    teamlead_worker_orders: bool = False
+    pending_worker_tool_status: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -145,11 +150,13 @@ class _NativeReadbackExchange:
         credentials: tuple[int, int, int],
         deadline_ns: int | None,
         cancelled: Event,
+        agent_pidfd: int | None = None,
     ) -> None:
         self._channel = channel
         self._credentials = credentials
         self._deadline_ns = deadline_ns
         self._cancelled = cancelled
+        self._agent_pidfd = agent_pidfd
         self._buffer = bytearray()
 
     def _remaining(self) -> int:
@@ -158,19 +165,23 @@ class _NativeReadbackExchange:
                 _readback_error()
             return 50
         remaining_ns = self._deadline_ns - monotonic_ns()
-        if self._cancelled.is_set() or remaining_ns <= 0:
+        if self._cancelled.is_set():
             _readback_error()
+        if remaining_ns <= 0:
+            raise NativeCodexReadbackError("native_codex_readback_unconfirmed", stage="native_codex_readback_deadline")
         return min(50, (remaining_ns + 999_999) // 1_000_000)
 
     def _wait(self, event: int) -> None:
         poller = select.poll()
         poller.register(self._channel, event)
+        if self._agent_pidfd is not None:
+            poller.register(self._agent_pidfd, select.POLLIN)
         while True:
-            ready = poller.poll(self._remaining())
+            ready = dict(poller.poll(self._remaining()))
             self._remaining()
             if ready:
-                flags = ready[0][1]
-                if not flags & event or flags & (select.POLLERR | select.POLLNVAL):
+                flags = ready.get(self._channel.fileno(), 0)
+                if self._agent_pidfd in ready or not flags & event or flags & (select.POLLERR | select.POLLNVAL):
                     _readback_error()
                 return
 
@@ -264,12 +275,15 @@ class _NativeReadbackExchange:
         return message
 
     def response(
-        self, request_id: str, *, pending: list[dict[str, object]] | None = None
+        self, request_id: str, *, pending: list[dict[str, object]] | None = None,
+        check_deadline_after: bool = True,
     ) -> dict[str, object]:
         for _ in range(_MAX_NOTIFICATIONS + 1):
             message = self.message()
             if "id" not in message and type(message.get("method")) is str:
                 if pending is not None:
+                    if len(pending) >= _MAX_NOTIFICATIONS:
+                        _readback_error()
                     pending.append(message)
                 continue
             if (
@@ -280,7 +294,8 @@ class _NativeReadbackExchange:
                 or type(message.get("result")) is not dict
             ):
                 _readback_error()
-            self._remaining()
+            if check_deadline_after:
+                self._remaining()
             return message["result"]
         _readback_error()
 
@@ -302,6 +317,8 @@ def _lease_exchange(
     credentials: tuple[int, int, int],
     deadline_ns: int | None,
     cancelled: Event,
+    *,
+    agent_pidfd: int | None = None,
 ) -> Iterator[_NativeReadbackExchange]:
     if (
         type(channel) is not socket.socket
@@ -322,7 +339,7 @@ def _lease_exchange(
         != _CREDENTIALS.pack(*credentials)
     ):
         _readback_error()
-    exchange = _NativeReadbackExchange(channel, credentials, deadline_ns, cancelled)
+    exchange = _NativeReadbackExchange(channel, credentials, deadline_ns, cancelled, agent_pidfd)
     previous = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
     previous_timeout = channel.gettimeout()
     try:
@@ -682,6 +699,34 @@ def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None
         _readback_error()
 
 
+def _managed_role_parameters(
+    selection: AgentStartCodexSelection,
+    workspace: str,
+    *,
+    review_workspace: bool,
+    worker_workspace: NativeWorkerWorkspace | None,
+    resume_thread_id: str | None,
+    teamlead_worker_orders: bool,
+) -> dict[str, object]:
+    if review_workspace:
+        if resume_thread_id is not None or worker_workspace is not None or teamlead_worker_orders:
+            _readback_error()
+        return _canary_thread_parameters(selection, workspace)
+    if teamlead_worker_orders:
+        if worker_workspace is not None:
+            _readback_error()
+        from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME
+
+        return {"config": {
+            f"mcp_servers.{WORKER_ORDER_MCP_NAME}": {
+                "command": "/usr/libexec/the-hive-agent-launcher",
+                "args": ["worker-order-mcp"],
+                "tool_timeout_sec": 550,
+            },
+        }}
+    return {}
+
+
 def start_managed_thread(
     channel: socket.socket,
     credentials: tuple[int, int, int],
@@ -692,6 +737,7 @@ def start_managed_thread(
     resume_thread_id: str | None = None,
     review_workspace: bool = False,
     worker_workspace: NativeWorkerWorkspace | None = None,
+    teamlead_worker_orders: bool = False,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
@@ -701,11 +747,13 @@ def start_managed_thread(
         selection = validate_agent_start_codex_selection(
             selected, principal_id=None if review_workspace else agent_id,
         )
-        if review_workspace and (resume_thread_id is not None or worker_workspace is not None):
-            _readback_error()
         workspace = agent_start_home_path_for_mcs(mcs_pair)
         if review_workspace:
             workspace = REVIEW_WORKSPACE_PATH
+        role_parameters = _managed_role_parameters(
+            selection, workspace, review_workspace=review_workspace, worker_workspace=worker_workspace,
+            resume_thread_id=resume_thread_id, teamlead_worker_orders=teamlead_worker_orders,
+        )
         worker_permissions = {}
         authorize_send = authorize
         if worker_workspace is not None:
@@ -727,10 +775,9 @@ def start_managed_thread(
                 "cwd": workspace,
                 "model": selection.model,
                 "modelProvider": "openai",
+                **role_parameters,
                 **worker_permissions,
             }
-            if review_workspace:
-                parameters.update(_canary_thread_parameters(selection, workspace))
             if resume_thread_id is None:
                 method = "thread/start"
                 parameters.update({"ephemeral": False, "allowProviderModelFallback": False})
@@ -764,9 +811,62 @@ def start_managed_thread(
                 _readback_error()
             return NativeCodexManagedThread(
                 thread_id, selection, tuple(notifications), bytes(exchange._buffer), review_workspace,
+                teamlead_worker_orders,
             )
     except (OSError, ValueError, NativeBindingError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
+
+
+def _require_teamlead_worker_order_tool(
+    exchange: _NativeReadbackExchange, thread: NativeCodexManagedThread, notifications: list[dict[str, object]],
+) -> NativeCodexManagedThread:
+    from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME, WORKER_ORDER_MCP_TOOL
+
+    ticket = thread.pending_worker_tool_status
+    sent = ticket is not None
+    try:
+        if ticket is None:
+            ticket = token_hex(16)
+            exchange.send_authorized({
+                "id": ticket, "method": "mcpServerStatus/list",
+                "params": {"threadId": thread.thread_id, "serverName": WORKER_ORDER_MCP_NAME, "limit": 1},
+            }, nullcontext)
+            sent = True
+        data = exchange.response(ticket, pending=notifications, check_deadline_after=False).get("data")
+    except (OSError, ValueError, RecursionError, struct.error) as error:
+        stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+        if stage == "native_codex_readback_deadline" and sent:
+            retained = replace(
+                thread, pending_worker_tool_status=ticket,
+                notifications=tuple(notifications), buffered=bytes(exchange._buffer),
+            )
+            raise NativeCodexReadbackError(
+                "native_codex_worker_tool_status_pending", stage="native_codex_worker_tool_status_pending", thread=retained,
+            ) from None
+        if not sent and stage in {"native_codex_readback_deadline", "native_codex_authorized_send_not_attempted"}:
+            raise NativeCodexReadbackError(
+                "native_codex_worker_tool_status_not_sent", stage="native_codex_worker_tool_status_not_sent", thread=thread,
+            ) from None
+        raise NativeCodexReadbackError(
+            "native_codex_worker_tool_stream_unconfirmed", stage="native_codex_worker_tool_stream_unconfirmed",
+        ) from None
+    retained = replace(
+        thread, pending_worker_tool_status=None,
+        notifications=tuple(notifications), buffered=bytes(exchange._buffer),
+    )
+    if type(data) is list and len(data) == 1 and type(data[0]) is dict:
+        server = data[0]
+        tools = server.get("tools")
+        if (
+            server.get("name") == WORKER_ORDER_MCP_NAME
+            and server.get("toolsError") is None
+            and type(tools) is dict
+            and WORKER_ORDER_MCP_TOOL in tools
+        ):
+            return retained
+    raise NativeCodexReadbackError(
+        "native_codex_worker_tool_unavailable", stage="native_codex_worker_tool_unavailable", thread=retained,
+    )
 
 
 def _submit_managed_turn(
@@ -778,15 +878,29 @@ def _submit_managed_turn(
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
+    agent_pidfd: int | None = None,
+    require_worker_tool: bool = False,
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
+    ready_thread = None
+    authorized = False
+
+    @contextmanager
+    def authorize_send():
+        nonlocal authorized
+        with authorize():
+            authorized = True
+            yield
+
     try:
         # Preserve peer credentials on bytes arriving between the submit and collect leases.
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled, agent_pidfd=agent_pidfd) as exchange:
             exchange._buffer.extend(thread.buffered)
-            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
-            notifications: list[dict[str, object]] = []
+            notifications = list(thread.notifications) if require_worker_tool else []
+            if require_worker_tool:
+                ready_thread = _require_teamlead_worker_order_tool(exchange, thread, notifications)
+            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize_send)
             turn = exchange.response(ticket, pending=notifications).get("turn")
             turn_id = turn.get("id") if type(turn) is dict else None
             if (
@@ -798,8 +912,11 @@ def _submit_managed_turn(
             return NativeCodexReviewTurn(turn_id, tuple(notifications), bytes(exchange._buffer))
     except (OSError, ValueError, RecursionError, struct.error) as error:
         stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+        retained = error.thread if isinstance(error, NativeCodexReadbackError) else None
+        if ready_thread is not None and (not authorized or stage == "native_codex_authorized_send_not_attempted"):
+            retained = ready_thread
         raise NativeCodexReadbackError(
-            "native_codex_turn_submission_unconfirmed", stage=stage,
+            "native_codex_turn_submission_unconfirmed", stage=stage, thread=retained,
         ) from None
 
 
@@ -822,9 +939,23 @@ def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_n
     )
 
 
-def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled):
+def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd=None):
+    """Deliver one existing WorkPackage without accepting free-form instructions."""
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    if type(thread) is not NativeCodexManagedThread or not thread.teamlead_worker_orders or type(order) is not TeamleadWorkerOrder:
+        _readback_error()
+    task = "Übernimm dieses zugewiesene WorkPackage. Nutze submit_worker_order mit diesen Feldern: "
+    task += order.encode().decode("utf-8")
+    return _submit_managed_turn(
+        channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled,
+        authorize=authorize, agent_pidfd=agent_pidfd, require_worker_tool=True,
+    )
+
+
+def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled, agent_pidfd=None):
     """Wait for this turn's terminal event while the broker still owns the channel."""
-    with _lease_exchange(channel, credentials, None, cancelled) as exchange:
+    with _lease_exchange(channel, credentials, None, cancelled, agent_pidfd=agent_pidfd) as exchange:
         exchange._buffer.extend(accepted.buffered)
         pending = iter(accepted.notifications)
         while True:
@@ -844,7 +975,7 @@ def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cance
                     _readback_error()
                 if turn.get("status") not in {"completed", "failed", "interrupted"}:
                     _readback_error()
-                return
+                return tuple(pending), bytes(exchange._buffer)
 
 
 def read_managed_review_result(

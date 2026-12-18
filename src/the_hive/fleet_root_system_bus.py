@@ -213,6 +213,7 @@ from the_hive.fleet_native_codex_readback import (
     require_native_review_input_fits,
     start_managed_thread,
     submit_managed_review_turn,
+    submit_managed_teamlead_order,
     submit_managed_worker_turn,
     wait_managed_worker_turn,
     verify_canary_resume,
@@ -4079,6 +4080,10 @@ class _RootManagedAgentSession(_NonTransferable):
     finish_worker_project: Callable[[], WorkerUseCompletion] | None = None
     teamlead_identity: BrokerIdentity | None = None
     teamlead_scope: tuple[str, str] | None = None
+    delivery_fd: int | None = None
+    pending_delivery: _TeamleadDelivery | None = None
+    delivery_receipts: dict[str, Future[bool]] = dataclass_field(default_factory=dict)
+    delivery_available: bool = True
     _adopted: bool = False
 
     def retain_launch_resources(self, resources: ExitStack) -> None:
@@ -4142,6 +4147,15 @@ class _AcceptedWorkerOrder:
     peer: GatewaySocketPeer
     pidfd: int
     owner: _RootManagedPoolSessions
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _TeamleadDelivery:
+    order: TeamleadWorkerOrder
+    teamlead_id: str
+    deadline_ns: int
+    require_current: Callable[[], None]
+    accepted: Future[bool]
 
 
 class _RootManagedPoolSessions:
@@ -4286,25 +4300,140 @@ class _RootManagedPoolSessions:
     def read_worker_assignment(
         self, request: _AcceptedWorkerOrder, *, deadline_ns: int, profile_ids: tuple[str, ...] = (),
     ) -> WorkerAssignmentAuthorization:
-        scope = self._worker_assignment_query(request)
+        return self._read_worker_assignment(
+            partial(self._worker_assignment_query, request), deadline_ns=deadline_ns, profile_ids=profile_ids,
+        )
+
+    def _read_worker_assignment(
+        self, current_scope: Callable[[], WorkerAssignmentQuery], *, deadline_ns: int,
+        profile_ids: tuple[str, ...] = (),
+    ) -> WorkerAssignmentAuthorization:
+        scope = current_scope()
         query = replace(scope, profile_ids=profile_ids)
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
                 connection, owner_pidfd, WORKER_AUTHORIZATION_FRAME, query.encode(), deadline_ns=deadline_ns,
             )
             raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
-        if self._worker_assignment_query(request) != scope:
+        if current_scope() != scope:
             _fail("root_worker_requester_unverified")
         return WorkerAssignmentAuthorization.decode(raw, query)
 
     def _worker_assignment_query(self, request: _AcceptedWorkerOrder) -> WorkerAssignmentQuery:
         if type(request) is not _AcceptedWorkerOrder or request.owner is not self:
             _fail("root_worker_requester_unverified")
-        source_id, order = request.runtime_teamlead_id, request.order
-        scope = self.require_teamlead_origin(source_id, request.peer, request.pidfd)
+        return self._verified_worker_assignment_scope(
+            request.runtime_teamlead_id, request.order, request.peer, request.pidfd,
+        )
+
+    def _verified_worker_assignment_scope(
+        self, source_id: str, order: TeamleadWorkerOrder, peer: GatewaySocketPeer, pidfd: int,
+    ) -> WorkerAssignmentQuery:
+        scope = self.require_teamlead_origin(source_id, peer, pidfd)
         if scope is None or scope[0] != order.repo_id:
             _fail("root_worker_requester_unverified")
         return WorkerAssignmentQuery(order, source_id, scope[1])
+
+    def deliver_teamlead_order(
+        self, proof: QueenStartAuthorization, deadline_ns: int, require_current: Callable[[], None],
+    ) -> bool:
+        """Queue a verified Queen handoff on the already running Teamleiterin."""
+        delivery = proof.worker_delivery
+        if delivery is None:
+            _fail("native_teamlead_delivery_unavailable")
+        require_current()
+        with self._lock:
+            sessions = [
+                session for _, session in self._watchers.values()
+                if session.teamlead_scope == (proof.repository_id, proof.principal_id)
+                and session.teamlead_identity is not None
+                and session.teamlead_identity.agent_id == delivery.teamlead_id
+            ]
+            if self._closing or len(sessions) != 1:
+                _fail("native_teamlead_delivery_unavailable")
+            session = sessions[0]
+            if session.delivery_fd is None:
+                _fail("native_teamlead_delivery_unavailable")
+            _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
+            accepted = session.delivery_receipts.get(delivery.request_id)
+            if accepted is None:
+                if not session.delivery_available:
+                    _fail("native_teamlead_delivery_unavailable")
+                accepted = self._queue_teamlead_delivery(session, proof, deadline_ns, require_current)
+        return accepted.result(timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9)
+
+    def _queue_teamlead_delivery(self, session, proof, deadline_ns, require_current) -> Future[bool]:
+        """Enqueue one action while holding the pool lock."""
+        delivery = proof.worker_delivery
+        if session.delivery_fd is None or session.pending_delivery is not None:
+            _fail("native_teamlead_delivery_unavailable")
+        order = TeamleadWorkerOrder(delivery.request_id, proof.repository_id, f"work-{delivery.request_id}", 1)
+        accepted: Future[bool] = Future()
+        session.pending_delivery = _TeamleadDelivery(order, delivery.teamlead_id, deadline_ns, require_current, accepted)
+        session.delivery_receipts[delivery.request_id] = accepted
+        try:
+            os.eventfd_write(session.delivery_fd, 1)
+        except OSError:
+            session.pending_delivery = None
+            del session.delivery_receipts[delivery.request_id]
+            raise
+        return accepted
+
+    def _run_teamlead_delivery(self, session: _RootManagedAgentSession) -> None:
+        """Use the watcher's exclusive App Server stream through turn completion."""
+        with self._lock:
+            delivery = session.pending_delivery
+        if delivery is None:
+            _fail("native_teamlead_delivery_unavailable")
+        post = session.process
+        credentials = (post.main_process.pid, post.agent_uid, post.agent_gid)
+        attempted = False
+
+        try:
+            peer = GatewaySocketPeer(*credentials, *pidfs_identity(session.pidfd))
+            scope = partial(
+                self._verified_worker_assignment_scope, delivery.teamlead_id, delivery.order, peer, session.pidfd,
+            )
+            self._read_worker_assignment(scope, deadline_ns=delivery.deadline_ns)
+
+            @contextmanager
+            def authorize():
+                nonlocal attempted
+                scope()
+                delivery.require_current()
+                attempted = True
+                yield
+
+            turn = submit_managed_teamlead_order(
+                session.stream, credentials, session.thread, delivery.order,
+                deadline_ns=delivery.deadline_ns, cancelled=self._cancel_reviews, authorize=authorize,
+                agent_pidfd=session.pidfd,
+            )
+            delivery.accepted.set_result(True)
+            notifications, buffered = wait_managed_worker_turn(
+                session.stream, credentials, session.thread.thread_id, turn, cancelled=self._cancel_reviews,
+                agent_pidfd=session.pidfd,
+            )
+            session.thread = replace(
+                session.thread, notifications=notifications, buffered=buffered, pending_worker_tool_status=None,
+            )
+        except Exception as error:
+            _report_control2_failure(error)
+            stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+            unsent = stage == "native_codex_authorized_send_not_attempted"
+            stream_unconfirmed = stage == "native_codex_worker_tool_stream_unconfirmed"
+            with self._lock:
+                if isinstance(error, NativeCodexReadbackError) and error.thread is not None:
+                    session.thread = error.thread
+                if (attempted and not unsent) or stream_unconfirmed:
+                    session.delivery_available = False
+                else:
+                    session.delivery_receipts.pop(delivery.order.request_id)
+        finally:
+            with self._lock:
+                session.pending_delivery = None
+                if not delivery.accepted.done():
+                    delivery.accepted.set_result(False)
 
     def plan_worker_project(
         self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization,
@@ -4398,6 +4527,9 @@ class _RootManagedPoolSessions:
                 or account_id not in self._reservations or self._reservations[account_id] is not reservation
             ):
                 _fail("root_agent_managed_session_unavailable")
+            if session.teamlead_scope is not None and session.thread.teamlead_worker_orders:
+                session.delivery_fd = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+                session._resources.callback(os.close, session.delivery_fd)
             session._adopted = True
             session.confirm_worker_exit = worker_exit
             self._watchers[account_id] = watcher, session
@@ -4429,17 +4561,17 @@ class _RootManagedPoolSessions:
                     if session.collect_worker is not None:
                         session.collect_worker(self._cancel_reviews)
                         session.stream.shutdown(socket.SHUT_WR)
-                    poller = select.poll()
-                    poller.register(session.pidfd, select.POLLIN)
-                    poller.register(self._stop, select.POLLIN)
-                    ready = dict(poller.poll())
-                    if not any(ready.get(fd, 0) & select.POLLIN for fd in (session.pidfd, self._stop)):
-                        _fail("root_agent_managed_cleanup_unconfirmed")
-                    if worker_exit is not None and not ready.get(session.pidfd, 0) & select.POLLIN:
+                    exited = self._wait_managed_exit(session)
+                    if worker_exit is not None and not exited:
                         _fail("root_agent_managed_cleanup_unconfirmed")
                     if worker_exit is not None:
                         _require_worker_family_exit(session, self._stop)
             finally:
+                with self._lock:
+                    session.delivery_available = False
+                    delivery = session.pending_delivery
+                    if delivery is not None and not delivery.accepted.done():
+                        delivery.accepted.set_result(False)
                 session.close()
             if worker_exit is not None:
                 worker_exit()
@@ -4450,6 +4582,21 @@ class _RootManagedPoolSessions:
         else:
             with self._lock:
                 del self._watchers[account_id]
+
+    def _wait_managed_exit(self, session: _RootManagedAgentSession) -> bool:
+        poller = select.poll()
+        for descriptor in (session.pidfd, self._stop, session.delivery_fd):
+            if descriptor is not None:
+                poller.register(descriptor, select.POLLIN)
+        while True:
+            ready = dict(poller.poll())
+            exited = bool(ready.get(session.pidfd, 0) & select.POLLIN)
+            if exited or ready.get(self._stop, 0) & select.POLLIN:
+                return exited
+            if session.delivery_fd is None or not ready.get(session.delivery_fd, 0) & select.POLLIN:
+                _fail("root_agent_managed_cleanup_unconfirmed")
+            os.eventfd_read(session.delivery_fd)
+            self._run_teamlead_delivery(session)
 
     def close(self) -> None:
         with self._lock:
@@ -5974,6 +6121,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                                 authorize=partial(self._authorize_native_request, stream, pidfd),
                                 review_workspace=stdio.review_assignment is not None,
                                 worker_workspace=worker_workspace,
+                                teamlead_worker_orders=stdio.review_assignment is None and worker_workspace is None,
                             )
                             self._check_started_stdio(stream, pidfd)
                             owned_stream = handoff.enter_context(stream.dup())
@@ -7144,6 +7292,7 @@ class HomeBrokerControlService(dbus.service.Object):
         broker_group: int,
         native_executable_mode: int,
         boot_id: str,
+        worker_delivery_enabled: bool = False,
     ) -> None:
         def verify_review_input(review: PreparedRootReviewAssignment, selection: AgentStartCodexSelection) -> None:
             process = _NativePid1ProcessOperations()
@@ -7167,6 +7316,7 @@ class HomeBrokerControlService(dbus.service.Object):
             model_account_sha256=staged.account_sha256,
             review_boot_id=boot_id,
             verify_review_input=verify_review_input,
+            worker_delivery_enabled=worker_delivery_enabled,
         )
 
     def run_regular_pool_starts(
@@ -7188,6 +7338,7 @@ class HomeBrokerControlService(dbus.service.Object):
         model_account_sha256: str,
         review_boot_id: str | None = None,
         verify_review_input: Callable[[PreparedRootReviewAssignment, AgentStartCodexSelection], None] | None = None,
+        worker_delivery_enabled: bool = False,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
         if (
@@ -7430,7 +7581,10 @@ class HomeBrokerControlService(dbus.service.Object):
                         sessions.release(account_id, account_reservation)
             return False
 
-        self.run_regular_starts(helper, start_reserved, model_challenges=True)
+        self.run_regular_starts(
+            helper, start_reserved, model_challenges=True,
+            deliver=sessions.deliver_teamlead_order if worker_delivery_enabled else None,
+        )
 
     def run_regular_starts(
         self,
@@ -7438,6 +7592,7 @@ class HomeBrokerControlService(dbus.service.Object):
         start: Callable[..., bool | _RegularPoolStarted],
         *,
         model_challenges: bool = False,
+        deliver: Callable[[QueenStartAuthorization, int, Callable[[], None]], bool] | None = None,
     ) -> None:
         """Serve the existing start call with the installed owner's Pool operation."""
         with self._host._lock:
@@ -7560,6 +7715,10 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("control2_ingress_unavailable")
                         recent[proof.request_id] = proof.issued_ns + _QUEEN_SCOPE_LIFETIME_NS
                         require_current()
+                        if proof.worker_delivery is not None:
+                            if deliver is not None and deliver(proof, deadline, require_current):
+                                result = _started_dynamic_teamlead_control2_result()
+                            return
                         requested = False
 
                         def request_model(model: RegularModelChallenge) -> bool:
@@ -9760,6 +9919,7 @@ def _serve_installed_regular_v1(
                 runtime_directory=runtime, broker_group=broker_group,
                 native_executable_mode=inputs["executable_mode"],
                 boot_id=boot,
+                worker_delivery_enabled=_WORKER_OPENAI_RELAY_PATHS <= pins.keys(),
             )
 
 

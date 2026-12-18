@@ -106,15 +106,19 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         future.result(2)
 
 
-def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials):
+@pytest.mark.parametrize("role", ["worker", "teamlead", "teamlead_without_tool"])
+def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials, role):
     from the_hive.fleet_native_codex_readback import (
-        NativeCodexManagedThread, submit_managed_worker_turn, wait_managed_worker_turn,
+        NativeCodexManagedThread, submit_managed_teamlead_order, submit_managed_worker_turn, wait_managed_worker_turn,
     )
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
+    teamlead = role != "worker"
     channel, peer = socket.socketpair()
     peer.settimeout(3)
-    thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"")
+    thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"", teamlead_worker_orders=teamlead)
     task = "Implement the authorized WorkPackage"
+    order = TeamleadWorkerOrder("a" * 32, "repository", "work-" + "a" * 32, 1)
     authorized = Event()
 
     @contextmanager
@@ -124,11 +128,26 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
 
     def server():
         with peer.makefile("rb") as native:
+            if teamlead:
+                status = json.loads(native.readline())
+                assert status["method"] == "mcpServerStatus/list"
+                assert status["params"] == {"threadId": thread.thread_id, "serverName": "the_hive_worker_order", "limit": 1}
+                tools = {"submit_worker_order": {}} if role == "teamlead" else {}
+                info = {"name": "the_hive_worker_order", "tools": tools}
+                peer.sendall(json.dumps({"id": status["id"], "result": {"data": [info]}}).encode() + b"\n")
+                if role == "teamlead_without_tool":
+                    assert native.readline() == b""
+                    return
             request = json.loads(native.readline())
             assert authorized.is_set()
             assert request["method"] == "turn/start"
             assert request["params"]["threadId"] == thread.thread_id
-            assert request["params"]["input"][0]["text"] == task
+            text = request["params"]["input"][0]["text"]
+            if teamlead:
+                assert text.startswith("Übernimm dieses zugewiesene WorkPackage.")
+                assert text.endswith(order.encode().decode())
+            else:
+                assert text == task
             frames = [
                 {"id": request["id"], "result": {"turn": {"id": "worker-turn", "status": "inProgress"}}},
                 {"method": "item/completed", "params": {"threadId": thread.thread_id, "item": {"type": "commandExecution"}}},
@@ -139,13 +158,146 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
 
     with channel, peer, ThreadPoolExecutor(1) as pool:
         future = pool.submit(server)
-        accepted = submit_managed_worker_turn(
-            channel, kernel_credentials, thread, task,
-            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
-        )
+        submit = submit_managed_teamlead_order if teamlead else submit_managed_worker_turn
+        def submit_order():
+            return submit(
+                channel, kernel_credentials, thread, order if teamlead else task,
+                deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
+            )
+        if role == "teamlead_without_tool":
+            with pytest.raises(NativeCodexReadbackError) as error:
+                submit_order()
+            assert error.value.stage == "native_codex_worker_tool_unavailable"
+            assert not authorized.is_set()
+            channel.shutdown(socket.SHUT_WR)
+            future.result(2)
+            return
+        accepted = submit_order()
         assert accepted.turn_id == "worker-turn"
         wait_managed_worker_turn(channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event())
         future.result(2)
+
+
+def test_teamlead_worker_tool_timeout_before_first_write_leaves_the_stream_reusable(kernel_credentials):
+    from contextlib import nullcontext
+    from the_hive.fleet_native_codex_readback import NativeCodexManagedThread, submit_managed_teamlead_order
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    channel, peer = socket.socketpair()
+    thread = NativeCodexManagedThread("teamlead", _SELECTION, (), b"", teamlead_worker_orders=True)
+    order = TeamleadWorkerOrder("a" * 32, "repository", "work-" + "a" * 32, 1)
+    with channel, peer:
+        with pytest.raises(NativeCodexReadbackError) as error:
+            submit_managed_teamlead_order(
+                channel, kernel_credentials, thread, order,
+                deadline_ns=monotonic_ns() - 1, cancelled=Event(), authorize=nullcontext,
+            )
+        assert error.value.stage == "native_codex_worker_tool_status_not_sent"
+        assert error.value.thread == thread
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
+
+
+def test_teamlead_turn_readback_preserves_only_notifications_after_completion(kernel_credentials):
+    from the_hive.fleet_native_codex_readback import wait_managed_worker_turn
+
+    prior = {"method": "turn/started", "params": {"threadId": "teamlead"}}
+    complete = {"method": "turn/completed", "params": {
+        "threadId": "teamlead", "turn": {"id": "delivery", "status": "completed"},
+    }}
+    later = {"method": "thread/status/changed", "params": {"threadId": "teamlead"}}
+    accepted = NativeCodexReviewTurn("delivery", (prior, complete, later), b"")
+    channel, peer = socket.socketpair()
+    with channel, peer:
+        remaining, buffered = wait_managed_worker_turn(
+            channel, kernel_credentials, "teamlead", accepted, cancelled=Event(),
+        )
+    assert remaining == (later,)
+    assert buffered == b""
+
+
+def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(kernel_credentials):
+    from contextlib import nullcontext
+    from the_hive.fleet_native_codex_readback import NativeCodexManagedThread, submit_managed_teamlead_order
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    channel, peer = socket.socketpair()
+    peer.settimeout(3)
+    thread = NativeCodexManagedThread("teamlead", _SELECTION, (), b"", teamlead_worker_orders=True)
+    order = TeamleadWorkerOrder("a" * 32, "repository", "work-" + "a" * 32, 1)
+    continue_reply = Event()
+    status_written = Event()
+    notification = {"method": "thread/status/changed", "params": {"threadId": thread.thread_id}}
+
+    def app_server():
+        with peer.makefile("rb") as native:
+            status = json.loads(native.readline())
+            assert status["method"] == "mcpServerStatus/list"
+            data = [{"name": "the_hive_worker_order", "tools": {"submit_worker_order": {}}}]
+            reply = json.dumps({"id": status["id"], "result": {"data": data}}).encode() + b"\n"
+            peer.sendall(json.dumps(notification).encode() + b"\n" + reply[:10])
+            status_written.set()
+            assert continue_reply.wait(2)
+            peer.sendall(reply[10:])
+            turn = json.loads(native.readline())
+            assert turn["method"] == "turn/start"
+            peer.sendall(json.dumps({
+                "id": turn["id"], "result": {"turn": {"id": "delivery", "status": "inProgress"}},
+            }).encode() + b"\n")
+
+    with channel, peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(app_server)
+        try:
+            with pytest.raises(NativeCodexReadbackError) as error:
+                submit_managed_teamlead_order(
+                    channel, kernel_credentials, thread, order,
+                    deadline_ns=monotonic_ns() + 400_000_000, cancelled=Event(), authorize=nullcontext,
+                )
+            assert status_written.is_set()
+            assert error.value.stage == "native_codex_worker_tool_status_pending"
+            retained = error.value.thread
+            assert retained.pending_worker_tool_status
+            assert retained.notifications == (notification,)
+            assert retained.buffered
+        finally:
+            continue_reply.set()
+        resumed = submit_managed_teamlead_order(
+            channel, kernel_credentials, retained, order,
+            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=nullcontext,
+        )
+        assert resumed.turn_id == "delivery"
+        assert resumed.notifications == (notification,)
+        future.result(2)
+
+
+def test_native_teamlead_turn_releases_its_watcher_when_the_runner_exits(kernel_credentials):
+    import subprocess
+    import sys
+
+    from the_hive.fleet_native_codex_readback import wait_managed_worker_turn
+
+    channel, peer = socket.socketpair()
+    accepted = NativeCodexReviewTurn("teamlead-turn", (), b"")
+    cancelled = Event()
+    with channel, peer, ThreadPoolExecutor(1) as pool, subprocess.Popen(
+        [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+    ) as process:
+        pidfd = os.pidfd_open(process.pid)
+        try:
+            waiting = pool.submit(
+                wait_managed_worker_turn, channel, kernel_credentials, "teamlead", accepted,
+                cancelled=cancelled, agent_pidfd=pidfd,
+            )
+            # Keep the fake App Server socket open across the runner's exit.
+            process.stdin.close()
+            assert process.wait(timeout=2) == 0
+            with pytest.raises(NativeCodexReadbackError):
+                waiting.result(timeout=2)
+        finally:
+            cancelled.set()
+            os.close(pidfd)
 
 
 def test_native_review_readback_bounds_a_silent_peer(kernel_credentials):
@@ -211,12 +363,14 @@ def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_cre
         None, "effort", "model", "provider", "workspace", "missing-workspace", "review",
         "ephemeral", "denied", "persist-denied", "persist-error",
         "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
+        "teamlead", "teamlead-resume",
         "worker-luna", "worker-project", "worker-extra-write-root",
         "worker-extra-workspace-root", "worker-source-drift",
         "worker-resume", "worker-resume-extra-write-root",
     ],
 )
 def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift, tmp_path):
+    teamlead = drift in {"teamlead", "teamlead-resume"}
     worker = drift in {
         "worker-luna", "worker-project", "worker-extra-write-root",
         "worker-extra-workspace-root", "worker-source-drift",
@@ -238,7 +392,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
     channel, peer = socket.socketpair()
     peer.settimeout(3)
     resumed_id = "019de489-f2de-7e78-9aef-9753d389f710" if drift in {
-        "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
+        "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden", "teamlead-resume",
         "worker-resume", "worker-resume-extra-write-root",
     } else None
 
@@ -270,6 +424,14 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 "model": selected.model,
                 "modelProvider": "openai",
             }
+            if teamlead:
+                model_params["config"] = {
+                    "mcp_servers.the_hive_worker_order": {
+                        "command": "/usr/libexec/the-hive-agent-launcher",
+                        "args": ["worker-order-mcp"],
+                        "tool_timeout_sec": 550,
+                    },
+                }
             if drift == "review":
                 model_params.update({
                     "approvalPolicy": "never",
@@ -342,7 +504,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 b'{"method":"thread/started","params":{}}\n'
                 + json.dumps(response).encode() + b"\n"
             )
-            if drift in (None, "review", "persist-error", "worker-luna", "worker-project"):
+            if drift in (None, "review", "persist-error", "worker-luna", "worker-project", "teamlead"):
                 name = json.loads(native.readline())
                 assert name["method"] == "thread/name/set"
                 assert name["params"] == {"threadId": "persistent-thread", "name": f"Hive {agent_id}"}
@@ -371,11 +533,12 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     agent_id=agent_id, resume_thread_id=resumed_id,
                     review_workspace=drift == "review",
                     worker_workspace=worker_workspace,
+                    teamlead_worker_orders=teamlead,
                     deadline_ns=monotonic_ns() + 2_000_000_000,
                     cancelled=Event(), authorize=authorize,
                 )
 
-            if drift in (None, "resume", "review", "worker-luna", "worker-project", "worker-resume"):
+            if drift in (None, "resume", "review", "worker-luna", "worker-project", "worker-resume") or teamlead:
                 session = managed()
                 assert session.thread_id == (resumed_id or "persistent-thread")
                 assert session.selection == selected
@@ -389,7 +552,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
         2 if drift in (
             None, "review", "persist-denied", "persist-error", "worker-luna", "worker-project",
             "resume", "resume-mismatch", "resume-workspace",
-            "worker-resume", "worker-resume-extra-write-root",
+            "worker-resume", "worker-resume-extra-write-root", "teamlead", "teamlead-resume",
         ) else 1
     )
 

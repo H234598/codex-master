@@ -290,10 +290,11 @@ def test_regular_mcp_binding_is_current_and_cannot_request_a_local_probe(kernel_
         mcp._require_current_mcp(replace(binding, deadline_ns=1))
 
 
-@pytest.mark.parametrize("include_thread_id", [False, True])
-@pytest.mark.parametrize("authorized, challenge_mode", [
-    (True, None), (False, None), (True, "ready"), (True, "failed"), (True, "verify"),
-])
+@pytest.mark.parametrize("authorized, challenge_mode, include_thread_id", [
+    (authorized, challenge_mode, include_thread_id)
+    for authorized, challenge_mode in [(True, None), (False, None), (True, "ready"), (True, "failed"), (True, "verify")]
+    for include_thread_id in (False, True)
+] + [(True, "delivery", False)])
 def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
     kernel_peer, monkeypatch, authorized, challenge_mode, include_thread_id,
 ):
@@ -305,6 +306,7 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
     authorization = queen.QueenStartAuthorization(
         "a" * 32, "queen", "repository", kernel_peer, monotonic_ns(),
     )
+    delivery = queen.QueenWorkerDelivery("c" * 32, "tl-" + "d" * 32) if challenge_mode == "delivery" else None
     thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
 
     @contextmanager
@@ -327,10 +329,12 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
 
     def request_root(bus, proof, *, deadline_ns, on_challenge):
         assert bus is bus_marker
-        assert proof == replace(authorization, include_thread_id=include_thread_id)
+        assert proof == replace(authorization, include_thread_id=include_thread_id, worker_delivery=delivery)
         assert deadline_ns == binding.deadline_ns
         calls.append("request Root")
-        if challenge_mode is not None and not on_challenge(mcp.RegularModelChallenge(
+        if delivery is not None:
+            assert on_challenge is None
+        elif challenge_mode is not None and not on_challenge(mcp.RegularModelChallenge(
             proof.request_id, "gpt-6.2-sol", "a" * 64, verify_only=challenge_mode == "verify",
         )):
             return {"schema_version": 2, "status": "unavailable"}
@@ -391,7 +395,7 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
         listener.bind(path)
         listener.listen(1)
         future = pool.submit(serve)
-        with mcp.lease_installed_gateway_start_control(include_thread_id=include_thread_id) as control:
+        with mcp.lease_installed_gateway_start_control(include_thread_id=include_thread_id, worker_delivery=delivery) as control:
             assert calls == []
             result = control.start_dynamic_teamlead()
             assert result["status"] == (
@@ -404,6 +408,6 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
         future.result(5)
 
     expected = ["observe Queen", "request Root"] if authorized else ["observe Queen"]
-    if challenge_mode is not None:
+    if challenge_mode is not None and delivery is None:
         expected.append("prepare model evidence")
     assert calls == expected

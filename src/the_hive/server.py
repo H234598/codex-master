@@ -42986,7 +42986,8 @@ def _masterjet_visible_tools(
         if tool["name"] not in _MASTERJET_ADMIN_TOOL_ROUTES
         or _MASTERJET_ADMIN_TOOL_ROUTES[tool["name"]][0] in allowed_operations
     ]
-    if any(tool["name"] == "worker_order_prepare" for tool in visible):
+    worker_order_tools = {"worker_order_prepare", "worker_order_deliver"}
+    if any(tool["name"] in worker_order_tools for tool in visible):
         if worker_order_visible is None:
             requester = _SUPERVISED_MCP_REQUESTER.get()
             if requester:
@@ -42995,7 +42996,7 @@ def _masterjet_visible_tools(
                     _is_isolated_queen_home(home) and _queen_process_role_for_mcp(home, requester)
                 )
         if not worker_order_visible:
-            visible = [tool for tool in visible if tool["name"] != "worker_order_prepare"]
+            visible = [tool for tool in visible if tool["name"] not in worker_order_tools]
     return visible
 
 
@@ -43092,6 +43093,19 @@ TOOLS: list[dict[str, Any]] = [
                 "scope": text_array_schema(max_chars=MAX_PATH_TEXT, min_items=1),
                 "write_paths": text_array_schema(max_chars=MAX_PATH_TEXT, min_items=1),
                 "complexity": {"type": "string", "enum": [item.value for item in TaskComplexity]},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "worker_order_deliver",
+        "description": "Deliver a published Worker order to its already running managed Teamleiterin.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["request_id", "teamlead_id"],
+            "properties": {
+                "request_id": text_schema(32),
+                "teamlead_id": text_schema(35),
             },
             "additionalProperties": False,
         },
@@ -44639,6 +44653,23 @@ def handle_rpc(
             elif name == "queen_status" and role_status is not None:
                 # This transport has already verified the live caller's role.
                 payload = {"state": "authorized", **role_status}
+            elif name == "worker_order_deliver":
+                from the_hive.dynamic_teamlead_gateway_mcp import lease_installed_gateway_start_control
+                from the_hive.queen_start_authorization import QueenWorkerDelivery
+
+                if principal_class != "koenigin" or message_id is None:
+                    raise AgentError("verified Queen role required")
+                home = active_codex_home_path()
+                requester = _SUPERVISED_MCP_REQUESTER.get()
+                if not requester or not _is_isolated_queen_home(home) or not _queen_process_role_for_mcp(home, requester):
+                    raise AgentError("native_assignment_queen_required")
+                delivery = QueenWorkerDelivery(args["request_id"], args["teamlead_id"])
+                with lease_installed_gateway_start_control(worker_delivery=delivery) as gateway:
+                    delivered = gateway.start_dynamic_teamlead() if gateway is not None else {}
+                payload = {
+                    "status": "accepted" if delivered.get("status") == "started" else "unavailable",
+                    "raw_output": "not_returned",
+                }
             elif name == "dynamic_teamlead_start":
                 # The gateway lease is local to this process. A Live Control
                 # trigger still requires the regular, current Queen check.
