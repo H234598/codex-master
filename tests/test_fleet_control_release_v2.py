@@ -1481,8 +1481,11 @@ _, archives = operator['_read_approved_release'](sys.argv[2], sys.argv[3])
 with operator['_lease_approved_runtime'](archives):
     from the_hive.fleet_home_broker_selection_v2 import apply_prepared_control_release_pool_selection
     from the_hive.fleet_home_broker_successor_v2 import apply_prepared_control_release_successor
+    from the_hive import runtime_process
     from the_hive.selection import TaskKind
 
+assert runtime_process.__file__.startswith('/proc/self/fd/')
+assert 'the_hive.maintenance_reference_scan' not in sys.modules
 assert callable(apply_prepared_control_release_pool_selection)
 assert callable(apply_prepared_control_release_successor)
 assert TaskKind.SIMPLE.value == 'simple'
