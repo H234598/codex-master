@@ -2334,6 +2334,7 @@ FlottenmanagementApplet.prototype = {
 
   _isValidOverviewPayload(payload) {
     try {
+      const hasPool = Object.prototype.hasOwnProperty.call(payload, "pool");
       if (
         !this._overviewHasExactFields(payload, [
           "generation",
@@ -2343,6 +2344,7 @@ FlottenmanagementApplet.prototype = {
           "agents",
           "account_limits",
           "warnings",
+          ...(hasPool ? ["pool"] : []),
         ])
       )
         return false;
@@ -2369,6 +2371,20 @@ FlottenmanagementApplet.prototype = {
         payload.agents.length > APPLET_OVERVIEW_MAX_ARRAY_LENGTH
       )
         return false;
+      if (hasPool) {
+        const fields = [
+          "accounts", "enabled_accounts", "runtime_principals", "enabled_runtime_principals",
+        ];
+        if (
+          !this._overviewHasExactFields(payload.pool, fields) ||
+          fields.some((field) => !Number.isSafeInteger(payload.pool[field]) || payload.pool[field] < 0) ||
+          payload.pool.enabled_accounts > payload.pool.accounts ||
+          payload.pool.enabled_runtime_principals > payload.pool.runtime_principals ||
+          payload.series.length !== 0 ||
+          payload.agents.length !== 0
+        )
+          return false;
+      }
       if (
         !Array.isArray(payload.account_limits) ||
         payload.account_limits.length > APPLET_OVERVIEW_MAX_ARRAY_LENGTH
@@ -2609,9 +2625,16 @@ FlottenmanagementApplet.prototype = {
                 ` cost=${row.cost_last_hour_percentage_points === null ? "—" : `${row.cost_last_hour_percentage_points.toFixed(1)}%`}`,
             )
             .join(" · ");
-    const summary = this.overviewCompact
-      ? `Übersicht: ${freshness} · ${accountText}`
-      : `Übersicht: ${freshness} · Serien ${payload.series.length} · Agenten ${payload.agents.length}`;
+    let summary;
+    if (payload.pool) {
+      summary = `Pool: ${payload.pool.enabled_accounts}/${payload.pool.accounts} Konten aktiviert · Nutzungsdaten ${freshness}`;
+      if (this.overviewCompact && payload.account_limits.length)
+        summary += ` · ${accountText}`;
+    } else {
+      summary = this.overviewCompact
+        ? `Übersicht: ${freshness} · ${accountText}`
+        : `Übersicht: ${freshness} · Serien ${payload.series.length} · Agenten ${payload.agents.length}`;
+    }
     this._setMenuItemText(this._overviewSummaryItem, summary);
     const detail = this.overviewDetail
       ? payload.agents.length === 0

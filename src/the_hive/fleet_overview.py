@@ -4,7 +4,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime, timedelta
 
 from .fleet_registry import FleetSnapshot, FleetSnapshotV2, InventorySnapshot
@@ -79,6 +79,14 @@ class FleetOverviewAccountLimitRow:
 
 
 @dataclass(frozen=True, slots=True)
+class FleetPoolCounts:
+    accounts: int
+    enabled_accounts: int
+    runtime_principals: int
+    enabled_runtime_principals: int
+
+
+@dataclass(frozen=True, slots=True)
 class FleetOverviewSnapshot:
     generation: int
     created_at: datetime
@@ -87,6 +95,7 @@ class FleetOverviewSnapshot:
     agents: tuple[FleetOverviewAgentRow, ...]
     account_limits: tuple[FleetOverviewAccountLimitRow, ...]
     warnings: tuple[str, ...]
+    pool: FleetPoolCounts | None = None
 
 
 _ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -655,6 +664,16 @@ def build_fleet_overview(
         for descriptor, context in rows_with_context
         if not active_only or context.active
     )
+    pool = None
+    if type(snapshot) is FleetSnapshotV2 and not snapshot.series:
+        pool = FleetPoolCounts(
+            accounts=len(snapshot.accounts),
+            enabled_accounts=sum(account.enabled for account in snapshot.accounts),
+            runtime_principals=len(snapshot.runtime_principals),
+            enabled_runtime_principals=sum(
+                principal.enabled for principal in snapshot.runtime_principals
+            ),
+        )
     base_overview = FleetOverviewSnapshot(
         snapshot.generation,
         created_at,
@@ -663,6 +682,7 @@ def build_fleet_overview(
         agent_rows,
         _account_limit_rows(snapshot),
         ("usage_unavailable",),
+        pool=pool,
     )
     if usage_snapshot is None:
         return base_overview
@@ -673,6 +693,7 @@ def fleet_overview_document(overview: FleetOverviewSnapshot) -> dict[str, object
     try:
         valid_overview = (
             type(overview) is FleetOverviewSnapshot
+            and (overview.pool is None or type(overview.pool) is FleetPoolCounts)
             and all(type(row) is FleetOverviewSeriesRow for row in overview.series)
             and all(type(row) is FleetOverviewAgentRow for row in overview.agents)
             and all(
@@ -684,7 +705,7 @@ def fleet_overview_document(overview: FleetOverviewSnapshot) -> dict[str, object
         valid_overview = False
     if not valid_overview:
         raise FleetOverviewError("invalid_overview_input")
-    return {
+    document = {
         "generation": overview.generation,
         "created_at": overview.created_at.isoformat(),
         "integration_freshness": overview.integration_freshness,
@@ -744,6 +765,9 @@ def fleet_overview_document(overview: FleetOverviewSnapshot) -> dict[str, object
         ],
         "warnings": list(overview.warnings),
     }
+    if overview.pool is not None:
+        document["pool"] = asdict(overview.pool)
+    return document
 
 
 def render_fleet_overview(
@@ -754,6 +778,7 @@ def render_fleet_overview(
     try:
         valid_overview = (
             type(overview) is FleetOverviewSnapshot
+            and (overview.pool is None or type(overview.pool) is FleetPoolCounts)
             and all(type(row) is FleetOverviewSeriesRow for row in overview.series)
             and all(type(row) is FleetOverviewAgentRow for row in overview.agents)
             and all(
@@ -778,6 +803,11 @@ def render_fleet_overview(
         lines = [
             f"Fleet overview generation={overview.generation} freshness={overview.integration_freshness}",
         ]
+        if overview.pool is not None:
+            lines.append(
+                f"pool enabled_accounts={overview.pool.enabled_accounts}/{overview.pool.accounts} "
+                f"enabled_runtime_principals={overview.pool.enabled_runtime_principals}/{overview.pool.runtime_principals}"
+            )
         lines.extend(
             f"series {row.prefix} {row.display_name} active={row.active_count}/{row.total_count} agents={','.join(row.agent_ids)}"
             for row in overview.series
@@ -800,29 +830,37 @@ def render_fleet_overview(
         "# Fleet Overview",
         f"Generation: {overview.generation}",
         f"Freshness: {overview.integration_freshness}",
-        "",
-        "## Series",
-        "| Prefix | Display | Active | Total | Agents |",
-        "| --- | --- | ---: | ---: | --- |",
     ]
-    lines.extend(
-        f"| {row.prefix} | {row.display_name} | {row.active_count} | {row.total_count} | "
-        f"{', '.join(row.agent_ids)} |"
-        for row in overview.series
-    )
-    lines.extend(
-        [
+    if overview.pool is not None:
+        lines.extend((
+            "",
+            "## Pool",
+            f"Enabled accounts: {overview.pool.enabled_accounts}/{overview.pool.accounts}",
+            f"Enabled runtime principals: {overview.pool.enabled_runtime_principals}/{overview.pool.runtime_principals}",
+        ))
+    else:
+        lines.extend((
+            "",
+            "## Series",
+            "| Prefix | Display | Active | Total | Agents |",
+            "| --- | --- | ---: | ---: | --- |",
+        ))
+        lines.extend(
+            f"| {row.prefix} | {row.display_name} | {row.active_count} | {row.total_count} | "
+            f"{', '.join(row.agent_ids)} |"
+            for row in overview.series
+        )
+        lines.extend((
             "",
             "## Agents",
             "| Agent | Series | State | Provider | Runner | Model |",
             "| --- | --- | --- | --- | --- | --- |",
-        ]
-    )
-    lines.extend(
-        f"| {row.agent_id} | {row.series_display} | {row.state} | {row.provider} | "
-        f"{row.runner} | {row.model} |"
-        for row in overview.agents
-    )
+        ))
+        lines.extend(
+            f"| {row.agent_id} | {row.series_display} | {row.state} | {row.provider} | "
+            f"{row.runner} | {row.model} |"
+            for row in overview.agents
+        )
     lines.extend(
         [
             "",
