@@ -36,6 +36,8 @@ _FEDORA_SERVICE_TIMEOUT = Path("/usr/lib/systemd/system/service.d/10-timeout-abo
 _FEDORA_SERVICE_TIMEOUT_SHA256 = "ae6b234f92bc22f1201a7572b59b454c9809f33c80d13f361b9674e1801acc37"
 _NATIVE_UNIT = "the-hive-native-mcp.service"
 _SYSTEMCTL = "/usr/bin/systemctl"
+_SELINUX_ENFORCE = Path("/sys/fs/selinux/enforce")
+_RESTORECON = "/usr/sbin/restorecon"
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _GENERATION = re.compile(r"^[0-9a-f]{40}$")
 _UID = re.compile(r"^[1-9][0-9]*$")
@@ -843,6 +845,18 @@ def _systemctl(*arguments: str) -> str:
         raise _fail("native_unit_systemd_failed") from exc
 
 
+def _restore_native_unit_context(target: str) -> None:
+    if not _SELINUX_ENFORCE.is_file():
+        return
+    try:
+        subprocess.run(
+            (_RESTORECON, "--", target), check=True, capture_output=True,
+            timeout=30, env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _fail("native_unit_context_restore_failed") from exc
+
+
 def _native_unit_manager_state() -> dict[str, str]:
     properties = "LoadState,FragmentPath,DropInPaths,Type,NotifyAccess,TimeoutStopFailureMode"
     output = _systemctl("show", _NATIVE_UNIT, "--property=" + properties)
@@ -1034,6 +1048,7 @@ def _activate_native_unit(
             _publish_native_unit(unit_fd, raw)
         else:
             _upgrade_native_unit(unit_fd, raw, previous_sha256)
+        _restore_native_unit_context(target)
         _systemctl("daemon-reload")
         after = _native_unit_manager_state()
         if (after["LoadState"] != "loaded" or after["FragmentPath"] != target

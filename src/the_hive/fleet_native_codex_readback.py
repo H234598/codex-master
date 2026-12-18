@@ -768,6 +768,9 @@ def start_managed_thread(
                     yield
 
             authorize_send = authorize_worker
+        if teamlead_worker_orders:
+            # App Server notifications can arrive between thread creation and the first order.
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             _initialize(exchange, experimental=True)
             ticket = token_hex(16)
