@@ -57,7 +57,10 @@ def test_selection_usage_and_model_policy_fixtures_normalize() -> None:
         assert windows
     assert normalize_usage_v2(read_json(fixtures / "usage-v1-main.json")) is None
     registry = load_model_policy(fixtures / "model-policy-valid.json")
-    assert tuple(model["model_id"] for model in registry.public()) == ("gpt-primary",)
+    assert tuple(model["model_id"] for model in registry.public()) == ("gpt-6.2-sol",)
+    assert registry.resolve_alias("primary") == registry.get_exact("gpt-6.2-sol")
+    assert registry.get_exact("gpt-6-terra") is None
+    assert registry.resolve_alias("legacy-primary") is None
     assert registry.get_exact("gpt-spark") is None
     assert registry.resolve_alias("spark") is None
 
