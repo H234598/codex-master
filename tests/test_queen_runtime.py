@@ -257,10 +257,11 @@ def test_queen_home_publishes_common_policy_only_as_default(tmp_path, existing):
         assert instructions.read_text(encoding="utf-8") == "Existing instructions.\n"
 
 
+@pytest.mark.parametrize("project_name", ["Hive project.v2", "Hive project.v2\x7f"])
 def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_registered_root(
-    tmp_path,
+    tmp_path, project_name,
 ):
-    project = tmp_path / "Hive project.v2" / "repo"
+    project = tmp_path / project_name / "repo"
     project.mkdir(parents=True)
     args, trusted_project = queen_launch._queen_working_root_arguments(
         project, project, trust=True
