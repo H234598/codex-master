@@ -12,6 +12,7 @@ import pytest
 from test_dynamic_worker_coordinator import _build_harness
 from the_hive import fleet_home_broker_successor_v2 as successor
 from the_hive import fleet_home_broker_install_selinux_v2 as selinux_install
+from the_hive.codex_usage_credential_authority import ProfileCredentialBinding
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 from the_hive.fleet_registry import FleetSnapshot
 from the_hive.fleet_registry_v2_migration import _canonical_bytes
@@ -19,9 +20,130 @@ from the_hive.worker_spawn_ledger import LedgerRevision, SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _encode_state
 
 
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_v1_auth_renewal_recovers_without_reopening_source(tmp_path, monkeypatch, interrupt):
+    root = tmp_path / "pid1"
+    home = root / "v1"
+    home.mkdir(parents=True, mode=0o700)
+    receipts = root / "receipts"
+    receipts.mkdir(mode=0o700)
+    old_auth = b"old authenticated access"
+    new_auth = b"renewed authenticated access"
+    old = home / "auth.json"
+    old.write_bytes(old_auth)
+    old.chmod(0o400)
+    labels = {old.stat().st_ino: b"v1-label"}
+    owner = os.geteuid(), os.getegid()
+    monkeypatch.setattr(successor, "_OWNER", owner)
+    monkeypatch.setattr(successor, "_V1_BACKING_OWNER", owner)
+    monkeypatch.setattr(successor, "agent_start_home_path_for_mcs", lambda mcs: "/v1")
+    monkeypatch.setattr(successor, "_v1_gpt1_auth_context", lambda mcs: b"v1-label")
+    monkeypatch.setattr(
+        successor, "_has_v1_gpt1_auth_context",
+        lambda fd, mcs: labels.get(os.fstat(fd).st_ino) == b"v1-label",
+    )
+
+    def remember_context(fd, field, value):
+        assert field == "security.selinux"
+        labels[os.fstat(fd).st_ino] = value.rstrip(b"\0")
+
+    monkeypatch.setattr(successor.os, "setxattr", remember_context)
+    info = home.stat()
+    source = ProfileCredentialBinding("GPT1", "hmac-sha256:" + "b" * 64)
+    original = {
+        "mcs_pair": "c1,c9",
+        "home": [info.st_dev, info.st_ino, info.st_mode],
+        "profile": "GPT1",
+        "credential_binding_id": "hmac-sha256:" + "a" * 64,
+        "auth_sha256": sha256(old_auth).hexdigest(),
+        "account_sha256": "c" * 64,
+    }
+    record = {"committed": False}
+    projections = []
+    replace_file = os.replace
+
+    def project_access():
+        projections.append(True)
+        return source, new_auth
+
+    def replace_and_interrupt(name, target, **kwargs):
+        replace_file(name, target, **kwargs)
+        if target == "auth.json":
+            raise RuntimeError("interrupted after publishing auth")
+
+    with ExitFds(root, home, receipts) as (root_fd, _, receipts_fd):
+        if interrupt:
+            monkeypatch.setattr(successor.os, "replace", replace_and_interrupt)
+            with pytest.raises(RuntimeError, match="after publishing auth"):
+                successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
+            record = successor._read(receipts_fd, successor._RECEIPT)
+            monkeypatch.setattr(successor.os, "replace", replace_file)
+        renewed = successor._advance_v1_auth(root_fd, receipts_fd, record, original, lambda: None, project_access)
+        assert renewed == {**original, "auth_sha256": sha256(new_auth).hexdigest()}
+        assert projections == [True]
+        assert old.read_bytes() == new_auth
+        assert record["v1_auth_renewal"]["source_binding"] == source.binding_id
+        assert not list(home.glob(".the-hive-v1-auth-*"))
+
+
+@pytest.mark.parametrize("scenario", ["regular", "bootstrap", "foreign_account", "missing_renewal"])
+def test_v1_regular_preparation_adopts_only_the_recorded_same_account_access(
+    tmp_path, monkeypatch, scenario,
+):
+    from the_hive import fleet_v1_boot_owner as boot_owner
+
+    receipts = tmp_path / ".install-v2"
+    receipts.mkdir(mode=0o700)
+    original = {
+        "profile": "GPT1",
+        "credential_binding_id": "hmac-sha256:" + "a" * 64,
+        "mcs_pair": "c1,c9",
+        "home": [1, 2, 0o40700],
+        "account_sha256": "b" * 64,
+        "auth_sha256": "c" * 64,
+    }
+    renewed = {**original, "auth_sha256": "d" * 64}
+    if scenario == "foreign_account":
+        renewed["account_sha256"] = "e" * 64
+    authority = {"v1_stage": renewed}
+    if scenario != "missing_renewal":
+        authority["v1_auth_source_binding"] = "hmac-sha256:" + "f" * 64
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+
+    def require_stage(_installed, _journal, _owner, _release, _boot, _registry, actual):
+        if actual != renewed:
+            raise successor.stage._InstallStageError("unexpected fixture stage")
+        return "legacy", "registry"
+
+    def require_protected(_root, _owner, actual):
+        assert actual == renewed
+
+    try:
+        monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((descriptor, receipts.name)))
+        monkeypatch.setattr(boot_owner, "_read_receipt", lambda *_a, **_kw: {"scope": {"authority": authority}})
+        monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", require_stage)
+        monkeypatch.setattr(boot_owner, "_require_protected_v1_stage", require_protected)
+        monkeypatch.setattr(boot_owner, "_lease_legacy_source", lambda *_: nullcontext((lambda: None, 1)))
+        supplied = original.copy()
+        selection = boot_owner._require_installed_v1_selection(
+            descriptor, "release", "boot", "registry", supplied,
+            accept_renewed_access=scenario != "bootstrap",
+        )
+        if scenario == "regular":
+            with selection:
+                assert supplied == renewed
+        else:
+            with pytest.raises(boot_owner.root.RootSystemBusError):
+                with selection:
+                    pytest.fail("the old preparation adopted an unrelated credential")
+            assert supplied == original
+    finally:
+        os.close(descriptor)
+
+
 @pytest.mark.parametrize(
     "interrupt",
-    [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer", "registry_replaced",
+    [None, "policy", "host_asset", "receipts", "credential_receipts", "pointer", "parked_pointer", "registry_replaced",
      "context_drift", "invalid_layout", "ledger_intent", "ledger_published", "worker_registry_advanced", "worker_registry_tampered",
      "worker_unit_added", "foreign_worker_unit"],
 )
@@ -106,6 +228,10 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     new_policy_digest = sha256(b"new policy").hexdigest()
     state_lock = {"boot_id": "same boot", "root": [1, 21], "lock": [1, 22], "volume": None}
     stage_scope = {"mcs_pair": mcs}
+    renew_auth = interrupt == "credential_receipts"
+    renewed_scope = {**stage_scope, "auth_sha256": "d" * 64}
+    renewed_binding = "hmac-sha256:" + "e" * 64
+    expected_stage = stage_scope
     authority = {
         "boot": state_lock["boot_id"], "v1_stage": stage_scope,
         "state_source": {"volume": None, "objects": [state_lock["root"], state_lock["lock"]]},
@@ -224,7 +350,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 interrupted = True
                 assert not ledger_path.exists()
                 raise InterruptedError("after recording intent to publish the worker ledger")
-            if name == stage._POOL_SELECTION_RECEIPT and interrupt == "receipts" and not interrupted:
+            if name == stage._POOL_SELECTION_RECEIPT and interrupt in {"receipts", "credential_receipts"} and not interrupted:
                 interrupted = True
                 raise InterruptedError("after updating receipts")
 
@@ -282,7 +408,21 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         monkeypatch.setattr(selection, "_require_selected_host_assets", verify_host)
         monkeypatch.setattr(selection, "_legacy_source_from_selection", lambda _: SimpleNamespace(admission_lock_identity=(1, 2), owner=(3, 4)))
         monkeypatch.setattr(selection, "_lease_legacy_source", lambda *_: nullcontext((verify_legacy, None)))
-        monkeypatch.setattr(selection, "_require_protected_v1_stage", lambda *_: check_mask())
+        def verify_v1_stage(_root, _owner, observed):
+            check_mask()
+            assert observed == expected_stage
+
+        def advance_v1_auth(_root, descriptor, record, previous_stage, require_masks, _project):
+            nonlocal expected_stage
+            require_masks()
+            assert renew_auth and previous_stage == stage_scope
+            expected_stage = renewed_scope
+            record["v1_auth_renewal"] = {"source_binding": renewed_binding}
+            successor._write(descriptor, successor._RECEIPT, record)
+            return renewed_scope
+
+        monkeypatch.setattr(selection, "_require_protected_v1_stage", verify_v1_stage)
+        monkeypatch.setattr(successor, "_advance_v1_auth", advance_v1_auth)
         monkeypatch.setattr(selection, "_confirm_pointer", confirm)
         monkeypatch.setattr(stage, "_require_published_generation", lambda *_: (None, old_tree))
         monkeypatch.setattr(stage, "_project_control_release_host_assets", lambda *_: (old_asset,))
@@ -300,6 +440,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         def apply():
             return successor.apply_prepared_control_release_successor(
                 previous_manifest_sha256=previous, expected_manifest_sha256=incoming, canary_mcs_pair=mcs,
+                renew_v1_gpt1=renew_auth,
             )
 
         if interrupt in {"registry_replaced", "worker_registry_tampered"}:
@@ -357,7 +498,10 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         assert loaded(successor._RECEIPT)["worker_ledger_enrolled"] is True
         assert loaded(successor._WORKER_LEDGER_RECEIPT)["complete"] is True
         assert ledger_path.read_bytes() == enrolled_ledger
-        assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["authority"] == authority
+        assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["authority"] == (
+            {**authority, "v1_stage": renewed_scope, "v1_auth_source_binding": renewed_binding}
+            if renew_auth else authority
+        )
         assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["targets"][0][2] == sha256(original_registry).hexdigest()
         assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)[0] == incoming
         if interrupt == "worker_registry_advanced":

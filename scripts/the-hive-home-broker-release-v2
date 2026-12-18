@@ -125,7 +125,10 @@ def _configure_host(
         )
 
 
-def _select_successor(archives, previous_manifest_sha256, expected_manifest_sha256, canary_mcs_pair):
+def _select_successor(
+    archives, previous_manifest_sha256, expected_manifest_sha256, canary_mcs_pair,
+    *, renew_v1_gpt1=False,
+):
     with _lease_approved_runtime(archives):
         from the_hive.fleet_home_broker_successor_v2 import apply_prepared_control_release_successor
 
@@ -133,6 +136,7 @@ def _select_successor(archives, previous_manifest_sha256, expected_manifest_sha2
             previous_manifest_sha256=previous_manifest_sha256,
             expected_manifest_sha256=expected_manifest_sha256,
             canary_mcs_pair=canary_mcs_pair,
+            **({"renew_v1_gpt1": True} if renew_v1_gpt1 else {}),
         )
 
 
@@ -183,6 +187,7 @@ def main():
     parser.add_argument("--artifact-dir", required=True)
     parser.add_argument("--manifest-sha256", required=True)
     parser.add_argument("--previous-manifest-sha256")
+    parser.add_argument("--renew-v1-gpt1", action="store_true")
     parser.add_argument("--canary-mcs-pair")
     parser.add_argument("--review-artifact-dir")
     parser.add_argument("--review-manifest-sha256")
@@ -191,6 +196,8 @@ def main():
         parser.error("--canary-mcs-pair is required for host operations")
     if (args.phase == "host-successor") != (args.previous_manifest_sha256 is not None):
         parser.error("--previous-manifest-sha256 is required only for host-successor")
+    if args.renew_v1_gpt1 and args.phase != "host-successor":
+        parser.error("--renew-v1-gpt1 is available only for host-successor")
     if any((value is not None) != (args.phase == "publish-review") for value in (
         args.review_artifact_dir, args.review_manifest_sha256,
     )):
@@ -236,6 +243,7 @@ def main():
             if args.phase == "host-successor":
                 generation = _select_successor(
                     archives, args.previous_manifest_sha256, args.manifest_sha256, args.canary_mcs_pair,
+                    renew_v1_gpt1=args.renew_v1_gpt1,
                 )
                 print(json.dumps({"status": "broker_install_successor_selected", "generation": generation}), file=receipt)
                 return 0

@@ -1,21 +1,30 @@
 """Switch an installed V2 Broker while its Pool and legacy admission remain held."""
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from dataclasses import replace
 from hashlib import sha256
 import os
+from secrets import token_hex
 import stat
 
 from the_hive import fleet_home_broker_install_host_v2 as host
 from the_hive import fleet_home_broker_install_stage_v2 as stage
 from the_hive import fleet_home_broker_selection_v2 as selection
+from the_hive.codex_usage_credential_authority import (
+    MAX_AUTH_BYTES,
+    ProfileCredentialBinding,
+    _STATE_DIRECTORY_BACKING_ID,
+    _has_v1_gpt1_auth_context,
+    _v1_gpt1_auth_context,
+)
 from the_hive.fleet_control_release_v2 import (
     ReleasePayloadSourceV2,
     _CANARY_SYSTEMD_MODES,
     _WORKER_SYSTEMD_MODES,
 )
 from the_hive.fleet_home_broker_install_journal_v2 import _InstallJournalOwner
+from the_hive.fleet_home_broker_protocol import agent_start_home_path_for_mcs
 from the_hive.fleet_home_broker_install_labels_v2 import (
     _STATE_CONTEXT,
     _STATE_PATH,
@@ -40,6 +49,7 @@ from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state, _enc
 
 
 _OWNER = (0, 0)
+_V1_BACKING_OWNER = (_STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID)
 _RECEIPT = "host-successor-v2.json"
 _WORKER_LEDGER_RECEIPT = "host-worker-ledger-v2.json"
 _LIMIT = 32 * 1024 * 1024
@@ -229,6 +239,146 @@ def _advance_asset(
     return next_owned
 
 
+def _v1_auth_file_pin(home: int, name: str, digest: str, mcs_pair: str) -> tuple[int, int]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with stage._open_at(home, name, flags) as fd:
+        before = os.fstat(fd)
+        if (
+            before.st_mode != (stat.S_IFREG | 0o400)
+            or (before.st_uid, before.st_gid) != _V1_BACKING_OWNER
+            or before.st_nlink != 1
+            or not 1 <= before.st_size <= MAX_AUTH_BYTES
+            or not _has_v1_gpt1_auth_context(fd, mcs_pair)
+        ):
+            raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+        raw = os.pread(fd, MAX_AUTH_BYTES + 1, 0)
+        named = os.stat(name, dir_fd=home, follow_symlinks=False)
+        if (
+            len(raw) != before.st_size
+            or sha256(raw).hexdigest() != digest
+            or stage._host_file_stamp(before) != stage._host_file_stamp(os.fstat(fd))
+            or stage._host_file_stamp(before) != stage._host_file_stamp(named)
+        ):
+            raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+        return stage._identity(before)
+
+
+def _stage_v1_auth(
+    home: int, name: str, payload: bytes, digest: str, mcs_pair: str,
+) -> tuple[int, int]:
+    filesystem = LocalFleetHomeV2Filesystem()
+    scratch = ".the-hive-v1-auth-writing-" + token_hex(16)
+    with filesystem.lease_written_file_at(home, scratch, payload, 0o400, *_V1_BACKING_OWNER) as fd:
+        identity = stage._identity(os.fstat(fd))
+        try:
+            os.setxattr(fd, "security.selinux", _v1_gpt1_auth_context(mcs_pair) + b"\0")
+            os.fsync(fd)
+            if _v1_auth_file_pin(home, scratch, digest, mcs_pair) != identity:
+                raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+            filesystem.rename_noreplace_at(home, scratch, name)
+            os.fsync(home)
+        finally:
+            with suppress(FileNotFoundError):
+                if stage._identity(os.stat(scratch, dir_fd=home, follow_symlinks=False)) == identity:
+                    os.unlink(scratch, dir_fd=home)
+    return identity
+
+
+def _advance_v1_auth(
+    root: int,
+    journal: int,
+    record: dict,
+    previous_scope: dict,
+    require_masks: Callable[[], None],
+    project_access: Callable[[], tuple[ProfileCredentialBinding, bytes]],
+) -> dict:
+    mcs_pair = previous_scope["mcs_pair"]
+    target = agent_start_home_path_for_mcs(mcs_pair)
+    with (
+        host._lease_parent(root, target, _OWNER) as (parent, name),
+        stage._open_at(parent, name, stage._DIRECTORY_FLAGS) as home,
+    ):
+        home_pin = tuple(previous_scope["home"][:2])
+        stage._require_directory(home, _V1_BACKING_OWNER, home_pin, 0o700)
+
+        def verify_home() -> None:
+            require_masks()
+            if stage._identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != home_pin:
+                raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+
+        verify_home()
+        renewal = record.get("v1_auth_renewal")
+        payload = None
+        if renewal is None:
+            if record["committed"]:
+                raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+            old_file = _v1_auth_file_pin(home, "auth.json", previous_scope["auth_sha256"], mcs_pair)
+            source, payload = project_access()
+            digest = sha256(payload).hexdigest()
+            if digest == previous_scope["auth_sha256"]:
+                return previous_scope
+            renewal = {
+                "auth_sha256": digest,
+                "source_binding": source.binding_id,
+                "previous_file": list(old_file),
+                "file": None,
+            }
+            record["v1_auth_renewal"] = renewal
+            _write(journal, _RECEIPT, record)
+
+        digest = renewal["auth_sha256"]
+        temporary = ".the-hive-v1-auth-" + digest
+        if renewal["file"] is not None:
+            try:
+                installed = _v1_auth_file_pin(home, "auth.json", digest, mcs_pair)
+            except stage._InstallStageError:
+                pass
+            else:
+                if list(installed) != renewal["file"]:
+                    raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+                verify_home()
+                os.fsync(home)
+                return {**previous_scope, "auth_sha256": digest}
+        if record["committed"]:
+            raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+
+        def verify_previous_file() -> None:
+            verify_home()
+            old_file = _v1_auth_file_pin(home, "auth.json", previous_scope["auth_sha256"], mcs_pair)
+            if list(old_file) != renewal["previous_file"]:
+                raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+
+        verify_previous_file()
+        try:
+            staged_file = _v1_auth_file_pin(home, temporary, digest, mcs_pair)
+        except FileNotFoundError:
+            if renewal["file"] is not None:
+                raise stage._InstallStageError("host_v1_auth_renewal_unverified") from None
+            if payload is None:
+                source, payload = project_access()
+                digest = sha256(payload).hexdigest()
+                temporary = ".the-hive-v1-auth-" + digest
+                if (renewal["auth_sha256"], renewal["source_binding"]) != (digest, source.binding_id):
+                    renewal.update(auth_sha256=digest, source_binding=source.binding_id)
+                    _write(journal, _RECEIPT, record)
+            staged_file = _stage_v1_auth(home, temporary, payload, digest, mcs_pair)
+        if renewal["file"] is None:
+            renewal["file"] = list(staged_file)
+            _write(journal, _RECEIPT, record)
+        elif renewal["file"] != list(staged_file):
+            raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+
+        verify_previous_file()
+        if _v1_auth_file_pin(home, temporary, digest, mcs_pair) != staged_file:
+            raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+        os.replace(temporary, "auth.json", src_dir_fd=home, dst_dir_fd=home)
+        os.fsync(home)
+        verify_home()
+        if _v1_auth_file_pin(home, "auth.json", digest, mcs_pair) != staged_file:
+            raise stage._InstallStageError("host_v1_auth_renewal_unverified")
+        return {**previous_scope, "auth_sha256": digest}
+
+
 def _bind_successor_pointer(install: int, journal: int, record: dict) -> tuple[str, tuple[int, int]]:
     target = record["incoming"]
     previous_pin = selection._recorded_pool_pointer(record["pool"])
@@ -260,6 +410,7 @@ def _bind_successor_pointer(install: int, journal: int, record: dict) -> tuple[s
 
 def apply_prepared_control_release_successor(
     *, previous_manifest_sha256: str, expected_manifest_sha256: str, canary_mcs_pair: str,
+    renew_v1_gpt1: bool = False,
 ) -> str:
     """Resume or commit an exact successor under the existing installation owner.
 
@@ -272,6 +423,7 @@ def apply_prepared_control_release_successor(
     if (
         type(previous) is not str or stage._GENERATION_DIGEST.fullmatch(previous) is None
         or previous == incoming
+        or type(renew_v1_gpt1) is not bool
     ):
         raise stage._InstallStageError(_ERROR)
     with (
@@ -317,17 +469,22 @@ def apply_prepared_control_release_successor(
                 "retained": _successor_labels(root, install, incoming, incoming_tree, policy["retained"]),
                 "pointer": None, "replacements": {}, "committed": False,
                 "worker_ledger_enrolled": bool(record and record.get("worker_ledger_enrolled")),
+                "renew_v1_gpt1": renew_v1_gpt1,
             }
         pool_scope = record["pool"]["scope"]
         selected_sha256 = selection._selected_registry_sha256(pool_scope)
         if "registry_payload" not in record and registry_pin.sha256 == selected_sha256:
             # Older interrupted successors could only carry the original registry.
             record["registry_payload"] = selected_sha256
-        if any(record.get(field) != value for field, value in binding.items()):
+        if (
+            any(record.get(field) != value for field, value in binding.items())
+            or record.get("renew_v1_gpt1", False) is not renew_v1_gpt1
+        ):
             raise stage._InstallStageError(_ERROR)
 
         authority = pool_scope["authority"]
-        stage_scope = authority["v1_stage"]
+        previous_stage = authority["v1_stage"]
+        stage_scope = previous_stage
         owned_registry = record["pool"]["owned"].get(registry.target)
         if (
             authority["boot"] != state_lock["boot_id"] or stage_scope["mcs_pair"] != canary_mcs_pair
@@ -342,6 +499,14 @@ def apply_prepared_control_release_successor(
             raise stage._InstallStageError(_ERROR)
         legacy = selection._legacy_source_from_selection(authority)
         read_legacy, _ = held.enter_context(selection._lease_legacy_source(root, legacy))
+
+        def project_access() -> tuple[ProfileCredentialBinding, bytes]:
+            from the_hive.fleet_root_system_bus import _decode_pool_snapshot
+            from the_hive.fleet_v1_boot_owner import _project_renewed_v1_access
+
+            return _project_renewed_v1_access(
+                root, legacy.owner, _decode_pool_snapshot(registry.member.data), previous_stage,
+            )
         worker_ledger: tuple[stage._ControlReleaseHostAsset, stage._ControlReleaseHostAssetPin] | None = None
 
         def read_worker_ledger() -> bytes:
@@ -377,6 +542,10 @@ def apply_prepared_control_release_successor(
                 if stage._read_host_asset_pin(root, asset, _OWNER) != pin:
                     raise stage._InstallStageError(_LEDGER_ERROR)
 
+        if renew_v1_gpt1 and "v1_auth_renewal" in record:
+            stage_scope = _advance_v1_auth(
+                root, journal, record, previous_stage, require_masks, project_access,
+            )
         verify()
         old_policy = old_tree[("systemd", "selinux")][_POLICY_PACKAGE]
         policy_members = incoming_tree[("systemd", "selinux")]
@@ -462,8 +631,21 @@ def apply_prepared_control_release_successor(
             "contexts": contexts, "retained": record["retained"], "state_lock": state_lock,
         }
         host_receipt = {"scope": host._host_asset_scope(root, new, _OWNER, incoming, None), "owned": owned}
+        if renew_v1_gpt1 and not record["committed"] and "v1_auth_renewal" not in record:
+            stage_scope = _advance_v1_auth(
+                root, journal, record, previous_stage, require_masks, project_access,
+            )
+        renewed_authority = authority
+        if "v1_auth_renewal" in record:
+            renewed_authority = {
+                **authority,
+                "v1_stage": stage_scope,
+                "v1_auth_source_binding": record["v1_auth_renewal"]["source_binding"],
+            }
         pool = {
-            **record["pool"], "scope": {**record["pool"]["scope"], "release": incoming},
+            **record["pool"], "scope": {
+                **record["pool"]["scope"], "release": incoming, "authority": renewed_authority,
+            },
             "pointer": {**record["pool"]["pointer"], "identity": list(pointer[1])},
         }
         for name, old_receipt, new_receipt in (
