@@ -1,6 +1,7 @@
 import ast
 import contextlib
 import inspect
+import json
 import os
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
@@ -10,12 +11,14 @@ from unittest.mock import patch
 
 import pytest
 
+from lifecycle_owner_fixture import create_owner_fixture
 from the_hive import server
 from the_hive.hive import work_dispatcher as work_dispatcher_module
 from the_hive.hive.dispatch import HiveDispatchError
 from the_hive.hive.events import HiveEventStore
 from the_hive.hive.messages import validate_message
-from the_hive.hive.config import load_agent_class_catalog, load_hive_config
+from the_hive.hive.config import HiveConfigError, load_agent_class_catalog, load_hive_config
+from the_hive.hive.runtime import HiveRuntimeError
 from the_hive.usage_snapshot import (
     ModelInvocabilityProjectionV1,
     ModelInvocabilityV1,
@@ -2007,26 +2010,47 @@ def test_server_exposes_additive_read_only_hive_tools() -> None:
     assert server.call_validated_tool("hive_status", {})["raw_output"] == "not_returned"
 
 
-def test_server_runtime_factory_can_forward_read_only_assembly() -> None:
-    classes = load_agent_class_catalog(server.repo_root() / "codex-agent-classes.json")
-    config = load_hive_config(server.repo_root() / "codex-hive.json", classes)
+def test_server_runtime_factory_can_forward_read_only_assembly(tmp_path: Path) -> None:
+    source = Path(__file__).resolve().parents[1]
+    owner = create_owner_fixture(
+        tmp_path,
+        open_initial=False,
+        baseline_path=source / "codex-hive.json",
+        catalog_path=source / "codex-agent-classes.json",
+    )
     with (
-        patch.object(server, "load_agent_class_catalog", return_value=classes),
-        patch.object(server, "load_hive_config", return_value=config),
+        owner.bindings(),
+        patch.object(server, "repo_root", return_value=source),
         patch.object(server, "build_hive_runtime", return_value=object()) as builder,
     ):
         result = server.build_current_hive_runtime(repository_roots={}, read_only=True)
 
     assert result is not None
     builder.assert_called_once_with(
-        config,
-        classes,
+        owner.config,
+        owner.classes,
         repository_roots={},
         state_root=server.STATE_ROOT / "hive",
         materialize_principals=False,
         read_only=True,
         now=None,
     )
+
+
+def test_server_runtime_factory_rejects_legacy_before_loading_maintenance_registry() -> None:
+    source = Path(__file__).resolve().parents[1]
+    classes = load_agent_class_catalog(source / "codex-agent-classes.json")
+    legacy = load_hive_config(source / "tests/fixtures/hive/hive-shadow-valid.json", classes)
+    with (
+        patch.object(server, "repo_root", return_value=source),
+        patch.object(server, "load_hive_config", return_value=legacy),
+        patch.object(server, "_maintenance_repository_registry") as registry,
+        patch.object(server, "build_hive_runtime") as builder,
+        pytest.raises(HiveRuntimeError, match="^runtime_protection_migration_required$"),
+    ):
+        server.build_current_hive_runtime(repository_roots=None)
+    registry.assert_not_called()
+    builder.assert_not_called()
 
 
 def test_worktree_project_is_selected_from_current_worktree_or_absolute_target(
@@ -2169,48 +2193,44 @@ def test_new_managed_start_stops_before_mutation_without_a_bound_admission(
 
 
 @pytest.mark.parametrize("remote_form", ("same", "ssh", "foreign"))
-def test_server_resource_runtime_resolves_configured_roots_from_registry(
+def test_server_resource_runtime_resolves_roots_from_accepted_checkpoint(
     tmp_path: Path, remote_form: str
 ) -> None:
     source = Path(__file__).resolve().parents[1]
-    classes = load_agent_class_catalog(source / "codex-agent-classes.json")
-    config = load_hive_config(source / "codex-hive.json", classes)
-    roots = {}
-    bindings = []
-    for repository in config.repositories:
-        name = repository["repo_id"]
-        root = tmp_path / name / "repo"
-        roots[name] = root
-        remotes = {
-            "same": repository["remote_identity"],
-            "ssh": repository["remote_identity"].replace("https://github.com/", "git@github.com:"),
-            "foreign": "https://example.invalid/foreign.git",
-        }
-        bindings.append(server.RepositoryBinding(
-            name,
-            remotes[remote_form],
-            root,
-            repository["default_branch"],
-            repository["config_digest"],
-        ))
-    bindings.append(server.RepositoryBinding(
-        "extra-maintenance-only", "https://example.invalid/maintenance.git",
-        tmp_path / "extra-maintenance-only" / "repo", "main", "sha256:" + "a" * 64,
-    ))
-    registry = server.RepositoryRegistry(bindings)
+    checkpoint_policy = json.loads((source / "codex-hive.json").read_text(encoding="utf-8"))
+    repository, = checkpoint_policy["repositories"]
+    remote = repository["remote_identity"]
+    repository["remote_identity"] = {
+        "same": remote,
+        "ssh": remote.replace("https://github.com/", "git@github.com:"),
+        "foreign": "https://example.invalid/foreign.git",
+    }[remote_form]
+    checkpoint_policy_path = tmp_path / "checkpoint-policy.json"
+    checkpoint_policy_path.write_text(json.dumps(checkpoint_policy), encoding="utf-8")
+    owner = create_owner_fixture(
+        tmp_path / "owner",
+        open_initial=False,
+        baseline_path=checkpoint_policy_path,
+        catalog_path=source / "codex-agent-classes.json",
+    )
     with (
+        owner.bindings(),
         patch.object(server, "repo_root", return_value=source),
-        patch.object(server, "_maintenance_repository_registry", return_value=(registry, bindings)),
+        patch.object(server, "_maintenance_repository_registry") as registry,
         patch.object(server, "build_hive_runtime", return_value=object()) as builder,
     ):
         if remote_form == "foreign":
-            with pytest.raises(server.AgentError, match="runtime_repository_binding_mismatch"):
+            with pytest.raises(HiveConfigError, match="^runtime_protected_policy_mismatch$"):
                 server.build_current_hive_runtime(repository_roots=None, read_only=True)
             builder.assert_not_called()
         else:
             server.build_current_hive_runtime(repository_roots=None, read_only=True)
-            assert builder.call_args.kwargs["repository_roots"] == roots
+            assert builder.call_args.args[0] == owner.config
+            assert builder.call_args.kwargs["repository_roots"] == {
+                repository["repo_id"]: Path(owner.config.repositories[0]["project_container"]) / "repo",
+            }
             assert builder.call_args.kwargs["materialize_principals"] is False
+    registry.assert_not_called()
 
 
 def test_server_denies_test_mutations_without_queen_or_teamlead_principal() -> None:

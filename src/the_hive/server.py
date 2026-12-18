@@ -386,6 +386,7 @@ from the_hive.hive.config import (
 )
 from the_hive.hive.runtime import (
     HiveRuntime,
+    HiveRuntimeError,
     build_hive_runtime,
 )
 from the_hive.hive.tools import call_hive_tool, hive_tool_definitions
@@ -47930,9 +47931,8 @@ def build_current_hive_runtime(
 ) -> HiveRuntime:
     """Load the checked-in Hive contract into one explicit runtime bundle.
 
-    An explicit root mapping takes precedence. With None, the local maintenance
-    registry supplies paths for the same repository identities and branches.
-    The configured principal set is still validated before exposing the runtime.
+    An explicit root mapping takes precedence. Otherwise, derive the roots
+    from the accepted protected configuration.
     """
 
     from the_hive.runtime_layout import (
@@ -47970,30 +47970,13 @@ def build_current_hive_runtime(
     config, _registration = select_protected_runtime_config(
         baseline, classes, maintenance=maintenance
     )
-    if repository_roots is None and config.vault_metadata is not None:
+    if repository_roots is None:
+        if config.vault_metadata is None:
+            raise HiveRuntimeError("runtime_protection_migration_required")
         repository_roots = {
             item["repo_id"]: Path(item["project_container"]) / "repo"
             for item in config.repositories
         }
-    elif repository_roots is None:
-        registry, _ = (
-            _maintenance_repository_registry()
-            if runtime_inputs is None
-            else _maintenance_repository_registry(
-                config=maintenance or baseline, config_root=root
-            )
-        )
-        local_roots = {}
-        for repository in config.repositories:
-            binding = registry.get(repository["repo_id"])
-            if (
-                _runtime_repository_remote_identity(binding.remote_identity)
-                != _runtime_repository_remote_identity(repository["remote_identity"])
-                or binding.default_branch != repository["default_branch"]
-            ):
-                raise AgentError("runtime_repository_binding_mismatch")
-            local_roots[binding.repo_id] = binding.local_root
-        repository_roots = local_roots
     if lifecycle_source is None and not read_only:
         from the_hive.hive.lifecycle_owner import HostLifecycleSource
 

@@ -11,7 +11,7 @@ import subprocess
 
 import pytest
 
-from the_hive.hive.pilot_provisioner import apply_pilot_provisioning
+from lifecycle_owner_fixture import create_owner_fixture
 from the_hive.hive.hourly_probe import run_probe
 from the_hive.hive.runtime import (
     HiveRuntimeError,
@@ -20,10 +20,7 @@ from the_hive.hive.runtime import (
     read_hive_runtime_evidence,
 )
 from the_hive.hive.status import hive_doctor, hive_status
-from the_hive.hive.config import (
-    load_agent_class_catalog_snapshot_bytes,
-    load_hive_config_bytes,
-)
+from the_hive.hive.config import load_agent_class_catalog_snapshot_bytes
 from the_hive.runtime_layout import RuntimeLayout
 from the_hive.usage_snapshot import (
     AccountUsageEvidenceV2,
@@ -46,10 +43,10 @@ NOW = datetime(2026, 8, 31, 12, tzinfo=UTC)
 TEST_STRUCTURAL_COMMIT = "a" * 40
 
 
-def _p2_checkout(tmp_path: Path) -> Path:
-    """Materialize the P2 provisioner's real Git-only input contract."""
+def _external_checkout(tmp_path: Path) -> Path:
+    """Create a conflicting checkout outside the staged image."""
 
-    checkout = tmp_path / "p2-checkout"
+    checkout = tmp_path / "external-checkout"
     checkout.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     checkout.mkdir(mode=0o755)
     (checkout / "codex-agent-classes.json").write_bytes(
@@ -137,7 +134,7 @@ def _attested_pool_evidence(now: datetime) -> UsageEvidenceV2:
             (
                 ModelInvocabilityV1(
                     "runtime-image-test",
-                    "gpt-6.1-sol",
+                    "gpt-6.2-sol",
                     "codex_cli",
                     True,
                     True,
@@ -164,25 +161,20 @@ def _structural_runtime_image(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     return stage, installer
 
 
-def _p2_runtime_image(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
-    checkout = _p2_checkout(tmp_path)
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    state_root = home / ".local" / "state" / "codex-master-mcp" / "hive"
-    state_root.parent.mkdir(mode=0o700, parents=True)
-    apply_pilot_provisioning(repository_root=checkout, state_root=state_root)
-
-    stage, installer = _structural_runtime_image(tmp_path)
-    (stage / "codex-hive.json").write_bytes((checkout / "codex-hive.json").read_bytes())
-    (stage / "codex-hive.json").chmod(0o644)
-    (stage / ".the-hive-runtime-manifest.json").unlink()
-    installer["_write_runtime_image_manifest"](
-        root=stage,
-        generation=TEST_STRUCTURAL_COMMIT,
-        commit=TEST_STRUCTURAL_COMMIT,
+@pytest.fixture
+def protected_runtime_image(tmp_path: Path):
+    owner_root = tmp_path / "host-owner"
+    owner = create_owner_fixture(
+        owner_root,
+        baseline_path=ROOT / "codex-hive.json",
+        catalog_path=ROOT / "codex-agent-classes.json",
     )
-    assert RuntimeLayout.from_runtime_root(stage).root == stage
-    return stage, state_root, installer
+    try:
+        stage, installer = _structural_runtime_image(tmp_path)
+        with owner.bindings():
+            yield stage, owner_root / "state", installer, owner.config
+    finally:
+        owner.close()
 
 
 def test_user_runtime_cli_refuses_root_gate_install_without_mutation(
@@ -582,18 +574,20 @@ def test_interactive_runtime_entrypoint_is_the_current_stable_launcher(
     os.environ.get("THE_HIVE_SYSTEMD_USER_IT") != "1",
     reason="systemd_user_it_disabled",
 )
-def test_complete_p2_runtime_image_stage_diagnostics_live(tmp_path: Path) -> None:
-    stage, _state_root, installer = _p2_runtime_image(tmp_path)
-    installer["_validate_runtime_image_stage"](stage=stage, home=tmp_path / "home")
+def test_complete_runtime_image_stage_diagnostics_live(tmp_path: Path) -> None:
+    stage, installer = _structural_runtime_image(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    installer["_validate_runtime_image_stage"](stage=stage, home=home)
 
 
-def test_complete_p2_runtime_image_binds_its_attested_root_without_a_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_complete_runtime_image_binds_its_attested_root_without_a_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protected_runtime_image,
 ) -> None:
-    """The image is a valid P2 consumer even though it deliberately has no .git."""
+    """Image diagnostics combine the attested release and accepted host owner."""
 
-    stage, state_root, _installer = _p2_runtime_image(tmp_path)
-    external_checkout = _p2_checkout(tmp_path / "external")
+    stage, state_root, _installer, config = protected_runtime_image
+    external_checkout = _external_checkout(tmp_path / "external")
     (external_checkout / "codex-hive.json").write_text("{", encoding="utf-8")
     assert not (stage / ".git").exists()
 
@@ -604,7 +598,7 @@ def test_complete_p2_runtime_image_binds_its_attested_root_without_a_checkout(
         text=True,
         cwd=external_checkout,
         env={
-            "HOME": str(tmp_path / "home"),
+            "HOME": str(tmp_path),
             "PATH": "/usr/bin:/bin",
             "CODEX_HOME": str(external_checkout / "attacker-codex-home"),
             "CODEX_MASTER_RUNTIME_ROOT": str(external_checkout),
@@ -637,6 +631,7 @@ def test_complete_p2_runtime_image_binds_its_attested_root_without_a_checkout(
     evidence = read_hive_runtime_evidence(now=lambda: NOW)
 
     assert isinstance(evidence, HiveRuntimeEvidence)
+    assert evidence.config_digest == config.digest
     assert evidence.repository == "ready"
     assert evidence.principal == "ready"
     assert evidence.state == "ready"
@@ -679,15 +674,12 @@ def test_complete_p2_runtime_image_binds_its_attested_root_without_a_checkout(
 
 
 def test_runtime_image_binding_is_rejected_outside_read_only_diagnostics(
-    tmp_path: Path,
+    protected_runtime_image,
 ) -> None:
-    stage, state_root, _installer = _p2_runtime_image(tmp_path)
+    stage, state_root, _installer, config = protected_runtime_image
     layout = RuntimeLayout.from_runtime_root(stage)
     snapshot = load_agent_class_catalog_snapshot_bytes(
         layout.read_attested_file("codex-agent-classes.json")
-    )
-    config = load_hive_config_bytes(
-        layout.read_attested_file("codex-hive.json"), snapshot.classes
     )
 
     with pytest.raises(HiveRuntimeError, match="invalid_repository_binding"):
@@ -701,10 +693,10 @@ def test_runtime_image_binding_is_rejected_outside_read_only_diagnostics(
 
 
 def test_missing_runtime_image_config_fails_closed_without_external_checkout(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protected_runtime_image,
 ) -> None:
-    stage, state_root, _installer = _p2_runtime_image(tmp_path)
-    external_checkout = _p2_checkout(tmp_path / "external")
+    stage, state_root, _installer, _config = protected_runtime_image
+    external_checkout = _external_checkout(tmp_path / "external")
     (stage / "codex-hive.json").unlink()
 
     monkeypatch.chdir(external_checkout)
@@ -732,7 +724,7 @@ def test_implicit_image_evidence_never_falls_back_to_a_checkout(
 ) -> None:
     """No-argument consumers require a complete attested image generation."""
 
-    external_checkout = _p2_checkout(tmp_path / "external")
+    external_checkout = _external_checkout(tmp_path / "external")
     monkeypatch.chdir(external_checkout)
     monkeypatch.setenv("CODEX_HOME", str(external_checkout / "attacker-codex-home"))
     monkeypatch.setenv("CODEX_MASTER_RUNTIME_ROOT", str(external_checkout))
@@ -752,11 +744,11 @@ def test_implicit_image_evidence_never_falls_back_to_a_checkout(
 
 
 def test_image_diagnostics_reject_conflicting_authority_profile_capabilities(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, protected_runtime_image,
 ) -> None:
     """The private image path keeps the normal authority conflict contract."""
 
-    stage, state_root, installer = _p2_runtime_image(tmp_path)
+    stage, state_root, installer, _config = protected_runtime_image
     catalog = json.loads(
         (stage / "codex-agent-classes.json").read_text(encoding="utf-8")
     )
