@@ -31393,7 +31393,7 @@ def call_tool(
             raise AgentError("regular Hive gateway required for resume")
         if "review_assignment_id" in args:
             raise AgentError("regular Hive gateway required for a prepared review")
-        if "include_thread_id" in args:
+        if bool_arg(args, "include_thread_id", False):
             raise AgentError("regular Hive gateway required for a thread ID")
         if type(runtime) is MasterjetRuntime:
             return runtime.start_dynamic_teamlead()

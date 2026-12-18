@@ -85,7 +85,8 @@ def test_a3_port_coordinates_prepares_then_executes_once(monkeypatch) -> None:
     ]
 
 
-def test_call_tool_dispatches_dynamic_teamlead_through_injected_runtime() -> None:
+@pytest.mark.parametrize("options", [{}, {"include_thread_id": False}])
+def test_call_tool_dispatches_dynamic_teamlead_through_injected_runtime(options) -> None:
     class Control:
         calls = 0
 
@@ -106,7 +107,7 @@ def test_call_tool_dispatches_dynamic_teamlead_through_injected_runtime() -> Non
     ):
         result = server_module.call_tool(
             "dynamic_teamlead_start",
-            {},
+            options,
             runtime=MasterjetRuntime(control),
         )
 
