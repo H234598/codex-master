@@ -34,7 +34,8 @@ def _agent(home: Path) -> AgentDescriptor:
 
 
 def _write_config(
-    home: Path, text: str = "[features]\ndaemon_auto_start = false\n"
+    home: Path,
+    text: str = 'model = "gpt-6-luna"\n[features]\ndaemon_auto_start = false\n',
 ) -> Path:
     path = home / "config.toml"
     path.write_text(text)
@@ -315,7 +316,109 @@ def test_pool_wrapper_prepends_flag_to_start_and_resume(tmp_path: Path) -> None:
             timeout=5,
             check=True,
         )
-        assert result.stdout.splitlines() == ["--no-daemon", *args]
+        assert result.stdout.splitlines() == [
+            "--no-daemon", "-c", 'model="gpt-6-luna"',
+            "-c", 'model_reasoning_effort="low"', *args,
+        ]
+
+
+@pytest.mark.parametrize("wrapper_kind", ("pool", "fleet"))
+def test_direct_wrapper_enforces_retired_model_policy(
+    tmp_path: Path, wrapper_kind: str
+) -> None:
+    home = tmp_path / "hive"
+    home.mkdir(mode=0o700)
+    config = _write_config(home)
+    fake = tmp_path / "fake-codex"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    fake.chmod(0o700)
+    wrapper = tmp_path / "wrapper"
+    wrapper.write_text(
+        server.pool_wrapper_text("q1", home, str(fake))
+        if wrapper_kind == "pool"
+        else server.fleet_wrapper_text(_agent(home), fake)
+    )
+    wrapper.chmod(0o700)
+    env = dict(os.environ)
+    env.pop("CODEX_AGENT_BIN", None)
+    blocked_profile = home / "blocked.config.toml"
+    blocked_profile.write_text('model = "gpt-6-terra"\n')
+    blocked_profile.chmod(0o600)
+    allowed_profile = home / "allowed.config.toml"
+    profile_header = 'model = "gpt-6.2-sol"\n#'
+    allowed_profile.write_text(
+        profile_header.ljust(server.MAX_POOL_SPEC_BYTES)
+    )
+    allowed_profile.chmod(0o644)
+    oversized_profile = home / "oversized.config.toml"
+    oversized_profile.write_text("#".ljust(server.MAX_POOL_SPEC_BYTES + 1))
+    oversized_profile.chmod(0o600)
+    retired_model_cases = (
+        ("--model", "gpt-6.1-terra"),
+        ("resume", "--model=gpt-6.2-terra", "--last"),
+        ("exec", "-mgpt-6-terra", "OK"),
+        ("--config", 'model="openai/gpt-6-terra"'),
+        ("-cmodel=gpt-6-terra",),
+        ("-c", 'model="gpt-6-terra'),
+        ("-c", 'model="gpt-5.4-mini"'),
+        ("--profile", "blocked"),
+        ("-c", 'profile="blocked"'),
+    )
+    astra_profile = home / "astra.config.toml"
+    astra_profile.write_text('model = "gpt-6-astra"\n')
+    astra_profile.chmod(0o600)
+    exception_cases = (
+        (("--model", "gpt-6-astra"), "astra_exception_unattested"),
+        (("--profile", "astra"), "astra_exception_unattested"),
+        (("--profile", "oversized"), "managed_codex_model_config_invalid"),
+        (("-c", "model_reasoning_effort=ultra"), "managed_codex_reasoning_policy_denied"),
+        (
+            ("--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=max"),
+            "managed_codex_reasoning_policy_denied",
+        ),
+    )
+    for args, error in (
+        *((args, "retired_model_unavailable") for args in retired_model_cases),
+        *exception_cases,
+    ):
+        denied = subprocess.run(
+            [str(wrapper), *args], env=env, capture_output=True, text=True, timeout=5
+        )
+        assert denied.returncode == 76
+        assert denied.stdout == ""
+        assert denied.stderr == f"{error}\n"
+    config.write_text("[features]\ndaemon_auto_start = false\n")
+    missing_model = subprocess.run(
+        [str(wrapper)], env=env, capture_output=True, text=True, timeout=5
+    )
+    assert missing_model.returncode == 76
+    assert missing_model.stdout == ""
+    assert missing_model.stderr == "managed_codex_model_config_invalid\n"
+    config.write_text('model = "gpt-6-terra"\n[features]\ndaemon_auto_start = false\n')
+    denied = subprocess.run(
+        [str(wrapper)], env=env, capture_output=True, text=True, timeout=5
+    )
+    assert denied.returncode == 76
+    assert denied.stdout == ""
+    assert denied.stderr == "retired_model_unavailable\n"
+    low = ("-c", 'model_reasoning_effort="low"')
+    sol = ("-c", 'model="gpt-6.2-sol"')
+    for args, pins in (
+        (("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra"), low),
+        (("--profile=allowed",), (*sol, *low)),
+        (("-c", 'model="gpt-6.2-sol"'), low),
+        (("--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=xhigh"), ()),
+        (("--version",), ()),
+    ):
+        allowed = subprocess.run(
+            [str(wrapper), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        assert allowed.stdout.splitlines() == ["--no-daemon", *pins, *args]
 
 
 @pytest.mark.parametrize("wrapper_kind", ("pool", "fleet"))

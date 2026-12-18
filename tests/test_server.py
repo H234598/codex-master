@@ -9963,7 +9963,7 @@ class ServerHelpersTest(unittest.TestCase):
                 'printf \'%s\\n\' "${OPENAI_API_KEY-unset}" "${GEMINI_API_KEY-unset}" '
                 '"${HF_TOKEN-unset}" "${CODEX_ACCESS_TOKEN-unset}" "${GOOGLE_API_KEY-unset}" '
                 '"${GOOGLE_APPLICATION_CREDENTIALS-unset}" "${GOOGLE_CLOUD_PROJECT-unset}" '
-                '"${GOOGLE_CLOUD_LOCATION-unset}" "${GOOGLE_GENAI_USE_VERTEXAI-unset}" "$1" "$2"\n',
+                '"${GOOGLE_CLOUD_LOCATION-unset}" "${GOOGLE_GENAI_USE_VERTEXAI-unset}" "$@"\n',
                 encoding="utf-8",
             )
             executable.chmod(0o700)
@@ -9973,7 +9973,7 @@ class ServerHelpersTest(unittest.TestCase):
                     if runner is RunnerKind.CODEX_CLI:
                         home.mkdir(mode=0o700)
                         (home / "config.toml").write_text(
-                            "[features]\ndaemon_auto_start = false\n",
+                            'model = "model"\n[features]\ndaemon_auto_start = false\n',
                             encoding="utf-8",
                         )
                         (home / "config.toml").chmod(0o600)
@@ -10022,10 +10022,13 @@ class ServerHelpersTest(unittest.TestCase):
                     )
                     received = lines[3 + len(secret_keys) :]
                     self.assertEqual(
-                        received[:2],
-                        ["--no-daemon", "argument with spaces"]
+                        received,
+                        [
+                            "--no-daemon", "-c", 'model="model"',
+                            "-c", 'model_reasoning_effort="low"', "argument with spaces",
+                        ]
                         if runner is RunnerKind.CODEX_CLI
-                        else ["argument with spaces", ""],
+                        else ["argument with spaces"],
                     )
                     self.assertNotIn("account", wrapper.read_text(encoding="utf-8"))
 
@@ -12336,13 +12339,18 @@ google_accounts:
                     )
 
                     def direct_guard(home, _runner):
-                        return f"{runner} _guard-codex-daemon-free {home} {runner} || exit 76"
+                        return (
+                            f'{runner} _guard-codex-daemon-free {home} {runner} '
+                            '--model-policy-pins -- "$@" || exit 76'
+                        )
 
                     def fault(phase):
                         if phase == point:
                             for home in homes.values():
-                                self.assertIn(direct_guard(home, runner).encode(),
-                                              (home / "codex").read_bytes().splitlines())
+                                expected_guard = "\n".join(
+                                    server_module._codex_policy_wrapper_lines(direct_guard(home, runner))
+                                ).encode()
+                                self.assertIn(expected_guard, (home / "codex").read_bytes())
                             stderr = io.StringIO()
                             with (
                                 contextlib.redirect_stderr(stderr),
@@ -12371,9 +12379,15 @@ google_accounts:
                         patch.object(server_module, "_fleet_q_cache_archive_access", side_effect=lambda: contextlib.nullcontext(access)),
                         patch.object(server_module, "_fleet_attested_codex_cache", side_effect=lambda *a, **k: contextlib.nullcontext(frozenset({"skills/.system"}))),
                         patch.object(server_module, "_canonical_codex_wrapper_path", return_value=runner),
-                        patch.object(server_module, "_fleet_codex_common_wrapper",
-                                     side_effect=lambda agent, old, target: old + direct_guard(agent.home, target).encode() + b"\n"),
+                        patch.object(
+                            server_module,
+                            "_fleet_codex_common_wrapper",
+                            side_effect=lambda agent, old, target: old + "\n".join(
+                                server_module._codex_policy_wrapper_lines(direct_guard(agent.home, target))
+                            ).encode() + b"\n",
+                        ),
                         patch.object(server_module, "_fleet_codex_daemon_guard_command", side_effect=direct_guard),
+                        patch.object(server_module, "_fleet_tmux_state", return_value="stopped"),
                         patch.object(server_module, "_native_codex_cli_path_from_wrapper", return_value=runner),
                         patch.object(server_module, "_attested_native_codex_payload_path", return_value=runner),
                         patch("the_hive.maintenance_reference_scan.inspect_remotely",
@@ -15523,7 +15537,9 @@ google_accounts:
                 True,
             )
             agent.home.mkdir(mode=0o700)
-            write_codex_no_daemon_config_for_test(agent.home)
+            config = agent.home / "config.toml"
+            config.write_text('model = "local-model"\n[features]\ndaemon_auto_start = false\n')
+            config.chmod(0o600)
             wrapper = root / "wrapper"
             wrapper.write_text(
                 server_module.fleet_wrapper_text(agent, runner), encoding="utf-8"
@@ -24236,6 +24252,30 @@ google_accounts:
                     ),
                     target,
                 )
+            current_guard = server_module._fleet_codex_daemon_guard_command(
+                descriptor.home, target
+            )
+            wrapper.write_text(expected.replace(
+                "\n".join(server_module._codex_policy_wrapper_lines(current_guard)),
+                server_module._fleet_codex_daemon_guard_command(
+                    descriptor.home, target, emit_pins=False, exception_codes=False
+                ),
+                1,
+            ))
+            with self.subTest("wrapper previously forwarded arguments without model pins"):
+                self.assertEqual(
+                    server_module._managed_codex_configured_binary(
+                        descriptor.agent_id, descriptor.home, wrapper, wrapper.lstat(),
+                        fleet_descriptor=descriptor,
+                    ),
+                    target,
+                )
+                self.assertEqual(
+                    server_module._fleet_codex_common_wrapper(
+                        descriptor, wrapper.read_bytes(), target
+                    ),
+                    expected.encode(),
+                )
             wrapper.write_text(expected.replace(' --no-daemon "$@"', ' "$@"'))
             with self.assertRaisesRegex(AgentError, "managed_codex_runner_metadata_invalid"):
                 server_module._managed_codex_configured_binary(
@@ -24265,6 +24305,19 @@ google_accounts:
             self.assertEqual(server_module.main_cli(request), 76)
             write_codex_no_daemon_config_for_test(home)
             self.assertEqual(server_module.main_cli(request), 0)
+            self.assertEqual(
+                server_module.main_cli([*request, "--", "--model", "gpt-6.2-sol"]), 0
+            )
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(server_module.main_cli([
+                    *request, "--model-policy-pins", "--", "--model", "gpt-6.2-sol",
+                ]), 0)
+            self.assertEqual(output.getvalue(), 'model_reasoning_effort="low"\n')
+            self.assertEqual(
+                server_module.main_cli([*request, "--", "--model", "gpt-6.2-terra"]), 76
+            )
+            self.assertEqual(server_module.main_cli([*request, "--model"]), 64)
             (home / "skills").mkdir(mode=0o700)
             (home / "skills/.system").mkdir(mode=0o755)
             self.assertEqual(server_module.main_cli(request), 76)
