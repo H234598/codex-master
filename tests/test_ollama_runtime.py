@@ -540,7 +540,7 @@ def test_helper_launch_does_not_import_code_from_configured_module_path(
     assert isinstance(request, ollama_runtime.OllamaStartRequest)
 
     subprocess.run(
-        request.argv[10:],
+        request.argv[-6:],
         cwd=tmp_path,
         env=request.launcher_environment,
         stdin=subprocess.DEVNULL,
@@ -562,7 +562,7 @@ def test_isolated_helper_executes_pinned_elf_from_sealed_memfd(tmp_path: Path) -
     assert isinstance(request, ollama_runtime.OllamaStartRequest)
 
     process = subprocess.Popen(
-        request.argv[10:],
+        request.argv[-6:],
         env=request.launcher_environment,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
