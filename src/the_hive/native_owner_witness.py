@@ -28,8 +28,41 @@ _RECORD = struct.Struct("=iII")
 _FD_BYTES = array.array("i").itemsize
 _CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(4 * _FD_BYTES)
 _DEADLINE_SECONDS = 5.0
-WORKER_PUBLICATION_BYTES = 65_536
+WORKER_PUBLICATION_BYTES = 1024 * 1024
+WORKER_PUBLICATION_REPLY_BYTES = 4096
 WORKER_PUBLICATION_SECONDS = 45
+_WORKER_PUBLICATION_CHUNK = 64 * 1024
+
+
+def send_worker_publication_request(
+    channel: socket.socket, pidfd: int, payload: bytes, deadline_ns: int,
+) -> None:
+    from the_hive.dynamic_teamlead_gateway_socket import _send
+
+    if type(payload) is not bytes or not 1 <= len(payload) <= WORKER_PUBLICATION_BYTES:
+        raise NativeBindingError("native_worker_order_publication_invalid")
+    _send(channel, pidfd, len(payload).to_bytes(4, "big"), deadline_ns)
+    for offset in range(0, len(payload), _WORKER_PUBLICATION_CHUNK):
+        _send(channel, pidfd, b"+" + payload[offset:offset + _WORKER_PUBLICATION_CHUNK], deadline_ns)
+
+
+def receive_worker_publication_request(
+    channel: socket.socket, credentials: tuple[int, int, int], pidfd: int, deadline_ns: int,
+) -> bytes:
+    from the_hive.dynamic_teamlead_gateway_socket import _receive_peer_packet
+
+    header = _receive_peer_packet(channel, credentials, pidfd, deadline_ns, limit=4)
+    length = int.from_bytes(header, "big")
+    if len(header) != 4 or not 1 <= length <= WORKER_PUBLICATION_BYTES:
+        raise NativeBindingError("native_worker_order_publication_invalid")
+    parts = bytearray()
+    while len(parts) < length:
+        count = min(length - len(parts), _WORKER_PUBLICATION_CHUNK)
+        frame = _receive_peer_packet(channel, credentials, pidfd, deadline_ns, limit=count + 1)
+        if len(frame) != count + 1 or not frame.startswith(b"+"):
+            raise NativeBindingError("native_worker_order_publication_invalid")
+        parts.extend(frame[1:])
+    return bytes(parts)
 
 
 @dataclass(frozen=True)
@@ -1011,7 +1044,7 @@ class NativeRegistrationChannelFactory:
             return _request_registration_channel(self._control, self._supervisor)
 
     def publish_worker_order(self, payload: bytes) -> bytes:
-        from the_hive.dynamic_teamlead_gateway_socket import _receive_peer_packet, _send
+        from the_hive.dynamic_teamlead_gateway_socket import _receive_peer_packet
 
         if type(payload) is not bytes or not 1 <= len(payload) <= WORKER_PUBLICATION_BYTES:
             raise NativeBindingError("native_worker_order_publication_invalid")
@@ -1034,10 +1067,10 @@ class NativeRegistrationChannelFactory:
                 channel.setblocking(False)
                 deadline_ns = time.monotonic_ns() + WORKER_PUBLICATION_SECONDS * 10**9
                 peer = self._supervisor
-                _send(channel, peer.pidfd, payload, deadline_ns)
+                send_worker_publication_request(channel, peer.pidfd, payload, deadline_ns)
                 return _receive_peer_packet(
                     channel, (peer.pid, peer.uid, peer.gid), peer.pidfd,
-                    deadline_ns, limit=WORKER_PUBLICATION_BYTES,
+                    deadline_ns, limit=WORKER_PUBLICATION_REPLY_BYTES,
                 )
         finally:
             for descriptor in received:

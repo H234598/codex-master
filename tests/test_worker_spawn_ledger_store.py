@@ -107,8 +107,8 @@ def test_worker_observer_rejects_a_mismatched_registered_account(tmp_path, monke
         )
 
 
-@pytest.mark.parametrize("authorized", (False, True))
-def test_host_worker_publication_waits_for_current_queen(tmp_path, monkeypatch, authorized):
+@pytest.mark.parametrize("outcome", ("revoked", "ready", "premature_reply"))
+def test_host_worker_publication_waits_for_current_queen(tmp_path, monkeypatch, outcome):
     from the_hive import native_worker_project_owner as owner
     from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
 
@@ -123,17 +123,20 @@ def test_host_worker_publication_waits_for_current_queen(tmp_path, monkeypatch, 
         assert scope["extra_groups"] == (gid, gid + 1)
         child_fd, = scope["pass_fds"]
         assert str(child_fd) in argv
-        code = (
+        read_request = (
             "import json,socket,sys; s=socket.socket(fileno=int(sys.argv[1])); "
-            "assert json.loads(s.recv(256))==['queen-codex-master','codex-master',{'request_id':'example'}]; "
-            "s.sendall(b'QC'); assert s.recv(3)==b'OK'; "
-            "s.sendall(b'{\"status\":\"ready\"}'); assert s.recv(3)==b'OK'"
+            "size=int.from_bytes(s.recv(4),'big'); frame=s.recv(size+1); "
+            "assert len(frame)==size+1 and frame.startswith(b'+'); "
+            "assert json.loads(frame[1:])==['queen-codex-master','codex-master',{'request_id':'example'}]; "
         )
+        authorize = "" if outcome == "premature_reply" else "s.sendall(b'QC'); assert s.recv(3)==b'OK'; "
+        reply = "s.sendall(b'{\"status\":\"ready\"}'); assert s.recv(3)==b'OK'"
+        code = read_request + authorize + reply
         return actual_popen([executable, "-c", code, str(child_fd)], pass_fds=(child_fd,))
 
     def require_current():
         authorizations.append(True)
-        if not authorized:
+        if outcome == "revoked":
             raise WorkerProjectHandoffError("fixture_queen_authorization_revoked")
 
     _mock_worker_observer(monkeypatch, owner, uid=uid, gid=gid, home=tmp_path)
@@ -149,12 +152,13 @@ def test_host_worker_publication_waits_for_current_queen(tmp_path, monkeypatch, 
             image=tmp_path, uid=uid, gid=gid, home=str(tmp_path), user="operator",
         )
 
-    if authorized:
+    if outcome == "ready":
         assert publish() == b'{"status":"ready"}'
     else:
-        with pytest.raises(WorkerProjectHandoffError, match="fixture_queen_authorization_revoked"):
+        expected = "fixture_queen_authorization_revoked" if outcome == "revoked" else "worker_order_publication_invalid"
+        with pytest.raises(WorkerProjectHandoffError, match=expected):
             publish()
-    assert authorizations == [True]
+    assert authorizations == ([] if outcome == "premature_reply" else [True])
 
 
 @pytest.mark.parametrize("outcome", ("restore", "replay", "changed_plan"))

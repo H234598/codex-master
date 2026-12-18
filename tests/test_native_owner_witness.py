@@ -533,6 +533,7 @@ def test_worker_order_publication_uses_supervisor_owned_channel(authorized):
         factory._control, factory._supervisor = child, supervisor
         factory._lock = threading.Lock()
         channels = []
+        payload = b'{"task":"' + b"x" * 75_000 + b'"}'
 
         def prepare(channel):
             channels.append(channel)
@@ -545,16 +546,19 @@ def test_worker_order_publication_uses_supervisor_owned_channel(authorized):
             if authorized:
                 with channels[0] as channel:
                     channel.settimeout(2)
-                    assert channel.recv(128) == b'{"repo_id":"codex-master"}'
+                    assert witness.receive_worker_publication_request(
+                        channel, (supervisor.pid, supervisor.uid, supervisor.gid),
+                        supervisor.pidfd, time.monotonic_ns() + 2_000_000_000,
+                    ) == payload
                     channel.sendall(b'{"status":"ready"}')
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             answer = pool.submit(respond)
             if authorized:
-                assert factory.publish_worker_order(b'{"repo_id":"codex-master"}') == b'{"status":"ready"}'
+                assert factory.publish_worker_order(payload) == b'{"status":"ready"}'
             else:
                 with pytest.raises(witness.NativeBindingError, match="native_worker_order_publication_unavailable"):
-                    factory.publish_worker_order(b'{"repo_id":"codex-master"}')
+                    factory.publish_worker_order(payload)
             answer.result(timeout=3)
         assert channels[0].fileno() == -1
 

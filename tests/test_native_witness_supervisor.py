@@ -15,7 +15,7 @@ from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeWitnessProcess,
     _HOME_OBSERVATION, _read_control, _request_registration_channel, _write_control,
-    open_registration_control_pair,
+    open_registration_control_pair, send_worker_publication_request,
 )
 
 
@@ -66,7 +66,9 @@ def test_worker_order_publisher_rechecks_the_live_queen_before_commit(monkeypatc
             projects, authorize=lambda _: None, serve=lambda _: None, publish=publish,
         )
         assert supervisor._accept_worker_order_publication(owner, root)
-        client.sendall(b'{"repo_id":"codex-master"}')
+        send_worker_publication_request(
+            client, pidfd, b'{"repo_id":"codex-master"}', time.monotonic_ns() + 2_000_000_000,
+        )
         reply = client.recv(256)
         assert published == ([] if revoked else [b'{"repo_id":"codex-master"}'])
         assert reply == (

@@ -37,7 +37,8 @@ from the_hive.fleet_worker_project_handoff import (
     lease_project_peer_fd, send_worker_permission_bytes,
 )
 from the_hive.native_owner_witness import (
-    WORKER_PUBLICATION_BYTES, WORKER_PUBLICATION_SECONDS, _hold_socket_peer_pidfd, _live_identity,
+    WORKER_PUBLICATION_BYTES, WORKER_PUBLICATION_REPLY_BYTES, WORKER_PUBLICATION_SECONDS,
+    _hold_socket_peer_pidfd, _live_identity, receive_worker_publication_request, send_worker_publication_request,
 )
 from the_hive.native_mcp_child_launcher import _stop_worker
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
@@ -245,15 +246,16 @@ def serve_worker_order_publication() -> int:
         raise WorkerProjectHandoffError("worker_order_publication_unverified")
     with socket.socket(fileno=int(sys.argv[1])) as channel:
         channel.settimeout(WORKER_PUBLICATION_SECONDS)
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         root_peer = _CREDENTIALS.unpack(
             channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size),
         )
         if root_peer[0] <= 0 or root_peer[1:] != (0, 0):
             raise WorkerProjectHandoffError("worker_order_publication_unverified")
         try:
-            request = channel.recv(WORKER_PUBLICATION_BYTES + 1)
-            if len(request) > WORKER_PUBLICATION_BYTES:
-                raise AgentError("native_worker_order_publication_invalid")
+            with _hold_socket_peer_pidfd(channel) as pidfd:
+                deadline_ns = monotonic_ns() + WORKER_PUBLICATION_SECONDS * 10**9
+                request = receive_worker_publication_request(channel, root_peer, pidfd, deadline_ns)
             queen, repo, args = json.loads(request)
             if type(queen) is not str or type(repo) is not str or type(args) is not dict:
                 raise AgentError("native_worker_order_publication_invalid")
@@ -287,7 +289,7 @@ def publish_operator_worker_order(
         args = json.loads(payload)
         if type(args) is not dict:
             raise ValueError
-        request = json.dumps([queen_id, repository_id, args], separators=(",", ":"), ensure_ascii=True).encode()
+        request = json.dumps([queen_id, repository_id, args], separators=(",", ":"), ensure_ascii=False).encode()
     except (ValueError, RecursionError):
         raise WorkerProjectHandoffError("worker_order_publication_invalid") from None
     if len(request) > WORKER_PUBLICATION_BYTES or monotonic_ns() >= deadline_ns:
@@ -297,6 +299,7 @@ def publish_operator_worker_order(
         held.enter_context(native)
         held.enter_context(operator)
         native.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        operator.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         native.setblocking(False)
         child = run_worker_host_mount_operation(partial(
             subprocess.Popen,
@@ -308,14 +311,16 @@ def publish_operator_worker_order(
         operator.close()
         pidfd = os.pidfd_open(child.pid)
         held.callback(os.close, pidfd)
-        _send(native, pidfd, request, deadline_ns)
+        send_worker_publication_request(native, pidfd, request, deadline_ns)
         credentials = (child.pid, uid, gid)
-        result = _receive_peer_packet(native, credentials, pidfd, deadline_ns, limit=WORKER_PUBLICATION_BYTES)
-        if result == b"QC":
+        result = _receive_peer_packet(native, credentials, pidfd, deadline_ns, limit=WORKER_PUBLICATION_REPLY_BYTES)
+        authorized = result == b"QC"
+        if authorized:
             require_current()
             _send(native, pidfd, b"OK", deadline_ns)
-            result = _receive_peer_packet(native, credentials, pidfd, deadline_ns, limit=WORKER_PUBLICATION_BYTES)
-        if type(json.loads(result)) is not dict:
+            result = _receive_peer_packet(native, credentials, pidfd, deadline_ns, limit=WORKER_PUBLICATION_REPLY_BYTES)
+        response = json.loads(result)
+        if type(response) is not dict or (response.get("status") == "ready" and not authorized):
             raise WorkerProjectHandoffError("worker_order_publication_invalid")
         _send(native, pidfd, b"OK", deadline_ns)
         return result

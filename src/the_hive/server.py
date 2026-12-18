@@ -49305,7 +49305,7 @@ def _prepare_pool_worker_order(args: Mapping[str, Any]) -> dict[str, Any]:
         owner = current_native_owner()
         if owner.registrar is None:
             raise NativeBindingError("native_worker_order_publication_unavailable")
-        payload = json.dumps(args, separators=(",", ":"), ensure_ascii=True).encode()
+        payload = json.dumps(args, separators=(",", ":"), ensure_ascii=False).encode()
         result = json.loads(owner.registrar.publish_worker_order(payload))
     except (NativeBindingError, OSError, RuntimeError, ValueError) as exc:
         raise AgentError("native_start_project_owner_unavailable") from exc

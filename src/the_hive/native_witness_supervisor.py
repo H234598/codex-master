@@ -16,7 +16,7 @@ import time
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeMcpRequester, NativeWitnessProcess,
-    NativeWitnessRegistry, WORKER_PUBLICATION_BYTES, WORKER_PUBLICATION_SECONDS,
+    NativeWitnessRegistry, WORKER_PUBLICATION_SECONDS, receive_worker_publication_request,
     _PinQuery, _VERIFY_NONCE_SIZE,
     _live_identity, offer_registration_channel, pin_native_mcp_requester,
     register_transferred_g5_launch, verify_registered_executable,
@@ -199,7 +199,7 @@ class NativeWitnessSupervisor:
             held.pop_all()
 
     def _accept_worker_order_publication(self, owner: _Owner, channel: socket.socket) -> bool:
-        from the_hive.dynamic_teamlead_gateway_socket import _receive_peer_packet, _send
+        from the_hive.dynamic_teamlead_gateway_socket import _send
         from the_hive.queen_role import observe_supervised_queen
 
         ingress = self._worker_projects
@@ -233,7 +233,7 @@ class NativeWitnessSupervisor:
             def serve_once() -> None:
                 with lifetime, channel:
                     try:
-                        args = _receive_peer_packet(channel, record, pidfd, deadline_ns, limit=WORKER_PUBLICATION_BYTES)
+                        args = receive_worker_publication_request(channel, record, pidfd, deadline_ns)
                         require_current()
                         reply = publish(args, binding.principal_id, binding.repository_id, require_current, deadline_ns)
                     except (OSError, ValueError, RuntimeError):
