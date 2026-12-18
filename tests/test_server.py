@@ -47827,6 +47827,23 @@ def _recording_lock(events: list[str], name: str) -> Iterator[None]:
         events.append(f"{name}-exit")
 
 
+@contextlib.contextmanager
+def _native_registry_lifecycle_owner(root: Path) -> Iterator[None]:
+    from lifecycle_owner_fixture import create_owner_fixture
+
+    owner = create_owner_fixture(root)
+    try:
+        with (
+            owner.bindings(),
+            patch.object(
+                server_module, "_worktree_lifecycle_store", return_value=owner.store
+            ),
+        ):
+            yield
+    finally:
+        owner.close()
+
+
 class NativeAgentRegistryTest(unittest.TestCase):
     def test_lifecycle_claim_requires_a_valid_empty_native_snapshot(self) -> None:
         events: list[str] = []
@@ -48223,6 +48240,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48353,6 +48371,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48753,6 +48772,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48973,6 +48993,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", root),
                 patch("the_hive.server.LOCK_DIR", root / "locks"),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -49008,7 +49029,9 @@ class NativeAgentRegistryTest(unittest.TestCase):
                     server_module.MAX_NATIVE_AGENT_RESERVATIONS + 5,
                 )
                 self.assertEqual(
-                    server_module._fresh_native_reservation_count(now=1_000.0),
+                    server_module._fresh_native_reservation_count(
+                        now=1_000.0, managed_ids=frozenset()
+                    ),
                     server_module.MAX_NATIVE_AGENT_RESERVATIONS + 5,
                 )
 
@@ -49147,6 +49170,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
             rid = "019fc541-a1e2-7a63-a4bf-b307fcb78457"
             rid2 = "019fc541-a1e2-7a63-a4bf-b307fcb78458"
             with (
+                _native_registry_lifecycle_owner(Path(tmpdir)),
                 patch("the_hive.server.STATE_ROOT", root),
                 patch("the_hive.server.LOCK_DIR", root / "locks"),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
