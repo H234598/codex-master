@@ -11,6 +11,7 @@ import select
 import socket
 from time import monotonic_ns
 from typing import TYPE_CHECKING, NoReturn
+from uuid import UUID
 
 if TYPE_CHECKING:
     import dbus
@@ -24,6 +25,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     _MODEL_REQUEST,
     _REGULAR_REQUEST_BUDGET_NS,
     _STARTED,
+    _STARTED_WITH_THREAD,
     _UNAVAILABLE,
     _peer_lease,
     _receive,
@@ -33,6 +35,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
 )
 from the_hive.dynamic_teamlead_root_ipc import (
     RegularModelChallenge,
+    confirmed_thread_id,
     lease_system_bus_start_control,
     request_regular_teamlead_start,
 )
@@ -225,10 +228,18 @@ def _serve_regular_start(
             )
         except (dbus.DBusException, ValueError, OSError, NativeBindingError):
             reply = None
-        started = reply == {
+        response = _UNAVAILABLE
+        if reply == {
             "schema_version": 2, "status": "started", "reason_code": "none",
-        }
-        _send(channel, pidfd, _STARTED if started else _UNAVAILABLE, deadline_ns)
+        }:
+            response = _STARTED
+        elif authorization.include_thread_id and type(reply) is dict:
+            thread_id = reply.get("thread_id")
+            if confirmed_thread_id(thread_id) and reply == {
+                "schema_version": 3, "status": "started", "reason_code": "none", "thread_id": thread_id,
+            }:
+                response = _STARTED_WITH_THREAD + UUID(thread_id).bytes
+        _send(channel, pidfd, response, deadline_ns)
         if _receive(channel, authorization.worker, pidfd, deadline_ns) != _ACKNOWLEDGED:
             _fail()
 

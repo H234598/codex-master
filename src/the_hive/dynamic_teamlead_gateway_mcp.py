@@ -212,6 +212,7 @@ def _connect_gateway(runtime: int, endpoint: socket.socket, deadline_ns: int) ->
 def _send_regular_authorization(
     endpoint: socket.socket, deadline_ns: int, *, resume_thread_id: str | None = None,
     review_assignment_id: str | None = None,
+    include_thread_id: bool = False,
 ) -> str:
     registrar = current_native_owner().registrar
     if registrar is None:
@@ -224,6 +225,7 @@ def _send_regular_authorization(
             endpoint, authorization, descriptor, deadline_ns=deadline_ns,
             resume_thread_id=resume_thread_id,
             review_assignment_id=review_assignment_id,
+            include_thread_id=include_thread_id,
         )
         return authorization.request_id
 
@@ -248,6 +250,7 @@ def _prepare_regular_model(
 @contextmanager
 def lease_installed_gateway_start_control(
     *, resume_thread_id: str | None = None, review_assignment_id: str | None = None,
+    include_thread_id: bool = False,
 ) -> Iterator[
     SystemBusDynamicTeamleadStartControl | None
 ]:
@@ -260,7 +263,7 @@ def lease_installed_gateway_start_control(
             binding = _read_client_binding(runtime)
             _require_current_mcp(binding)
             if (
-                (resume_thread_id is not None or review_assignment_id is not None)
+                (resume_thread_id is not None or review_assignment_id is not None or include_thread_id)
                 and type(binding) is not RegularGatewayMCPBinding
             ):
                 raise GatewaySocketError("gateway_client_binding_invalid")
@@ -278,6 +281,7 @@ def lease_installed_gateway_start_control(
                 send_authorization = partial(
                     _send_regular_authorization, endpoint, resume_thread_id=resume_thread_id,
                     review_assignment_id=review_assignment_id,
+                    include_thread_id=include_thread_id,
                 )
                 prepare_regular = partial(
                     _prepare_regular_model, resuming=resume_thread_id is not None,
@@ -294,6 +298,7 @@ def lease_installed_gateway_start_control(
                     endpoint, binding.gateway, deadline_ns=deadline_ns,
                     prepare=prepare, send_authorization=send_authorization,
                     prepare_regular=prepare_regular,
+                    include_thread_id=include_thread_id,
                 )
             )
         except (OSError, ValueError):
