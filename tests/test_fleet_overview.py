@@ -24,6 +24,7 @@ from the_hive.fleet_registry import (
     AuthKind,
     FleetAccount,
     FleetAccountV2,
+    FleetRuntimePrincipalV2,
     FleetSeries,
     FleetSeriesMember,
     FleetSeriesV2,
@@ -602,6 +603,36 @@ def test_v2_overview_groups_g_members_and_filters_inactive_context() -> None:
         ("c", 1, 1),
         ("g", 1, 2),
     ]
+
+
+def test_series_free_v2_overview_reports_pool_counts_without_principal_identifiers() -> None:
+    snapshot = v2_snapshot()
+    principal = FleetRuntimePrincipalV2(
+        "private-runtime-principal", "codex-account", "private-profile",
+        "private-binding", "teamleiterin", "persistent", Provider.OPENAI_CHATGPT,
+        RunnerKind.CODEX_CLI, "gpt-6.2-sol", "low", True,
+    )
+    snapshot = replace(
+        snapshot, series=(),
+        accounts=(*snapshot.accounts[:-1], replace(snapshot.accounts[-1], enabled=False)),
+        runtime_principals=(principal, replace(principal, principal_id="disabled-principal", enabled=False)),
+    )
+    overview = build_fleet_overview(snapshot, build_inventory(snapshot, POOL), created_at=CREATED)
+    overview = enrich_fleet_overview_usage(
+        overview, UsageSnapshot((), "unavailable", True, ("usage_unavailable",))
+    )
+    document = fleet_overview_document(overview)
+    assert document["pool"] == {
+        "accounts": 3,
+        "enabled_accounts": 2,
+        "runtime_principals": 2,
+        "enabled_runtime_principals": 1,
+    }
+    assert document["agents"] == document["series"] == []
+    assert "private-" not in render_fleet_overview(overview, format="json")
+    assert "enabled_accounts=2/3" in render_fleet_overview(overview, format="compact")
+    assert "## Pool" in render_fleet_overview(overview, format="markdown")
+    assert "## Series" not in render_fleet_overview(overview, format="markdown")
 
 
 def test_overview_v1_uses_inventory_account_and_default_context() -> None:

@@ -1066,6 +1066,29 @@ test("malformed overview stays unavailable and preserves status state", () => {
   assert.deepEqual(applet._statusLastGood, statusPayload);
 });
 
+test("overview displays enabled accounts for a series-free pool", () => {
+  const fixture = loadApplet();
+  const applet = fixture.main({ uuid: "the-hive@H234598" }, "top", 24, 1);
+  const pool = {
+    accounts: 3,
+    enabled_accounts: 2,
+    runtime_principals: 2,
+    enabled_runtime_principals: 1,
+  };
+  const snapshot = sampleOverviewPayload({ pool, series: [], agents: [] });
+  queuePayloadProcess(fixture, snapshot);
+  applet._refreshOverview();
+  fixture.subprocesses[0].emitDone();
+  assert.equal(applet._overviewViewState, "ready");
+  assert.match(applet._overviewSummaryItem.label.text, /Pool: 2\/3 Konten aktiviert/);
+  assert.doesNotMatch(applet._overviewSummaryItem.label.text, /Serien/);
+  assert.equal(
+    applet._isValidOverviewPayload({ ...snapshot, pool: { ...pool, enabled_accounts: 4 } }),
+    false,
+  );
+  assert.equal(applet._isValidOverviewPayload(sampleOverviewPayload({ pool })), false);
+});
+
 test("overview accepts fresh, stale, and unavailable data with data-sparse rendering", () => {
   for (const [freshness, expectedText] of [
     ["fresh", "frisch"],
