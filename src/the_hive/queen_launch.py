@@ -104,7 +104,7 @@ def _queen_working_root_arguments(
         if trusted_project is None:
             raise QueenRuntimeError("queen_resume_working_root_unconfirmed")
         key = json.dumps(str(cwd), ensure_ascii=False)
-        arguments.extend(("-c", f'projects.{key}.trust_level="trusted"'))
+        arguments.extend(("-c", f'projects={{ {key} = {{ trust_level = "trusted" }} }}'))
     return arguments, trusted_project
 
 

@@ -260,13 +260,14 @@ def test_queen_home_publishes_common_policy_only_as_default(tmp_path, existing):
 def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_registered_root(
     tmp_path,
 ):
-    project = tmp_path / "Hive project" / "repo"
+    project = tmp_path / "Hive project.v2" / "repo"
     project.mkdir(parents=True)
     args, trusted_project = queen_launch._queen_working_root_arguments(
         project, project, trust=True
     )
     assert trusted_project == project
     assert args[:3] == ["--cd", str(project), "-c"]
+    assert args[3].split("=", 1)[0] == "projects"
     assert tomllib.loads(args[3]) == {
         "projects": {str(project): {"trust_level": "trusted"}}
     }
