@@ -80,7 +80,7 @@ _HISTORICAL_PRODUCER_IDENTITIES = (
     ),
 )
 _RETIRED_SPARK_SOURCE_POOL = "gpt-5.3-codex-spark"
-_AUTHORITY_POOL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+AUTHORITY_POOL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _MODEL_FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
@@ -1156,7 +1156,7 @@ def _pool_authority_v2(
             or account_id in {".", ".."}
             or _ACCOUNT_RE.fullmatch(account_id) is None
             or type(pool_id) is not str
-            or _AUTHORITY_POOL_RE.fullmatch(pool_id) is None
+            or AUTHORITY_POOL_ID_RE.fullmatch(pool_id) is None
             or type(provider) is not str
             or _PROVIDER_RE.fullmatch(provider) is None
             or type(minimum) is not str

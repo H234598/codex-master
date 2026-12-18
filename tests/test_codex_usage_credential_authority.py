@@ -810,10 +810,16 @@ def test_queen_access_uses_only_the_bound_profile_and_cleans_up_on_process_failu
         principal_id="queen-1", repository_id="repo", lease_id="lease", fence="fence",
         generation=1, profile_id="GPT1",
     )
-    qualification = _batch_entry("fleet-first", "GPT1", "fixture-queen-gpt1", False)
+    qualification = _batch_entry("5", "GPT1", "fixture-queen-gpt1", False)
     auth_file = home.codex_home / "auth.json"
     with closing(_open_authority(profiles_root, key_path)) as authority:
         binding = authority.attest("GPT1")
+        with pytest.raises(CredentialAuthorityError, match="invalid_credential_qualification"):
+            authority._qualify_openai_profile_batch((qualification,))
+        invalid_pool = _batch_entry("5/invalid", "GPT1", "fixture-queen-gpt1", False)
+        with pytest.raises(CredentialAuthorityError, match="invalid_credential_qualification"):
+            with owner.lease_access(home, authority, invalid_pool, binding.binding_id):
+                pytest.fail("unexpected credential lease")
         wrong_profile = _batch_entry("fleet-first", "GPT2", "fixture-queen-gpt1", False)
         with pytest.raises(QueenRuntimeError, match="queen_runtime_profile_mismatch"):
             with owner.lease_access(home, authority, wrong_profile, binding.binding_id):
