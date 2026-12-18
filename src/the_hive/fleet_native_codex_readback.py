@@ -146,11 +146,13 @@ class _NativeReadbackExchange:
         credentials: tuple[int, int, int],
         deadline_ns: int | None,
         cancelled: Event,
+        agent_pidfd: int | None = None,
     ) -> None:
         self._channel = channel
         self._credentials = credentials
         self._deadline_ns = deadline_ns
         self._cancelled = cancelled
+        self._agent_pidfd = agent_pidfd
         self._buffer = bytearray()
 
     def _remaining(self) -> int:
@@ -166,12 +168,14 @@ class _NativeReadbackExchange:
     def _wait(self, event: int) -> None:
         poller = select.poll()
         poller.register(self._channel, event)
+        if self._agent_pidfd is not None:
+            poller.register(self._agent_pidfd, select.POLLIN)
         while True:
-            ready = poller.poll(self._remaining())
+            ready = dict(poller.poll(self._remaining()))
             self._remaining()
             if ready:
-                flags = ready[0][1]
-                if not flags & event or flags & (select.POLLERR | select.POLLNVAL):
+                flags = ready.get(self._channel.fileno(), 0)
+                if self._agent_pidfd in ready or not flags & event or flags & (select.POLLERR | select.POLLNVAL):
                     _readback_error()
                 return
 
@@ -303,6 +307,8 @@ def _lease_exchange(
     credentials: tuple[int, int, int],
     deadline_ns: int | None,
     cancelled: Event,
+    *,
+    agent_pidfd: int | None = None,
 ) -> Iterator[_NativeReadbackExchange]:
     if (
         type(channel) is not socket.socket
@@ -323,7 +329,7 @@ def _lease_exchange(
         != _CREDENTIALS.pack(*credentials)
     ):
         _readback_error()
-    exchange = _NativeReadbackExchange(channel, credentials, deadline_ns, cancelled)
+    exchange = _NativeReadbackExchange(channel, credentials, deadline_ns, cancelled, agent_pidfd)
     previous = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
     previous_timeout = channel.gettimeout()
     try:
@@ -810,12 +816,13 @@ def _submit_managed_turn(
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
+    agent_pidfd: int | None = None,
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
     try:
         # Preserve peer credentials on bytes arriving between the submit and collect leases.
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled, agent_pidfd=agent_pidfd) as exchange:
             exchange._buffer.extend(thread.buffered)
             ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
             notifications: list[dict[str, object]] = []
@@ -854,7 +861,7 @@ def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_n
     )
 
 
-def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize):
+def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd=None):
     """Deliver one existing WorkPackage without accepting free-form instructions."""
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
@@ -863,13 +870,14 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
     task = "Übernimm dieses zugewiesene WorkPackage. Nutze submit_worker_order mit diesen Feldern: "
     task += order.encode().decode("utf-8")
     return _submit_managed_turn(
-        channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+        channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled,
+        authorize=authorize, agent_pidfd=agent_pidfd,
     )
 
 
-def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled):
+def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled, agent_pidfd=None):
     """Wait for this turn's terminal event while the broker still owns the channel."""
-    with _lease_exchange(channel, credentials, None, cancelled) as exchange:
+    with _lease_exchange(channel, credentials, None, cancelled, agent_pidfd=agent_pidfd) as exchange:
         exchange._buffer.extend(accepted.buffered)
         pending = iter(accepted.notifications)
         while True:

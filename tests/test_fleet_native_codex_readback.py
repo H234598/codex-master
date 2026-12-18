@@ -157,6 +157,35 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
         future.result(2)
 
 
+def test_native_teamlead_turn_releases_its_watcher_when_the_runner_exits(kernel_credentials):
+    import subprocess
+    import sys
+
+    from the_hive.fleet_native_codex_readback import wait_managed_worker_turn
+
+    channel, peer = socket.socketpair()
+    accepted = NativeCodexReviewTurn("teamlead-turn", (), b"")
+    cancelled = Event()
+    with channel, peer, ThreadPoolExecutor(1) as pool, subprocess.Popen(
+        [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
+        stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+    ) as process:
+        pidfd = os.pidfd_open(process.pid)
+        try:
+            waiting = pool.submit(
+                wait_managed_worker_turn, channel, kernel_credentials, "teamlead", accepted,
+                cancelled=cancelled, agent_pidfd=pidfd,
+            )
+            # Keep the fake App Server socket open across the runner's exit.
+            process.stdin.close()
+            assert process.wait(timeout=2) == 0
+            with pytest.raises(NativeCodexReadbackError):
+                waiting.result(timeout=2)
+        finally:
+            cancelled.set()
+            os.close(pidfd)
+
+
 def test_native_review_readback_bounds_a_silent_peer(kernel_credentials):
     channel, peer = socket.socketpair()
     with channel, peer, pytest.raises(NativeCodexReadbackError) as error:

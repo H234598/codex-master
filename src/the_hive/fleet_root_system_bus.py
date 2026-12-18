@@ -4405,10 +4405,12 @@ class _RootManagedPoolSessions:
             turn = submit_managed_teamlead_order(
                 session.stream, credentials, session.thread, delivery.order,
                 deadline_ns=delivery.deadline_ns, cancelled=self._cancel_reviews, authorize=authorize,
+                agent_pidfd=session.pidfd,
             )
             delivery.accepted.set_result(True)
             notifications, buffered = wait_managed_worker_turn(
                 session.stream, credentials, session.thread.thread_id, turn, cancelled=self._cancel_reviews,
+                agent_pidfd=session.pidfd,
             )
             session.thread = replace(session.thread, notifications=notifications, buffered=buffered)
         except Exception as error:

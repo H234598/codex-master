@@ -4512,6 +4512,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
     private_bus, monkeypatch, live_mcp_pidfd, challenge_mode, include_thread_id,
 ):
     from the_hive.dynamic_teamlead_root_ipc import request_regular_teamlead_start
+    from the_hive.queen_start_authorization import QueenWorkerDelivery
 
     if not os.getuid() or not os.getgid():
         pytest.skip("Gateway fixture uses an unprivileged peer")
@@ -4530,6 +4531,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
     gateway_fd = 321
     original_pidfd_check = system_bus._require_control2_pidfd
     received = []
+    deliveries = []
     gateway_live = Event()
     ready = Event()
     thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
@@ -4583,6 +4585,13 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
                 return False
         return system_bus._RegularPoolStarted(thread_id)
 
+    def deliver(proof, deadline, require_current):
+        require_current()
+        assert gateway_live.is_set() and deadline > monotonic_ns()
+        assert proof.worker_delivery is not None
+        deliveries.append(proof)
+        return True
+
     def request(sender, raw, *, destination=None):
         call = _control2_request(destination or broker._bus.get_unique_name())
         call.append(dbus.ByteArray(raw), signature="ay")
@@ -4601,6 +4610,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         GLib.idle_add(ready.set)
         future = pool.submit(
             broker.run_regular_starts, helper, consume, model_challenges=challenge_mode is not None,
+            deliver=deliver,
         )
         try:
             assert ready.wait(2)
@@ -4638,6 +4648,15 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             )
             assert len(visited) == (0 if challenge_mode is None else 1)
             assert request(gw, encode(proof)) == unavailable
+            assert received == [proof]
+            delivery = replace(
+                proof, request_id="e" * 32, include_thread_id=False,
+                worker_delivery=QueenWorkerDelivery("a" * 32, "tl-" + "f" * 32),
+            )
+            assert request(other, encode(delivery)) == unavailable
+            assert request(gw, encode(delivery)) == (2, "started", "none")
+            assert request(gw, encode(delivery)) == unavailable
+            assert deliveries == [delivery]
             assert received == [proof]
             revoked = replace(proof, repository_id="revoked", request_id="c" * 32)
             assert request(gw, encode(revoked)) == unavailable
@@ -5724,9 +5743,10 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
             assert source_id == teamlead and peer.pid == process.pid and requester_pidfd == pidfd
             calls.append("live binding checked")
 
-        def submit(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize):
+        def submit(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd):
             assert channel is stream and thread.thread_id == "existing-thread"
             assert credentials == (process.pid, _UID, _GID)
+            assert agent_pidfd == pidfd
             with authorize():
                 calls.append("submitted")
             return object()
