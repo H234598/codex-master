@@ -2784,8 +2784,13 @@ def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monk
         os.close(known_pidfd)
 
 
-@pytest.mark.parametrize("mode", ("authorized", "request_id", "foreign_sender", "oversize", "permissive", "no_passcred"))
+@pytest.mark.parametrize(
+    "mode", ("authorized", "deadline", "future_deadline", "expired", "request_id",
+             "foreign_sender", "oversize", "permissive", "no_passcred"),
+)
 def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypatch, mode):
+    from the_hive import fleet_worker_order_ingress as ingress
+
     root = system_bus
     sessions = root._RootManagedPoolSessions(reconciled_host())
     checked = []
@@ -2807,6 +2812,13 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
     order = root.TeamleadWorkerOrder(
         "worker-request" if mode == "request_id" else "1" * 32, "codex-master", "workpackage-one", 7,
     )
+    now = monotonic_ns()
+    maximum_deadline = now + 5_000_000_000
+    requested_deadline = {
+        "deadline": now + 2_500_000_000,
+        "future_deadline": now + 10_000_000_000,
+        "expired": now - 1,
+    }.get(mode)
     try:
         with tx, rx:
             if mode != "no_passcred":
@@ -2817,18 +2829,26 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
                     pass_fds=(tx.fileno(),), check=True,
                 )
             else:
-                tx.send(b"x" * 4097 if mode == "oversize" else order.encode())
-            lease = sessions.lease_worker_order(rx, principal, deadline_ns=monotonic_ns() + 1_000_000_000)
-            if mode == "authorized":
+                packet = order.encode()
+                if requested_deadline is not None:
+                    packet = ingress._DEADLINE_HEADER.pack(ingress._DEADLINE_MARKER, requested_deadline) + packet
+                if mode == "oversize":
+                    packet = b"x" * (ingress.WORKER_ORDER_PACKET_MAX_BYTES + 1)
+                tx.send(packet)
+            lease = sessions.lease_worker_order(rx, principal, deadline_ns=maximum_deadline)
+            if mode in {"authorized", "deadline", "future_deadline"}:
                 with lease as request:
                     assert request.order == order and request.peer.pid == os.getpid()
                     assert checked == [request.pidfd, request.pidfd]
                     assert not os.get_inheritable(request.pidfd)
+                    assert request.deadline_ns == min(requested_deadline or maximum_deadline, maximum_deadline)
             else:
                 with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
                     with lease:
                         pytest.fail("unverified Worker order admitted")
-                assert len(checked) == (0 if mode in {"permissive", "no_passcred"} else 2 if mode == "request_id" else 1)
+                assert len(checked) == (
+                    0 if mode in {"permissive", "no_passcred"} else 2 if mode in {"request_id", "expired"} else 1
+                )
             for fd in set(checked):
                 with pytest.raises(OSError, match="Bad file descriptor"):
                     os.fstat(fd)
@@ -2915,7 +2935,12 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
     principal = "tl-" + "7" * 32
     dispatched = []
     done = Event()
-    accepted_at = monotonic_ns()
+    reply_sent = Event()
+    rollback_done = Event()
+    permit_rollback_finish = Event()
+    client_started_at = monotonic_ns()
+    client_deadline = client_started_at + 900 * 10**9
+    accepted_at = client_started_at + 25 * 10**9
     send_result = root.send_worker_order_result
 
     @contextmanager
@@ -2932,17 +2957,24 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
         assert (peer.pidfs_device, peer.pidfs_inode) == root.pidfs_identity(pidfd)
         return "codex-master", "queen-codex-master"
 
-    def dispatch(request, deadline):
+    def finish_rollback():
+        assert reply_sent.is_set()
+        assert permit_rollback_finish.wait(2)
+        rollback_done.set()
+
+    def dispatch(request, deadline, rollback):
         assert request.owner is sessions and request.order == order
         assert request.runtime_teamlead_id == principal
-        assert deadline == accepted_at + 880 * 10**9
+        assert deadline == client_deadline - 10 * 10**9
         verify_origin(principal, request.peer, request.pidfd)
         dispatched.append(request.pidfd)
-        return {"status": "started", "reason": "dynamic_worker_started"}
+        rollback.callback(finish_rollback)
+        return {"status": "not_started", "reason": "dynamic_worker_not_started"}
 
     def reply(connection, pidfd, status, *, deadline_ns):
-        assert deadline_ns == accepted_at + 890 * 10**9
+        assert deadline_ns == client_deadline
         send_result(connection, pidfd, status, deadline_ns=deadline_ns)
+        reply_sent.set()
 
     monkeypatch.setattr(root, "WORKER_ORDER_SOCKET", path)
     monkeypatch.setattr(ingress, "WORKER_ORDER_SOCKET", path)
@@ -2956,16 +2988,22 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
     monkeypatch.setattr(sessions, "_identify_worker_order_teamlead", lambda *_args: principal)
     monkeypatch.setattr(sessions, "require_teamlead_origin", verify_origin)
     context = root.GLib.MainContext.default()
-    deadline = monotonic_ns() + 2_000_000_000
     try:
         with root.HomeBrokerControlService.lease_worker_order_ingress(broker, parent, group, sessions, dispatch):
             with ThreadPoolExecutor(max_workers=1) as client:
-                pending = client.submit(ingress.submit_worker_order, order, deadline_ns=deadline)
+                pending = client.submit(ingress.submit_worker_order, order, deadline_ns=client_deadline)
                 pending.add_done_callback(lambda _: done.set())
-                while not done.is_set() and monotonic_ns() < deadline:
-                    context.iteration(False)
-                    done.wait(0.005)
-                assert pending.result(timeout=1) == "started"
+                wait_deadline = monotonic_ns() + 2_000_000_000
+                try:
+                    while not done.is_set() and monotonic_ns() < wait_deadline:
+                        context.iteration(False)
+                        done.wait(0.005)
+                    assert done.is_set()
+                    assert pending.result(timeout=1) == "not_started"
+                    assert not rollback_done.is_set()
+                finally:
+                    permit_rollback_finish.set()
+        assert rollback_done.is_set()
         assert len(dispatched) == 1
         with pytest.raises(OSError, match="Bad file descriptor"):
             real_fstat(dispatched[0])
