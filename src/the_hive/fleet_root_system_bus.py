@@ -3861,6 +3861,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             teamlead_slot is None or type(teamlead_auth) is not _StagedV1CanaryAuth
             or type(teamlead_enrollment) is not ManagedTeamleadEnrollment
             or teamlead_enrollment.slot != teamlead_slot or teamlead_enrollment.account_id != selection.account_id
+            or teamlead_enrollment.usage_account_id != profile.metered_account_id
             or teamlead_auth.home != binding.home or teamlead_auth.mcs_pair != teamlead_slot.mcs_pair
             or teamlead_auth.profile.profile_id != profile.profile_id
             or teamlead_auth.account_sha256 != teamlead_enrollment.backend_account_sha256
@@ -7389,6 +7390,7 @@ class HomeBrokerControlService(dbus.service.Object):
         native_executable_mode: int,
         boot_id: str,
         worker_delivery_enabled: bool = False,
+        usage_account_aliases: dict[str, str] | None = None,
     ) -> None:
         def start(source, proof, worker_fd, deadline, require_current, activity, **options):
             return _start_managed_v1_pool_attempt(
@@ -7417,6 +7419,7 @@ class HomeBrokerControlService(dbus.service.Object):
             review_boot_id=boot_id,
             verify_review_input=verify_review_input,
             worker_delivery_enabled=worker_delivery_enabled,
+            usage_account_aliases=usage_account_aliases,
         )
 
     def run_regular_pool_starts(
@@ -7439,6 +7442,7 @@ class HomeBrokerControlService(dbus.service.Object):
         review_boot_id: str | None = None,
         verify_review_input: Callable[[PreparedRootReviewAssignment, AgentStartCodexSelection], None] | None = None,
         worker_delivery_enabled: bool = False,
+        usage_account_aliases: dict[str, str] | None = None,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
         if (
@@ -7459,12 +7463,14 @@ class HomeBrokerControlService(dbus.service.Object):
                 plans = rank_registered_teamleads(
                     snapshot, evidence, now=now, allow_gpt1_sol_probe=resume_model is None,
                     prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
+                    usage_account_aliases=usage_account_aliases,
                 )
                 evidenced = (
                     resume_model is None and candidate is not None
                     and candidate in rank_registered_teamleads(
                         snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
                         prefer_latest_sol=prefer_latest_sol,
+                        usage_account_aliases=usage_account_aliases,
                     )
                 )
                 return plans, evidenced
@@ -9849,8 +9855,9 @@ def _serve_installed_regular_v1(
             if not _matches_prepared_v1_pool_scope(selected, preparation.principal_id, profile):
                 enrollment = next((
                     entry for entry in preparation.teamlead_slots
-                    if (entry.account_id, entry.slot.principal_id, entry.slot.profile_id)
-                    == (selected.request.account_id, selected.request.agent_id, selected.profile_binding.profile_id)
+                    if (entry.account_id, entry.slot.principal_id, entry.slot.profile_id, entry.usage_account_id)
+                    == (selected.request.account_id, selected.request.agent_id,
+                        selected.profile_binding.profile_id, selected.profile_binding.metered_account_id)
                 ), None)
                 if enrollment is None:
                     yield None
@@ -10095,6 +10102,10 @@ def _serve_installed_regular_v1(
                 native_executable_mode=inputs["executable_mode"],
                 boot_id=boot,
                 worker_delivery_enabled=_WORKER_OPENAI_RELAY_PATHS <= pins.keys(),
+                usage_account_aliases={
+                    entry.slot.profile_id: entry.usage_account_id for entry in preparation.teamlead_slots
+                    if entry.slot.profile_id != entry.usage_account_id
+                },
             )
 
 

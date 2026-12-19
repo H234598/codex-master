@@ -78,6 +78,7 @@ class RegularV1Preparation:
             slots = tuple(
                 ManagedTeamleadEnrollment(
                     item["account_id"], ManagedTeamleadSlot(**item["slot"]), item["backend_account_sha256"],
+                    item["usage_account_id"],
                 )
                 for item in fields.pop("teamlead_slots", ())
             )

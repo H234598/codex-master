@@ -334,6 +334,7 @@ def _publish_prepared_teamlead_enrollment(
         "profile_id": evidence["profile_id"],
         "mcs_pair": evidence["mcs_pair"],
         "backend_account_sha256": evidence["backend_account_sha256"],
+        "usage_account_id": evidence["usage_account_id"],
         "plan_sha256": sha256(host._encoded(evidence)).hexdigest(),
     }
 
@@ -352,8 +353,12 @@ def _publish_prepared_teamlead_enrollment(
         selected_sha256 != evidence["selected_base_sha256"]
         or route["mcs_pair"] == authority["v1_stage"]["mcs_pair"]
         or route["backend_account_sha256"] == authority["v1_stage"]["account_sha256"]
-        or any(any(item[field] == route[field] for field in ("account_id", "profile_id", "mcs_pair", "backend_account_sha256"))
-               for item in routes.values())
+        or route["usage_account_id"] == "GPT1"
+        or any(
+            any(item[field] == route[field]
+                for field in ("account_id", "profile_id", "mcs_pair", "backend_account_sha256", "usage_account_id"))
+            for item in routes.values()
+        )
     ):
         raise stage._InstallStageError(error)
     parent = authority["state_source"]["objects"][0]

@@ -892,23 +892,27 @@ def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
         for principal, route in sorted(enrollments.items()):
             if (
                 type(route) is not dict
-                or set(route) != {"account_id", "profile_id", "mcs_pair", "plan_sha256", "backend_account_sha256"}
+                or set(route) != {
+                    "account_id", "profile_id", "mcs_pair", "plan_sha256", "backend_account_sha256", "usage_account_id",
+                }
                 or type(route["account_id"]) is not str or not route["account_id"]
                 or type(route["plan_sha256"]) is not str or re.fullmatch(r"[a-f0-9]{64}", route["plan_sha256"]) is None
             ):
                 raise _InstallStageError(_V1_STAGE_ERROR)
             slots.append(ManagedTeamleadEnrollment(
                 route["account_id"], ManagedTeamleadSlot(principal, route["profile_id"], route["mcs_pair"]),
-                route["backend_account_sha256"],
+                route["backend_account_sha256"], route["usage_account_id"],
             ))
         if (
             len({entry.account_id for entry in slots}) != len(slots)
             or len({entry.slot.profile_id for entry in slots}) != len(slots)
             or len({entry.slot.mcs_pair for entry in slots}) != len(slots)
             or len({entry.backend_account_sha256 for entry in slots}) != len(slots)
+            or len({entry.usage_account_id for entry in slots}) != len(slots)
             or any(
                 entry.slot.mcs_pair == authority["v1_stage"]["mcs_pair"]
                 or entry.backend_account_sha256 == authority["v1_stage"]["account_sha256"]
+                or entry.usage_account_id == "GPT1"
                 for entry in slots
             )
         ):

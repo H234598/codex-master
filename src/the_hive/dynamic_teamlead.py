@@ -233,18 +233,18 @@ def _usable_model_capability(capability: ModelInvocabilityV1) -> bool:
 
 
 def _latest_attested_sol(
-    principal: FleetRuntimePrincipalV2, evidence: UsageEvidenceV2, now: datetime,
+    principal: FleetRuntimePrincipalV2, evidence: UsageEvidenceV2, now: datetime, metered_account_id: str,
 ) -> str:
     model = principal.model
     for row in evidence.model_invocability.capabilities:
         if (
-            row.account_id != principal.profile_id or row.runner_id != "codex_cli"
+            row.account_id != metered_account_id or row.runner_id != "codex_cli"
             or not is_dynamic_teamlead_sol_model(row.model_id)
             or gpt_model_version(row.model_id) <= gpt_model_version(model)
         ):
             continue
         capability = find_model_invocability(
-            evidence, account_id=principal.profile_id, model_id=row.model_id,
+            evidence, account_id=metered_account_id, model_id=row.model_id,
             runner_id="codex_cli", now=now,
         )
         if capability is not None and _usable_model_capability(capability):
@@ -260,18 +260,22 @@ def rank_registered_teamleads(
     allow_gpt1_sol_probe: bool,
     prefer_latest_sol: bool = False,
     resume_model: tuple[str, str] | None = None,
+    usage_account_aliases: dict[str, str] | None = None,
 ) -> tuple[DynamicTeamleadPlan, ...]:
     """Rank existing Sol principals by comparable, fresh weekly account quota."""
     ranked: list[tuple[float, DynamicTeamleadPlan]] = []
+    aliases = {} if usage_account_aliases is None else usage_account_aliases
     for principal in snapshot.runtime_principals:
         if type(principal) is not FleetRuntimePrincipalV2 or not principal.enabled:
             continue
+        profile = ProfileBinding(principal.profile_id, principal.credential_binding_id, aliases.get(principal.profile_id))
+        account_id = profile.metered_account_id
         if resume_model is not None:
             principal_id, model = resume_model
             if principal.principal_id != principal_id:
                 continue
         elif prefer_latest_sol and principal.reasoning == "low":
-            model = _latest_attested_sol(principal, evidence, now)
+            model = _latest_attested_sol(principal, evidence, now, account_id)
         else:
             model = principal.model
         try:
@@ -281,15 +285,14 @@ def rank_registered_teamleads(
                     principal.principal_id, principal.account_id, snapshot.generation,
                     model, principal.reasoning,
                 ),
-                ProfileBinding(principal.profile_id, principal.credential_binding_id),
+                profile,
                 allow_sol_revision=prefer_latest_sol or resume_model is not None,
             )
         except DynamicTeamleadError:
             continue
-        profile_id = plan.profile_binding.profile_id
-        quota = current_account_quota(evidence, account_id=profile_id, now=now)
+        quota = current_account_quota(evidence, account_id=account_id, now=now)
         authorities = tuple(
-            item for item in evidence.pool_authorities if item.account_id == profile_id
+            item for item in evidence.pool_authorities if item.account_id == account_id
         )
         if quota is None or len(authorities) != 1:
             continue
@@ -309,13 +312,13 @@ def rank_registered_teamleads(
         ):
             continue
         capability = find_model_invocability(
-            evidence, account_id=profile_id, model_id=plan.request.model,
+            evidence, account_id=account_id, model_id=plan.request.model,
             runner_id="codex_cli", now=now,
         )
         if capability is None:
             if evidence.model_invocability.status not in {"unattested", "stale", "complete"}:
                 continue
-            if profile_id != "GPT1" or (resume_model is None and not allow_gpt1_sol_probe):
+            if profile.profile_id != "GPT1" or account_id != "GPT1" or (resume_model is None and not allow_gpt1_sol_probe):
                 continue
         elif not _usable_model_capability(capability):
             continue

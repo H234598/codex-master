@@ -460,11 +460,13 @@ class ManagedTeamleadEnrollment:
     account_id: str
     slot: ManagedTeamleadSlot
     backend_account_sha256: str
+    usage_account_id: str
 
     def __post_init__(self) -> None:
         if type(self.account_id) is not str or not self.account_id or type(self.slot) is not ManagedTeamleadSlot:
             _fail(ChpbValidationCode.INVALID_BINDING)
         _digest(self.backend_account_sha256, 64)
+        _string(self.usage_account_id, _PROFILE_ID_RE)
 
 
 def _fail(code: ChpbValidationCode):

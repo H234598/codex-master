@@ -116,6 +116,31 @@ def test_only_teamlead_installation_planning_can_offer_a_verified_masked_slot(tm
         os.close(parent)
 
 
+def test_teamlead_planning_skips_an_enrolled_slot_without_a_home(tmp_path, monkeypatch):
+    owner = fleet_v1_boot_owner
+    principal = "tl-00000000000000000000000000000333"
+    expected_collision = "c199,c460"
+    checked = []
+
+    def observe(unit):
+        checked.append(unit)
+        return "", "", "retired"
+
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", observe)
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = monotonic_ns() + 1_000_000_000
+        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline) == expected_collision
+        checked.clear()
+        alternative = owner._available_managed_runner_slot(
+            principal, parent, deadline_ns=deadline, excluded=frozenset({expected_collision}),
+        )
+        assert alternative and alternative != expected_collision
+        assert checked == [owner.root.agent_unit_name_for_mcs(alternative)]
+    finally:
+        os.close(parent)
+
+
 @pytest.mark.parametrize("drift", (None, "already_enabled", "credential_profile", "slot_unavailable"))
 def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, monkeypatch, drift):
     from test_dynamic_worker_coordinator import _coordinate_success
@@ -142,6 +167,7 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
     authority = SimpleNamespace(
         registry=registry, operator_owner=(1000, 1000), pid1_root=7, home_parent=8,
         read_selected_pool_base=lambda observed: base if observed == raw else pytest.fail("unexpected registry"),
+        teamlead_slots=(),
     )
     monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
@@ -176,7 +202,7 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
         assert set(plan) == {
             "release_sha256", "boot_id", "account_id", "profile_id", "principal_id", "model",
             "reasoning", "mcs_pair", "registry_generation", "registry_sha256", "selected_base_sha256",
-            "candidate_registry_sha256", "candidate_base_sha256", "backend_account_sha256",
+            "candidate_registry_sha256", "candidate_base_sha256", "backend_account_sha256", "usage_account_id",
         }
     else:
         error = "root_teamlead_pool_slot_unavailable" if drift == "slot_unavailable" else "root_teamlead_pool_scope_unverified"
@@ -187,7 +213,7 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
 
 
 @pytest.mark.parametrize("drift", (
-    None, "latest", "renewed", "unenrolled", "different_slot", "different_backend", "different_qualified_profile",
+    None, "latest", "renewed", "unenrolled", "different_slot", "different_backend", "different_qualified_profile", "changed_usage_alias",
 ))
 def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatch, drift):
     from dataclasses import asdict
@@ -213,7 +239,7 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
         principal_id, account.account_id, profile.profile_id, profile.binding_id, "teamleiterin", "persistent",
         account.provider, RunnerKind.CODEX_CLI, "gpt-6.2-sol", "low", True,
     )
-    enrollment = ManagedTeamleadEnrollment(account.account_id, slot, backend_sha)
+    enrollment = ManagedTeamleadEnrollment(account.account_id, slot, backend_sha, "metered-work")
     snapshot = FleetSnapshotV2(2, 20, (account,), (), (principal,))
     raw_registry = _canonical_bytes(snapshot)
     registry_path = state_root / "registry.json"
@@ -249,7 +275,8 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
     )
     monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
-    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda usage, name, uid: name)
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda *a:
+                        "another-meter" if drift == "changed_usage_alias" else enrollment.usage_account_id)
     monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {
         "backend_account_id": "different-backend" if drift == "different_backend" else "backend-id",
     })
@@ -297,7 +324,8 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
     model = "gpt-6.3-sol" if drift == "latest" else principal.model
     request = DynamicTeamleadRequest(principal_id, account.account_id, snapshot.generation, model, "low")
     plan = prepare_dynamic_teamlead(
-        snapshot, request, ProfileBinding(profile.profile_id, profile.binding_id), allow_sol_revision=True,
+        snapshot, request, ProfileBinding(profile.profile_id, profile.binding_id, enrollment.usage_account_id),
+        allow_sol_revision=True,
     )
 
     def reserve():
@@ -309,6 +337,7 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
         with reserve() as source:
             assert source._teamlead_slot == slot
             assert source._teamlead_auth == auth
+            assert source._profile.metered_account_id == "metered-work"
             assert source._runner_view.profile == profile_view
             assert source._binding.home == auth.home
             assert source._binding.codex_selection.model == model
@@ -336,7 +365,7 @@ def test_teamlead_auth_refresh_replaces_only_the_pinned_home_access(tmp_path, mo
     monkeypatch.setattr(owner, "_STATE_DIRECTORY_BACKING_ID", backing)
     monkeypatch.setattr(successor, "_V1_BACKING_OWNER", (backing, backing))
     slot = ManagedTeamleadSlot("tl-" + "c" * 32, "BW_Work", "c311,c634")
-    enrollment = ManagedTeamleadEnrollment("native-b", slot, "e" * 64)
+    enrollment = ManagedTeamleadEnrollment("native-b", slot, "e" * 64, "BW_Work")
     profile = owner.ProfileCredentialBinding(slot.profile_id, "hmac-sha256:" + "f" * 64)
     home = tmp_path / "home"
     home.mkdir(mode=0o700)

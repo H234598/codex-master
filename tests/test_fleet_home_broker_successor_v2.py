@@ -23,6 +23,7 @@ from the_hive.worker_spawn_ledger_store import _encode_state
 
 @pytest.mark.parametrize("interrupt", (
     None, "before_registry", "before_receipt", "foreign_inode", "slot_busy", "primary_backend",
+    "primary_usage_account",
 ))
 def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, monkeypatch, interrupt):
     from time import monotonic_ns
@@ -56,6 +57,7 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
         "release_sha256": release, "boot_id": boot, "account_id": "native-b", "profile_id": "BW_Work",
         "principal_id": principal, "mcs_pair": "c311,c634", "model": "gpt-6.2-sol", "reasoning": "low",
         "backend_account_sha256": ("f" if interrupt == "primary_backend" else "e") * 64,
+        "usage_account_id": "GPT1" if interrupt == "primary_usage_account" else "metered-work",
         "registry_generation": 20,
         "registry_sha256": sha256(before_registry).hexdigest(),
         "candidate_registry_sha256": sha256(after_registry).hexdigest(),
@@ -168,7 +170,7 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
             )
             return successor._read(journal_fd, name)
 
-        if interrupt in {"slot_busy", "primary_backend"}:
+        if interrupt in {"slot_busy", "primary_backend", "primary_usage_account"}:
             with pytest.raises(stage._InstallStageError, match="host_teamlead_pool_publication_unverified"):
                 publish()
             assert list(stage._identity(registry_path.stat())) == original_pin

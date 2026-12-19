@@ -4777,36 +4777,39 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     assert eligible is (drift is None)
 
 
-def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidence():
+@pytest.mark.parametrize("profile_id", ("BW_Work", "work-cli"))
+def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidence(profile_id):
     snapshot = registry_snapshot()
-    principal = replace(snapshot.runtime_principals[0], profile_id="BW_Work", model="gpt-6.2-sol", reasoning="low")
+    principal = replace(snapshot.runtime_principals[0], profile_id=profile_id, model="gpt-6.2-sol", reasoning="low")
+    meter = "BW_Work"
+    aliases = {} if profile_id == meter else {profile_id: meter}
     snapshot = replace(snapshot, runtime_principals=(principal,))
     now = datetime.now(UTC)
     evidence = UsageEvidenceV2(
         (AccountUsageEvidenceV2(
-            principal.profile_id, (), (), (),
+            meter, (), (), (),
             CurrentQuotaV2(now - timedelta(minutes=1), now + timedelta(minutes=5), 80.0),
         ),),
         "partial", now, now,
         (PoolAuthorityV2(
-            principal.profile_id, principal.profile_id, "openai", ("persistent",), ("sol",),
+            meter, meter, "openai", ("persistent",), ("sol",),
             True, True, True, "low", "xhigh",
         ),),
         ModelInvocabilityProjectionV1(
             "complete", "fixture", (
-                ModelInvocabilityV1(principal.profile_id, "gpt-6.3-sol", "codex_cli", True, True, True, True),
+                ModelInvocabilityV1(meter, "gpt-6.3-sol", "codex_cli", True, True, True, True),
                 ModelInvocabilityV1("GPT1", "gpt-6.4-sol", "codex_cli", True, True, True, True),
             ),
         ),
     )
     rank = system_bus.rank_registered_teamleads
-    (plan,) = rank(snapshot, evidence, now=now, allow_gpt1_sol_probe=False, prefer_latest_sol=True)
+    options = dict(now=now, allow_gpt1_sol_probe=False, usage_account_aliases=aliases)
+    (plan,) = rank(snapshot, evidence, prefer_latest_sol=True, **options)
     assert plan.request.model == "gpt-6.3-sol"
     assert plan.request.reasoning == "low"
-    assert rank(snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
-                resume_model=(principal.principal_id, "gpt-6.3-sol")) == (plan,)
-    assert rank(snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
-                resume_model=(principal.principal_id, "gpt-6.4-sol")) == ()
+    assert plan.profile_binding.metered_account_id == meter
+    assert rank(snapshot, evidence, resume_model=(principal.principal_id, "gpt-6.3-sol"), **options) == (plan,)
+    assert rank(snapshot, evidence, resume_model=(principal.principal_id, "gpt-6.4-sol"), **options) == ()
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6-sol", "gpt-6.12-sol"])

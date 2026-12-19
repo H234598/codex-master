@@ -1682,6 +1682,7 @@ def plan_installed_teamlead_enrollment(
                 authority.pid1_root, authority.home_parent, authority.operator_owner,
                 release, snapshot, current, read_base(current), account_id=account_id,
                 profile_id=profile_id, principal_id=principal_id, model=model, reasoning=reasoning,
+                excluded_slots=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
                 deadline_ns=deadline_ns,
             ).evidence
 
@@ -1691,6 +1692,7 @@ def _plan_teamlead_pool_enrollment(
     snapshot: FleetSnapshotV2, current: bytes, selected_base: bytes, *,
     account_id: str, profile_id: str, principal_id: str, model: str, reasoning: str, deadline_ns: int,
     confirmed_masked_slot: str | None = None,
+    excluded_slots: frozenset[str] = frozenset(),
 ) -> _PlannedTeamleadPoolEnrollment:
     from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
 
@@ -1755,7 +1757,9 @@ def _plan_teamlead_pool_enrollment(
     )
     slot = confirmed_masked_slot
     if slot is None:
-        slot = _available_managed_runner_slot(principal_id, home_parent, deadline_ns=deadline_ns, allow_masked=True)
+        slot = _available_managed_runner_slot(
+            principal_id, home_parent, deadline_ns=deadline_ns, allow_masked=True, excluded=excluded_slots,
+        )
     if slot is None:
         root._fail("root_teamlead_pool_slot_unavailable")
     slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)
@@ -1765,6 +1769,7 @@ def _plan_teamlead_pool_enrollment(
         "account_id": account_id, "profile_id": profile_id, "principal_id": principal_id,
         "mcs_pair": slot_binding.mcs_pair, "model": model, "reasoning": reasoning,
         "backend_account_sha256": sha256(qualification.expected_backend_account_id.encode("ascii")).hexdigest(),
+        "usage_account_id": usage_account,
         "boot_id": root._read_pid1_unit_boot_id(pid1_root),
         "release_sha256": sha256(encode_control_release_v2(release)).hexdigest(),
         "registry_generation": snapshot.generation, "registry_sha256": sha256(current).hexdigest(),
@@ -1903,6 +1908,8 @@ def prepare_teamlead_runner_once(
                 root._fail("root_teamlead_home_scope_unverified")
             with _lease_worker_credentials(authority, Path(operator.pw_dir), uid, gid) as (usage, credentials):
                 usage_account = _usage_account_for_profile(usage, slot.profile_id, uid)
+                if usage_account != enrolled.usage_account_id:
+                    root._fail("root_teamlead_home_scope_unverified")
                 record = _queen_usage_account(usage, usage_account, uid)
                 backend = record["backend_account_id"]
                 if sha256(backend.encode("ascii")).hexdigest() != enrolled.backend_account_sha256:
