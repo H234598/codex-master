@@ -21,6 +21,191 @@ from the_hive.worker_spawn_ledger import LedgerRevision, SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _encode_state
 
 
+@pytest.mark.parametrize("interrupt", (None, "before_registry", "before_receipt", "foreign_inode", "slot_busy"))
+def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, monkeypatch, interrupt):
+    from time import monotonic_ns
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import dynamic_teamlead_a3_registry, fleet_v1_boot_owner
+    from the_hive.fleet_control_release_v2 import encode_control_release_v2
+    from the_hive.fleet_v1_boot_owner import _PlannedTeamleadPoolEnrollment
+
+    host, stage, selection = successor.host, successor.stage, successor.selection
+    owner = os.geteuid(), os.getegid()
+    monkeypatch.setattr(successor, "_OWNER", owner)
+    monkeypatch.setattr(successor, "_STATE_PATH", "")
+    monkeypatch.setattr(selection, "_STATE_PATH", "")
+    root = tmp_path / "pid1"
+    journal = root / ".install-v2"
+    journal.mkdir(parents=True, mode=0o700)
+    (root / "run/the-hive-home-broker").mkdir(parents=True)
+    (root / "var/lib/private").mkdir(parents=True, mode=0o700)
+    registry_path = root / "registry.json"
+    before_registry, before_base = b"live registry with Worker", b"selected base"
+    after_registry, after_base = b"same Worker and extra Teamleader", b"selected base and extra Teamleader"
+    registry_path.write_bytes(before_registry)
+    registry_path.chmod(0o600)
+    original_pin = list(stage._identity(registry_path.stat()))
+    release = sha256(encode_control_release_v2(SPEC)).hexdigest()
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    pointer = root / stage._CURRENT_POINTER
+    pointer.symlink_to(f"generations/{release}")
+    principal = "tl-" + "c" * 32
+    evidence = {
+        "release_sha256": release, "boot_id": boot, "account_id": "native-b", "profile_id": "BW_Work",
+        "principal_id": principal, "mcs_pair": "c311,c634", "model": "gpt-6.2-sol", "reasoning": "low",
+        "registry_generation": 20,
+        "registry_sha256": sha256(before_registry).hexdigest(),
+        "candidate_registry_sha256": sha256(after_registry).hexdigest(),
+        "selected_base_sha256": sha256(before_base).hexdigest(),
+        "candidate_base_sha256": sha256(after_base).hexdigest(),
+    }
+    prepared = _PlannedTeamleadPoolEnrollment(evidence, after_registry, after_base)
+    original_pin_reader = stage._read_host_asset_pin
+    original_project = stage._install_host_asset_projection
+    monkeypatch.setattr(stage, "_read_host_asset_pin", lambda fd, asset, who:
+                        original_pin_reader(fd, replace(asset, selinux_context=None), who))
+    monkeypatch.setattr(stage, "_install_host_asset_projection", lambda fd, assets, who:
+                        original_project(fd, tuple(replace(a, selinux_context=None) for a in assets), who))
+
+    with ExitFds(root, journal) as (root_fd, journal_fd):
+        registry = successor._registry_asset(root_fd)
+        parent_pin = list(stage._identity(root.stat()))
+        lock_pin = [parent_pin[0], parent_pin[1] + 1]
+        scope = host._host_asset_scope(
+            root_fd, (replace(registry, member=replace(registry.member, data=before_base)),), owner, release, {
+                "boot": boot, "v1_stage": {"mcs_pair": "c1,c9"},
+                "state_source": {"volume": None, "objects": [parent_pin, lock_pin]},
+            },
+        )
+        pool = {
+            "scope": scope, "owned": {registry.target: {"file": original_pin, "parent": parent_pin}},
+            "pointer": {"identity": list(stage._identity(pointer.lstat())), "stage": "current-v2.pool-" + "b" * 32},
+        }
+        name = stage._POOL_SELECTION_RECEIPT
+        successor._write(journal_fd, name, pool)
+        original_write = successor._write
+        interrupted = False
+
+        def write(fd, target, record):
+            nonlocal interrupted
+            pending = "pending_teamlead_enrollment" in record
+            if not interrupted and interrupt is not None and not pending and interrupt != "before_registry":
+                interrupted = True
+                raise InterruptedError("before final receipt")
+            original_write(fd, target, record)
+            if not interrupted and interrupt == "before_registry" and pending:
+                interrupted = True
+                raise InterruptedError("before Registry rename")
+
+        monkeypatch.setattr(successor, "_write", write)
+        masked = False
+
+        def verify_mask():
+            assert masked
+
+        @contextmanager
+        def install(sha, pair, *, for_pool_selection):
+            nonlocal masked
+            assert (sha, pair, for_pool_selection) == (release, "c1,c9", True)
+            masked = True
+            try:
+                yield root_fd, root_fd, journal_fd, (), {}, verify_mask
+            finally:
+                masked = False
+
+        def classify(raw, digest, legacy, ledger, *, selected_registry_generation):
+            verify_mask()
+            legacy()
+            pair = (raw, digest)
+            if pair == (before_registry, evidence["selected_base_sha256"]):
+                assert selected_registry_generation is None
+                return before_base
+            assert pair == (after_registry, evidence["candidate_base_sha256"])
+            assert selected_registry_generation == 21
+            return after_base
+
+        def plan(pid1_root, home_parent, operator, spec, snapshot, current, base, **scope):
+            verify_mask()
+            assert (pid1_root, spec, snapshot, current, base) == (
+                root_fd, SPEC, "decoded current", before_registry, before_base,
+            )
+            assert os.path.samestat(os.fstat(home_parent), (root / "var/lib/private").stat())
+            assert operator == (1000, 1000)
+            assert (scope["account_id"], scope["profile_id"], scope["principal_id"]) == ("native-b", "BW_Work", principal)
+            assert scope["confirmed_masked_slot"] == "c311,c634"
+            return prepared
+
+        def masked_slot(_deadline, command, properties, separator, unit):
+            verify_mask()
+            assert (command, separator, unit) == ("show", "--", successor.agent_unit_name_for_mcs("c311,c634"))
+            assert properties.startswith("--property=LoadState,")
+            invocation = b"x" if interrupt == "slot_busy" else b""
+            return (b"LoadState=masked\nActiveState=inactive\nSubState=dead\nMainPID=0\n"
+                    b"ControlGroup=\nInvocationID=" + invocation + b"\nJob=\n")
+
+        legacy = SimpleNamespace(admission_lock_identity=(7, 9), owner=(1000, 1000), selected_registry_generation=None)
+        state_lock = {"boot_id": boot, "root": parent_pin, "lock": lock_pin, "volume": None}
+        monkeypatch.setattr(host, "_lease_prepared_host_install", install)
+        monkeypatch.setattr(host, "_lease_policy_state_owner", lambda *a: (verify_mask, state_lock))
+        monkeypatch.setattr(host, "_systemctl", masked_slot)
+        monkeypatch.setattr(successor, "lease_legacy_admission_fence", lambda *a: nullcontext())
+        monkeypatch.setattr(successor, "require_admission_mount", lambda *a: verify_mask())
+        monkeypatch.setattr(selection, "_require_selected_host_assets", lambda *a: verify_mask())
+        monkeypatch.setattr(selection, "_require_protected_v1_stage", lambda *a: verify_mask())
+        monkeypatch.setattr(selection, "_legacy_source_from_selection", lambda *a: legacy)
+        monkeypatch.setattr(selection, "_lease_legacy_source", lambda *a: nullcontext((verify_mask, None)))
+        monkeypatch.setattr(selection, "_regular_pool_base_bytes", classify)
+        monkeypatch.setattr(dynamic_teamlead_a3_registry, "_decode_pool_snapshot", lambda raw: "decoded current")
+        monkeypatch.setattr(fleet_v1_boot_owner, "_plan_teamlead_pool_enrollment", plan)
+        monkeypatch.setattr(fleet_v1_boot_owner, "_require_worker_home_parent", lambda fd: verify_mask())
+
+        def publish():
+            successor.apply_prepared_teamlead_enrollment(
+                SPEC, canary_mcs_pair="c1,c9", evidence=evidence, deadline_ns=monotonic_ns() + 10_000_000_000,
+            )
+            return successor._read(journal_fd, name)
+
+        if interrupt == "slot_busy":
+            with pytest.raises(stage._InstallStageError, match="host_teamlead_pool_publication_unverified"):
+                publish()
+            assert list(stage._identity(registry_path.stat())) == original_pin
+            assert successor._read(journal_fd, name) == pool
+            return
+        if interrupt is not None:
+            with pytest.raises(InterruptedError):
+                publish()
+            pending = successor._read(journal_fd, name)
+            assert pending["scope"] == scope
+            assert pending["pending_teamlead_enrollment"]["previous"] == original_pin
+            assert registry_path.read_bytes() == (before_registry if interrupt == "before_registry" else after_registry)
+            with pytest.raises(stage._InstallStageError, match=selection._V1_STAGE_ERROR):
+                selection._require_selected_v1_stage(
+                    root_fd, journal_fd, owner, release, boot, None, scope["authority"]["v1_stage"],
+                )
+            if interrupt == "foreign_inode":
+                foreign = root / "foreign"
+                foreign.write_bytes(after_registry)
+                foreign.chmod(0o600)
+                foreign.replace(registry_path)
+                with pytest.raises(stage._InstallStageError, match="host_teamlead_pool_publication_unverified"):
+                    publish()
+                assert successor._read(journal_fd, name) == pending
+                return
+
+        final = publish()
+        new_pin = list(stage._identity(registry_path.stat()))
+        assert new_pin != original_pin
+        assert new_pin == final["owned"][registry.target]["file"]
+        assert registry_path.read_bytes() == after_registry
+        assert final["scope"]["targets"][0][2] == evidence["candidate_base_sha256"]
+        assert final["scope"]["authority"]["teamlead_enrollments"][principal]["mcs_pair"] == "c311,c634"
+        assert final["scope"]["authority"]["selected_registry_generation"] == 21
+        assert final["pointer"] == pool["pointer"]
+        assert "pending_teamlead_enrollment" not in final
+        assert publish() == final
+        assert list(stage._identity(registry_path.stat())) == new_pin
+
+
 @pytest.mark.parametrize(
     "interrupt",
     [None, "published", "expired_before_publish", "expired_after_publish", "legacy_pending", "foreign_receipt",
@@ -487,7 +672,9 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         monkeypatch.setattr(host, "_reload_host_configuration", lambda _: check_mask())
         monkeypatch.setattr(selection, "_require_selected_v1_stage", verify_selection)
         monkeypatch.setattr(selection, "_require_selected_host_assets", verify_host)
-        monkeypatch.setattr(selection, "_legacy_source_from_selection", lambda _: SimpleNamespace(admission_lock_identity=(1, 2), owner=(3, 4)))
+        monkeypatch.setattr(selection, "_legacy_source_from_selection", lambda _: SimpleNamespace(
+            admission_lock_identity=(1, 2), owner=(3, 4), selected_registry_generation=None,
+        ))
         monkeypatch.setattr(selection, "_lease_legacy_source", lambda *_: nullcontext((verify_legacy, None)))
         def verify_v1_stage(_root, _owner, observed):
             check_mask()

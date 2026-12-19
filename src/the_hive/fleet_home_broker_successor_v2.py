@@ -8,6 +8,7 @@ import os
 from secrets import token_hex
 import stat
 from time import time
+from typing import TYPE_CHECKING
 
 from the_hive import fleet_home_broker_install_host_v2 as host
 from the_hive import fleet_home_broker_install_stage_v2 as stage
@@ -20,12 +21,14 @@ from the_hive.codex_usage_credential_authority import (
     _v1_gpt1_auth_context,
 )
 from the_hive.fleet_control_release_v2 import (
+    ControlReleaseSpecV2,
     ReleasePayloadSourceV2,
     _CANARY_SYSTEMD_MODES,
     _WORKER_SYSTEMD_MODES,
+    encode_control_release_v2,
 )
 from the_hive.fleet_home_broker_install_journal_v2 import _InstallJournalOwner
-from the_hive.fleet_home_broker_protocol import agent_start_home_path_for_mcs
+from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot, agent_start_home_path_for_mcs, agent_unit_name_for_mcs
 from the_hive.fleet_home_broker_install_labels_v2 import (
     _STATE_CONTEXT,
     _STATE_PATH,
@@ -47,6 +50,9 @@ from the_hive.fleet_v1_admission_mount import require_admission_mount
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.worker_spawn_ledger import SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state, _encode_state
+
+if TYPE_CHECKING:
+    from the_hive.fleet_v1_boot_owner import _PlannedTeamleadPoolEnrollment
 
 
 _OWNER = (0, 0)
@@ -171,8 +177,26 @@ def _advance_asset(
     root: int, journal: int, record: dict, old: stage._ControlReleaseHostAsset | None,
     new: stage._ControlReleaseHostAsset, verify: Callable[[], None],
 ) -> dict | None:
+    def record_replacement(replacement: dict) -> None:
+        record["replacements"][new.target] = replacement
+        _write(journal, _RECEIPT, record)
+
+    return _advance_journaled_asset(
+        root, old, new,
+        owned=record["host"]["owned"].get(new.target),
+        pending=record["replacements"].get(new.target),
+        transaction_id=record["incoming"], committed=record["committed"],
+        verify=verify, record_replacement=record_replacement,
+    )
+
+
+def _advance_journaled_asset(
+    root: int, old: stage._ControlReleaseHostAsset | None, new: stage._ControlReleaseHostAsset, *,
+    owned: dict | None, pending: dict | None, transaction_id: str, committed: bool,
+    verify: Callable[[], None], record_replacement: Callable[[dict], None],
+) -> dict | None:
+    """Run the existing inode-pinned publish protocol for one journaled replacement."""
     filesystem = LocalFleetHomeV2Filesystem()
-    owned = record["host"]["owned"].get(new.target)
     if old == new:
         pin = stage._read_host_asset_pin(root, old, _OWNER)
         if owned is not None and list(pin.identity) != owned["file"]:
@@ -183,7 +207,6 @@ def _advance_asset(
     directory_path, _, name = new.target.rpartition("/")
     # A recorded new inode permits recognizing an interrupted exchange by
     # readback, without adopting an identical file with unknown ownership.
-    pending = record["replacements"].get(new.target)
     if pending is not None:
         try:
             current = stage._read_host_asset_pin(root, new, _OWNER)
@@ -197,11 +220,11 @@ def _advance_asset(
                     or stage._identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != current.identity
                 ):
                     raise stage._InstallStageError(_ERROR)
-                if not record["committed"]:
+                if not committed:
                     verify()
                     os.fsync(parent)
             return pending
-    if record["committed"]:
+    if committed:
         raise stage._InstallStageError(_ERROR)
     original = None
     if old is None:
@@ -212,7 +235,7 @@ def _advance_asset(
         original = stage._read_host_asset_pin(root, old, _OWNER)
         if list(original.identity) != owned["file"]:
             raise stage._InstallStageError(_ERROR)
-    temporary = ".the-hive-v2-" + sha256((record["incoming"] + new.target).encode()).hexdigest()[:32]
+    temporary = ".the-hive-v2-" + sha256((transaction_id + new.target).encode()).hexdigest()[:32]
     staged_asset = replace(new, target=f"{directory_path}/{temporary}")
     (prepared,) = stage._install_host_asset_projection(root, (staged_asset,), _OWNER)
     with host._lease_parent(root, new.target, _OWNER) as (parent, _):
@@ -221,8 +244,7 @@ def _advance_asset(
             raise stage._InstallStageError(_ERROR)
         next_owned = {"temporary": temporary, "file": list(prepared.identity), "parent": parent_pin}
         if pending is None:
-            record["replacements"][new.target] = next_owned
-            _write(journal, _RECEIPT, record)
+            record_replacement(next_owned)
         elif pending != next_owned:
             raise stage._InstallStageError(_ERROR)
         verify()
@@ -238,6 +260,222 @@ def _advance_asset(
         if stage._read_host_asset_pin(root, new, _OWNER).identity != prepared.identity:
             raise stage._InstallStageError(_ERROR)
     return next_owned
+
+
+def _publish_prepared_teamlead_enrollment(
+    root: int, journal: int, prepared: "_PlannedTeamleadPoolEnrollment", *,
+    verify: Callable[[], None],
+) -> dict:
+    """Publish the new Registry inode and base in the existing selection journal."""
+    from the_hive.fleet_v1_boot_owner import _PlannedTeamleadPoolEnrollment
+
+    error = "host_teamlead_pool_publication_unverified"
+    if type(prepared) is not _PlannedTeamleadPoolEnrollment:
+        raise stage._InstallStageError(error)
+    evidence = prepared.evidence
+    expected_live = evidence["candidate_registry_sha256"]
+    expected_base = evidence["candidate_base_sha256"]
+    if sha256(prepared.registry).hexdigest() != expected_live or sha256(prepared.base).hexdigest() != expected_base:
+        raise stage._InstallStageError(error)
+
+    verify()
+    pool = _read(journal, stage._POOL_SELECTION_RECEIPT)
+    if pool is None or selection._recorded_pool_pointer(pool) is None:
+        raise stage._InstallStageError(error)
+    if pool.keys() - {"scope", "owned", "pointer", "pending_teamlead_enrollment"}:
+        raise stage._InstallStageError(error)
+    scope = pool["scope"]
+    authority = scope["authority"]
+    if (scope["release"], authority["boot"]) != (evidence["release_sha256"], evidence["boot_id"]):
+        raise stage._InstallStageError(error)
+    routes = authority.get("teamlead_enrollments", {})
+    if type(routes) is not dict:
+        raise stage._InstallStageError(error)
+    principal = evidence["principal_id"]
+    route = {
+        "account_id": evidence["account_id"],
+        "profile_id": evidence["profile_id"],
+        "mcs_pair": evidence["mcs_pair"],
+        "plan_sha256": sha256(host._encoded(evidence)).hexdigest(),
+    }
+
+    registry = _registry_asset(root)
+    pin = stage._read_host_asset_pin(root, registry, _OWNER)
+    selected_sha256 = selection._selected_registry_sha256(scope)
+    pending = pool.get("pending_teamlead_enrollment")
+    if principal in routes:
+        if (
+            pending is not None or routes[principal] != route or selected_sha256 != expected_base
+            or pin.sha256 != expected_live or list(pin.identity) != pool["owned"][registry.target]["file"]
+        ):
+            raise stage._InstallStageError(error)
+        return pool
+    if (
+        selected_sha256 != evidence["selected_base_sha256"]
+        or route["mcs_pair"] == authority["v1_stage"]["mcs_pair"]
+        or any(any(item[field] == route[field] for field in ("account_id", "profile_id", "mcs_pair"))
+               for item in routes.values())
+    ):
+        raise stage._InstallStageError(error)
+    parent = authority["state_source"]["objects"][0]
+    if pending is None:
+        if pin.sha256 != evidence["registry_sha256"]:
+            raise stage._InstallStageError(error)
+        old_inode, replacement = list(pin.identity), None
+    else:
+        old_inode, replacement = pending["previous"], pending["replacement"]
+        if (
+            pending["plan_sha256"] != route["plan_sha256"]
+            or not host._valid_identity(old_inode)
+            or not host._valid_identity(replacement.get("file"))
+            or replacement.get("parent") != parent
+            or (list(pin.identity), pin.sha256) not in (
+                (old_inode, evidence["registry_sha256"]), (replacement["file"], expected_live),
+            )
+        ):
+            raise stage._InstallStageError(error)
+
+    new = replace(registry, member=replace(registry.member, data=prepared.registry))
+    old = registry if pin.sha256 != expected_live else None
+
+    def record_replacement(record: dict) -> None:
+        _write(journal, stage._POOL_SELECTION_RECEIPT, {
+            **pool, "pending_teamlead_enrollment": {
+                "plan_sha256": route["plan_sha256"], "previous": old_inode, "replacement": record,
+            },
+        })
+
+    owned = _advance_journaled_asset(
+        root, old, new, owned={"file": old_inode, "parent": parent}, pending=replacement,
+        transaction_id=str(route["plan_sha256"]), committed=False, verify=verify,
+        record_replacement=record_replacement,
+    )
+    targets = host._host_asset_scope(
+        root, (replace(registry, member=replace(registry.member, data=prepared.base)),),
+        _OWNER, str(scope["release"]), None,
+    )["targets"]
+    committed = {
+        "scope": {**scope, "targets": targets,
+                  "authority": {
+                      **authority, "teamlead_enrollments": {**routes, principal: route},
+                      "selected_registry_generation": evidence["registry_generation"] + 1,
+                  }},
+        "owned": {**pool["owned"], registry.target: owned},
+        "pointer": pool["pointer"],
+    }
+    verify()
+    if list(stage._read_host_asset_pin(root, new, _OWNER).identity) != owned["file"]:
+        raise stage._InstallStageError(error)
+    _write(journal, stage._POOL_SELECTION_RECEIPT, committed)
+    return committed
+
+
+def apply_prepared_teamlead_enrollment(
+    release: ControlReleaseSpecV2, *, canary_mcs_pair: str, evidence: dict, deadline_ns: int,
+) -> None:
+    """Revalidate the approved plan under the existing masked install and Registry locks."""
+    from the_hive.dynamic_teamlead_a3_registry import _decode_pool_snapshot
+    from the_hive.fleet_root_system_bus import _pid1_now
+    from the_hive.fleet_v1_boot_owner import (
+        _PlannedTeamleadPoolEnrollment,
+        _plan_teamlead_pool_enrollment,
+        _require_worker_home_parent,
+    )
+
+    error = "host_teamlead_pool_publication_unverified"
+    release_sha = sha256(encode_control_release_v2(release)).hexdigest()
+    if type(evidence) is not dict or evidence.get("release_sha256") != release_sha:
+        raise stage._InstallStageError(error)
+    plan_sha = sha256(host._encoded(evidence)).hexdigest()
+    with (
+        host._lease_prepared_host_install(release_sha, canary_mcs_pair, for_pool_selection=True) as (
+            root, install, journal, assets, tree, require_masks,
+        ),
+        lease_legacy_admission_fence(install),
+        ExitStack() as held,
+    ):
+        state_verify, state_lock = host._lease_policy_state_owner(root, held, _OWNER)
+        if evidence.get("boot_id") != state_lock["boot_id"]:
+            raise stage._InstallStageError(error)
+        state_owner = _InstallJournalOwner(0, tuple(state_lock["root"]), tuple(state_lock["lock"]))
+        pool = _read(journal, stage._POOL_SELECTION_RECEIPT)
+        if pool is None:
+            raise stage._InstallStageError(error)
+        authority = pool["scope"]["authority"]
+        if (
+            authority["v1_stage"]["mcs_pair"] != canary_mcs_pair
+            or authority["state_source"] != {
+                "volume": state_lock["volume"], "objects": [state_lock["root"], state_lock["lock"]],
+            }
+        ):
+            raise stage._InstallStageError(error)
+        legacy, selected_sha = selection._require_selected_v1_stage(
+            install, journal, _OWNER, release_sha, state_lock["boot_id"], None, authority["v1_stage"],
+            resume_enrollment_sha256=plan_sha,
+        )
+        selection._require_selected_host_assets(root, install, journal, assets, tree, release_sha, canary_mcs_pair, state_owner)
+        read_legacy, _ = held.enter_context(selection._lease_legacy_source(root, legacy))
+        with host._lease_parent(root, "/run/the-hive-home-broker", _OWNER) as (run, name):
+            runtime = held.enter_context(stage._open_at(run, name, stage._DIRECTORY_FLAGS))
+
+        def verify() -> None:
+            _pid1_now(deadline_ns)
+            require_masks()
+            state_verify()
+            read_legacy()
+            require_admission_mount(runtime, legacy.admission_lock_identity + legacy.owner)
+            selection._require_protected_v1_stage(root, _OWNER, authority["v1_stage"])
+
+        def read_worker_ledger() -> bytes:
+            ledger = _read_pool_state_asset(root, _LEDGER_PATH.name, max_bytes=MAX_HIVE_STATE_BYTES)
+            if ledger is None:
+                raise stage._InstallStageError(_LEDGER_ERROR)
+            return ledger.member.data
+
+        verify()
+        current = _registry_asset(root).member.data
+        current_sha = sha256(current).hexdigest()
+        if current_sha == evidence["registry_sha256"] and selected_sha == evidence["selected_base_sha256"]:
+            base = selection._regular_pool_base_bytes(
+                current, selected_sha, read_legacy, read_worker_ledger,
+                selected_registry_generation=legacy.selected_registry_generation,
+            )
+            slot = ManagedTeamleadSlot(evidence["principal_id"], evidence["profile_id"], evidence["mcs_pair"])
+            unit = agent_unit_name_for_mcs(slot.mcs_pair)
+            properties = host._systemctl(
+                deadline_ns, "show", "--property=LoadState,ActiveState,SubState,MainPID,ControlGroup,InvocationID,Job",
+                "--", unit,
+            )
+            fields = properties.decode("ascii").splitlines()
+            states = dict(field.split("=", 1) for field in fields)
+            if len(fields) != 7 or states.pop("LoadState", None) not in {"masked", "not-found"} or states != {
+                "ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlGroup": "",
+                "InvocationID": "", "Job": "",
+            }:
+                raise stage._InstallStageError(error)
+            with host._lease_parent(root, agent_start_home_path_for_mcs(slot.mcs_pair), _OWNER) as (home_parent, name):
+                _require_worker_home_parent(home_parent)
+                if not LocalFleetHomeV2Filesystem()._lstat_absent(home_parent, name):
+                    raise stage._InstallStageError(error)
+                prepared = _plan_teamlead_pool_enrollment(
+                    root, home_parent, legacy.owner, release, _decode_pool_snapshot(current), current, base,
+                    account_id=evidence["account_id"], profile_id=evidence["profile_id"],
+                    principal_id=evidence["principal_id"], model=evidence["model"], reasoning=evidence["reasoning"],
+                    deadline_ns=deadline_ns, confirmed_masked_slot=slot.mcs_pair,
+                )
+            if prepared.evidence != evidence:
+                raise stage._InstallStageError(error)
+        elif current_sha == evidence["candidate_registry_sha256"] and selected_sha in (
+            evidence["selected_base_sha256"], evidence["candidate_base_sha256"],
+        ):
+            base = selection._regular_pool_base_bytes(
+                current, evidence["candidate_base_sha256"], read_legacy, read_worker_ledger,
+                selected_registry_generation=evidence["registry_generation"] + 1,
+            )
+            prepared = _PlannedTeamleadPoolEnrollment(evidence, current, base)
+        else:
+            raise stage._InstallStageError(error)
+        _publish_prepared_teamlead_enrollment(root, journal, prepared, verify=verify)
 
 
 def _v1_auth_file_pin(home: int, name: str, digest: str, mcs_pair: str) -> tuple[int, int]:
@@ -612,6 +850,7 @@ def apply_prepared_control_release_successor(
         try:
             selected_bytes = selection._regular_pool_base_bytes(
                 registry.member.data, selected_sha256, read_legacy, read_worker_ledger,
+                selected_registry_generation=legacy.selected_registry_generation,
             )
         except (OSError, ValueError, RecursionError) as exc:
             raise stage._InstallStageError(_ERROR) from exc

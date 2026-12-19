@@ -702,7 +702,10 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
     def selected(root_fd, release, actual_boot, registry_sha, stage, *, publish):
         assert (root_fd, release, actual_boot, registry_sha, publish) == (3, scope.release_sha256, boot, scope.registry_sha256, True)
         assert stage["mcs_pair"] == identity.mcs_pair and stage["home"][1] == 15
-        legacy = SimpleNamespace(admission_lock_identity=(1, 24) if drift == "admission" else admission[:2], owner=admission[2:])
+        legacy = SimpleNamespace(
+            admission_lock_identity=(1, 24) if drift == "admission" else admission[:2],
+            owner=admission[2:], selected_registry_generation=None,
+        )
         yield lambda: observed.append("legacy verified"), legacy, 5, registry_sha
 
     def mount(runtime_fd, source, expected):
@@ -1053,6 +1056,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         legacy = SimpleNamespace(
             admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
             owner=(1000, 1000),
+            selected_registry_generation=None,
         )
         yield verify_legacy_source, legacy, 19, binding.registry_sha256
 

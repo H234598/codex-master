@@ -215,12 +215,14 @@ def _regular_pool_snapshot(
     read_legacy: Callable[[], FleetSnapshot],
     *,
     error_code: str,
+    selected_registry_generation: int | None = None,
 ) -> FleetSnapshotV2:
     """Keep the original pool authority and admit only journaled Worker rows."""
     try:
         _regular_pool_base_bytes(
             raw, selected_sha256, read_legacy,
             lambda: registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+            selected_registry_generation=selected_registry_generation,
         )
         return root._decode_pool_snapshot(raw)
     except (OSError, ValueError, RecursionError, _InstallStageError):
@@ -465,6 +467,7 @@ def _qualify_installed_v1(
                     _regular_pool_snapshot(
                         registry, raw_registry, selected_sha256, read_legacy,
                         error_code="control2_regular_preparation_invalid",
+                        selected_registry_generation=legacy.selected_registry_generation,
                     )
         if queen_mcp_peer is not None:
             if root.pidfs_identity(peer) != (queen_mcp_peer.pidfs_device, queen_mcp_peer.pidfs_inode):
@@ -687,6 +690,7 @@ def publish_installed_v1_regular(
             _regular_pool_snapshot(
                 registry, raw_registry, scope.registry_sha256, verify_legacy_source,
                 error_code="control2_regular_preparation_invalid",
+                selected_registry_generation=legacy.selected_registry_generation,
             ),
             scope.principal_id,
             ProfileBinding(profile.profile_id, profile.binding_id),
@@ -1213,12 +1217,14 @@ def _lease_installed_worker_project_authority(
             _regular_pool_snapshot(
                 registry, registry._read_bytes(), selected_sha, verify_legacy_source,
                 error_code="root_worker_unit_scope_unverified",
+                selected_registry_generation=legacy.selected_registry_generation,
             )
 
         def read_selected_pool_base(raw: bytes) -> bytes:
             return _regular_pool_base_bytes(
                 raw, selected_sha, verify_legacy_source,
                 lambda: registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+                selected_registry_generation=legacy.selected_registry_generation,
             )
         installed = held.enter_context(process._lease(
             root._openat2, pid1_root, "usr/lib/the-hive-home-broker", root._DIRECTORY_FLAGS,
@@ -1609,14 +1615,18 @@ def _lease_codex_usage_credentials(
         yield usage, credentials
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PlannedTeamleadPoolEnrollment:
+    evidence: dict[str, str | int]
+    registry: bytes
+    base: bytes
+
+
 def plan_installed_teamlead_enrollment(
     release: ControlReleaseSpecV2, *, account_id: str, profile_id: str, principal_id: str,
     model: str, reasoning: str, deadline_ns: int,
 ) -> dict[str, str | int]:
     """Qualify the pool delta without publishing Registry, Home or unit state."""
-    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
-
-    _valid_profile_id(profile_id)
     with _lease_installed_worker_project_authority(release, deadline_ns=deadline_ns) as authority:
         registry = authority.registry
         read_base = authority.read_selected_pool_base
@@ -1624,78 +1634,100 @@ def plan_installed_teamlead_enrollment(
             root._fail("root_teamlead_pool_scope_unverified")
         with registry._lease_current_snapshot() as snapshot:
             current = registry._read_bytes()
-            base = root._decode_pool_snapshot(read_base(current))
-            account = next((row for row in snapshot.accounts if row.account_id == account_id), None)
-            if (
-                account is None or account not in base.accounts
-                or account.provider is not Provider.OPENAI_CHATGPT
-                or account.auth_kind is not AuthKind.CHATGPT_SESSION
-                or account.secret_state is not SecretState.CONFIGURED
-                or account.enabled or account.credential_binding_id is not None
-                or any(
-                    row.principal_id == principal_id
-                    or (type(row) is FleetRuntimePrincipalV2
-                        and (row.account_id == account_id or row.profile_id == profile_id))
-                    for row in snapshot.runtime_principals
-                )
-            ):
-                root._fail("root_teamlead_pool_scope_unverified")
+            return _plan_teamlead_pool_enrollment(
+                authority.pid1_root, authority.home_parent, authority.operator_owner,
+                release, snapshot, current, read_base(current), account_id=account_id,
+                profile_id=profile_id, principal_id=principal_id, model=model, reasoning=reasoning,
+                deadline_ns=deadline_ns,
+            ).evidence
 
-            operator_uid, operator_gid = authority.operator_owner
-            operator = pwd.getpwuid(operator_uid)
-            if operator.pw_gid != operator_gid:
-                root._fail("root_teamlead_pool_scope_unverified")
-            with _lease_worker_credentials(authority, Path(operator.pw_dir), operator_uid, operator_gid) as (
-                usage, credentials,
-            ):
-                usage_account = _usage_account_for_profile(usage, profile_id, operator_uid)
-                record = _queen_usage_account(usage, usage_account, operator_uid)
-                qualification = _OpenAIProfileQualificationInput(
-                    account_id, profile_id, record["backend_account_id"], False,
-                    access_verifier=_worker_openai_access_verifier(authority.pid1_root),
-                )
-                ((selected_account, credential),) = credentials._qualify_openai_profile_batch((qualification,))
-            if (
-                (selected_account, credential.profile_id) != (account_id, profile_id)
-                or any(row.credential_binding_id == credential.binding_id for row in snapshot.accounts)
-            ):
-                root._fail("root_teamlead_pool_scope_unverified")
 
-            enrolled = FleetRuntimePrincipalV2(
-                principal_id, account_id, profile_id, credential.binding_id, "teamleiterin", "persistent",
-                account.provider, RunnerKind.CODEX_CLI, model, reasoning, True,
-            )
-            updated_account = replace(account, credential_binding_id=credential.binding_id, enabled=True,
-                                      limit_state=LimitState.READY)
-            candidate = plan_runtime_principal_upsert(
-                replace(snapshot, accounts=tuple(updated_account if row == account else row for row in snapshot.accounts)),
-                enrolled, expected_generation=snapshot.generation,
-            )
-            prepare_dynamic_teamlead(
-                candidate,
-                DynamicTeamleadRequest(principal_id, account_id, candidate.generation, model, reasoning),
-                ProfileBinding(profile_id, credential.binding_id),
-            )
-            next_base = replace(
-                base, accounts=candidate.accounts,
-                runtime_principals=tuple(
-                    row for row in candidate.runtime_principals if type(row) is not FleetDynamicWorkerPrincipalV2
-                ),
-            )
-            slot = _available_managed_runner_slot(principal_id, authority.home_parent, deadline_ns=deadline_ns)
-            if slot is None:
-                root._fail("root_teamlead_pool_slot_unavailable")
-            slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)
-            return {
-                "account_id": account_id, "profile_id": profile_id, "principal_id": principal_id,
-                "mcs_pair": slot_binding.mcs_pair, "model": model, "reasoning": reasoning,
-                "boot_id": root._read_pid1_unit_boot_id(authority.pid1_root),
-                "release_sha256": sha256(encode_control_release_v2(release)).hexdigest(),
-                "registry_generation": snapshot.generation, "registry_sha256": sha256(current).hexdigest(),
-                "selected_base_sha256": sha256(_canonical_bytes(base)).hexdigest(),
-                "candidate_registry_sha256": sha256(registry._encode_pool_update(candidate, snapshot.generation)).hexdigest(),
-                "candidate_base_sha256": sha256(_canonical_bytes(next_base)).hexdigest(),
-            }
+def _plan_teamlead_pool_enrollment(
+    pid1_root: int, home_parent: int, operator_owner: tuple[int, int], release: ControlReleaseSpecV2,
+    snapshot: FleetSnapshotV2, current: bytes, selected_base: bytes, *,
+    account_id: str, profile_id: str, principal_id: str, model: str, reasoning: str, deadline_ns: int,
+    confirmed_masked_slot: str | None = None,
+) -> _PlannedTeamleadPoolEnrollment:
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    _valid_profile_id(profile_id)
+    base = root._decode_pool_snapshot(selected_base)
+    account = next((row for row in snapshot.accounts if row.account_id == account_id), None)
+    if (
+        account is None or account not in base.accounts
+        or account.provider is not Provider.OPENAI_CHATGPT
+        or account.auth_kind is not AuthKind.CHATGPT_SESSION
+        or account.secret_state is not SecretState.CONFIGURED
+        or account.enabled or account.credential_binding_id is not None
+        or any(
+            row.principal_id == principal_id
+            or (type(row) is FleetRuntimePrincipalV2
+                and (row.account_id == account_id or row.profile_id == profile_id))
+            for row in snapshot.runtime_principals
+        )
+    ):
+        root._fail("root_teamlead_pool_scope_unverified")
+
+    operator_uid, operator_gid = operator_owner
+    operator = pwd.getpwuid(operator_uid)
+    if operator.pw_gid != operator_gid:
+        root._fail("root_teamlead_pool_scope_unverified")
+    with _lease_codex_usage_credentials(pid1_root, Path(operator.pw_dir), operator_uid, operator_gid) as (
+        usage, credentials,
+    ):
+        usage_account = _usage_account_for_profile(usage, profile_id, operator_uid)
+        record = _queen_usage_account(usage, usage_account, operator_uid)
+        qualification = _OpenAIProfileQualificationInput(
+            account_id, profile_id, record["backend_account_id"], False,
+            access_verifier=_worker_openai_access_verifier(pid1_root),
+        )
+        ((selected_account, credential),) = credentials._qualify_openai_profile_batch((qualification,))
+    if (
+        (selected_account, credential.profile_id) != (account_id, profile_id)
+        or any(row.credential_binding_id == credential.binding_id for row in snapshot.accounts)
+    ):
+        root._fail("root_teamlead_pool_scope_unverified")
+
+    enrolled = FleetRuntimePrincipalV2(
+        principal_id, account_id, profile_id, credential.binding_id, "teamleiterin", "persistent",
+        account.provider, RunnerKind.CODEX_CLI, model, reasoning, True,
+    )
+    updated_account = replace(account, credential_binding_id=credential.binding_id, enabled=True,
+                              limit_state=LimitState.READY)
+    candidate = plan_runtime_principal_upsert(
+        replace(snapshot, accounts=tuple(updated_account if row == account else row for row in snapshot.accounts)),
+        enrolled, expected_generation=snapshot.generation,
+    )
+    prepare_dynamic_teamlead(
+        candidate,
+        DynamicTeamleadRequest(principal_id, account_id, candidate.generation, model, reasoning),
+        ProfileBinding(profile_id, credential.binding_id),
+    )
+    next_base = replace(
+        base, generation=candidate.generation, accounts=candidate.accounts,
+        runtime_principals=tuple(
+            row for row in candidate.runtime_principals if type(row) is not FleetDynamicWorkerPrincipalV2
+        ),
+    )
+    slot = confirmed_masked_slot
+    if slot is None:
+        slot = _available_managed_runner_slot(principal_id, home_parent, deadline_ns=deadline_ns)
+    if slot is None:
+        root._fail("root_teamlead_pool_slot_unavailable")
+    slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)
+    candidate_bytes = root.RootFleetV2RegistryStore._encode_pool_update(candidate, snapshot.generation)
+    next_base_bytes = _canonical_bytes(next_base)
+    evidence = {
+        "account_id": account_id, "profile_id": profile_id, "principal_id": principal_id,
+        "mcs_pair": slot_binding.mcs_pair, "model": model, "reasoning": reasoning,
+        "boot_id": root._read_pid1_unit_boot_id(pid1_root),
+        "release_sha256": sha256(encode_control_release_v2(release)).hexdigest(),
+        "registry_generation": snapshot.generation, "registry_sha256": sha256(current).hexdigest(),
+        "selected_base_sha256": sha256(_canonical_bytes(base)).hexdigest(),
+        "candidate_registry_sha256": sha256(candidate_bytes).hexdigest(),
+        "candidate_base_sha256": sha256(next_base_bytes).hexdigest(),
+    }
+    return _PlannedTeamleadPoolEnrollment(evidence, candidate_bytes, next_base_bytes)
 
 
 def _require_gpt1_backend(
@@ -2521,6 +2553,7 @@ def publish_installed_v1_review(
             _regular_pool_snapshot(
                 registry, raw_registry, scope.registry_sha256, verify_legacy_source,
                 error_code="root_review_assignment_unavailable",
+                selected_registry_generation=legacy.selected_registry_generation,
             )
             verify_legacy_source()
 

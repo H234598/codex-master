@@ -132,7 +132,7 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
         return (("native-b", ProfileCredentialBinding(profile, "hmac-sha256:" + "a" * 64)),)
 
     credentials = SimpleNamespace(_qualify_openai_profile_batch=qualify)
-    monkeypatch.setattr(owner, "_lease_worker_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(owner, "_lease_codex_usage_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
     monkeypatch.setattr(owner, "_available_managed_runner_slot",
                         lambda *a, **k: None if drift == "slot_unavailable" else "c311,c634")
     kwargs = dict(
@@ -1550,7 +1550,7 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
         }
         held_selection.append(True)
         try:
-            legacy = SimpleNamespace(admission_lock_identity=(7, 42), owner=(1000, 1000))
+            legacy = SimpleNamespace(admission_lock_identity=(7, 42), owner=(1000, 1000), selected_registry_generation=None)
             yield lambda: None, legacy, None, digest
         finally:
             held_selection.pop()
@@ -1567,7 +1567,8 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
     def inspect_unit(_unit, _deadline):
         pytest.fail("opening the installed authority must not change units")
 
-    def verify_pool(_registry, raw, selected, _legacy, *, error_code):
+    def verify_pool(_registry, raw, selected, _legacy, *, error_code, selected_registry_generation):
+        assert selected_registry_generation is None
         assert raw == registry_bytes and selected == installed.registry_sha256
         assert error_code == "root_worker_unit_scope_unverified" and held_selection == [True]
 
@@ -2915,6 +2916,18 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
 
         assert verify_regular_pool(reserved) == reserved
         ledger = _store(state_root).read()
+        enrolled_base = _canonical_bytes(replace(original, generation=reserved.generation))
+        enrolled_digest = sha256(enrolled_base).hexdigest()
+        assert fleet_v1_boot_owner._regular_pool_base_bytes(
+            _canonical_bytes(reserved), enrolled_digest,
+            lambda: FleetSnapshot(1, original.generation - 1, (), ()),
+            lambda: _encode_state(ledger), selected_registry_generation=reserved.generation,
+        ) == enrolled_base
+        assert fleet_v1_boot_owner._regular_pool_base_bytes(
+            enrolled_base, enrolled_digest, lambda: pytest.fail("no Legacy rebind needed for exact bytes"),
+            lambda: pytest.fail("empty Registry has no live Worker intents"),
+            selected_registry_generation=reserved.generation,
+        ) == enrolled_base
         (reserved_ticket,) = ledger.tickets
         stale_lease = _lease_binding_reference_from_document("sha256:" + "b" * 64)
         assert stale_lease != worker.lease_binding_reference
