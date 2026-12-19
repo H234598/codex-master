@@ -72,6 +72,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 )
 from the_hive.fleet_home_broker_protocol import (
     DirectoryIdentity,
+    ManagedTeamleadSlot,
     agent_start_home_path_for_mcs,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
@@ -129,6 +130,7 @@ class LegacyFleetSourcePin:
     admission_directory_identity: tuple[int, int]
     admission_lock_identity: tuple[int, int]
     selected_registry_generation: int | None = None
+    teamlead_slots: tuple[tuple[str, ManagedTeamleadSlot], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -868,6 +870,7 @@ def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
         admission_dir, admission_lock = admission_objects
         legacy_uid, legacy_gid = authority["legacy_owner"]
         selected_generation = authority.get("selected_registry_generation")
+        enrollments = authority.get("teamlead_enrollments", {})
         if (
             not all(_valid_identity(identity) for identity in (*source_objects, *admission_objects))
             or any(
@@ -875,11 +878,29 @@ def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
                 for value in (legacy_uid, legacy_gid)
             )
             or type(authority["legacy_path"]) is not str
+            or type(enrollments) is not dict
+            or bool(enrollments) != ("selected_registry_generation" in authority)
             or (
                 "selected_registry_generation" in authority
                 and (type(selected_generation) is not int or selected_generation < 1
                      or not authority.get("teamlead_enrollments"))
             )
+        ):
+            raise _InstallStageError(_V1_STAGE_ERROR)
+        slots = []
+        for principal, route in sorted(enrollments.items()):
+            if (
+                type(route) is not dict or set(route) != {"account_id", "profile_id", "mcs_pair", "plan_sha256"}
+                or type(route["account_id"]) is not str or not route["account_id"]
+                or type(route["plan_sha256"]) is not str or re.fullmatch(r"[a-f0-9]{64}", route["plan_sha256"]) is None
+            ):
+                raise _InstallStageError(_V1_STAGE_ERROR)
+            slots.append((route["account_id"], ManagedTeamleadSlot(principal, route["profile_id"], route["mcs_pair"])))
+        if (
+            len({account for account, _ in slots}) != len(slots)
+            or len({slot.profile_id for _, slot in slots}) != len(slots)
+            or len({slot.mcs_pair for _, slot in slots}) != len(slots)
+            or any(slot.mcs_pair == authority["v1_stage"]["mcs_pair"] for _, slot in slots)
         ):
             raise _InstallStageError(_V1_STAGE_ERROR)
         return LegacyFleetSourcePin(
@@ -893,6 +914,7 @@ def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
             admission_directory_identity=tuple(admission_dir),
             admission_lock_identity=tuple(admission_lock),
             selected_registry_generation=selected_generation,
+            teamlead_slots=tuple(slots),
         )
     except (KeyError, OSError, TypeError, ValueError):
         raise _InstallStageError(_V1_STAGE_ERROR) from None

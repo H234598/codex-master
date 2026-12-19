@@ -654,7 +654,7 @@ def test_install_owner_prepares_regular_scope_without_a_queen_session(monkeypatc
     def qualify(**options):
         assert options["queen_mcp_peer"] is None
         assert options["owner"] is owner and options["activation_id"] == binding.activation_id
-        return binding, inputs
+        return binding, inputs, ()
 
     monkeypatch.setattr(boot_owner, "_qualify_installed_v1", qualify)
     approved = boot_owner.prepare_installed_v1_regular(
@@ -704,7 +704,7 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
         assert stage["mcs_pair"] == identity.mcs_pair and stage["home"][1] == 15
         legacy = SimpleNamespace(
             admission_lock_identity=(1, 24) if drift == "admission" else admission[:2],
-            owner=admission[2:], selected_registry_generation=None,
+            owner=admission[2:], selected_registry_generation=None, teamlead_slots=(),
         )
         yield lambda: observed.append("legacy verified"), legacy, 5, registry_sha
 
@@ -1057,6 +1057,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
             owner=(1000, 1000),
             selected_registry_generation=None,
+            teamlead_slots=(),
         )
         yield verify_legacy_source, legacy, 19, binding.registry_sha256
 
@@ -4774,6 +4775,38 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
         plan = replace(plan, request=replace(request, model="gpt-6-astra"))
     eligible = system_bus._matches_prepared_v1_pool_scope(plan, principal.principal_id, profile)
     assert eligible is (drift is None)
+
+
+def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidence():
+    snapshot = registry_snapshot()
+    principal = replace(snapshot.runtime_principals[0], profile_id="BW_Work", model="gpt-6.2-sol", reasoning="low")
+    snapshot = replace(snapshot, runtime_principals=(principal,))
+    now = datetime.now(UTC)
+    evidence = UsageEvidenceV2(
+        (AccountUsageEvidenceV2(
+            principal.profile_id, (), (), (),
+            CurrentQuotaV2(now - timedelta(minutes=1), now + timedelta(minutes=5), 80.0),
+        ),),
+        "partial", now, now,
+        (PoolAuthorityV2(
+            principal.profile_id, principal.profile_id, "openai", ("persistent",), ("sol",),
+            True, True, True, "low", "xhigh",
+        ),),
+        ModelInvocabilityProjectionV1(
+            "complete", "fixture", (
+                ModelInvocabilityV1(principal.profile_id, "gpt-6.3-sol", "codex_cli", True, True, True, True),
+                ModelInvocabilityV1("GPT1", "gpt-6.4-sol", "codex_cli", True, True, True, True),
+            ),
+        ),
+    )
+    rank = system_bus.rank_registered_teamleads
+    (plan,) = rank(snapshot, evidence, now=now, allow_gpt1_sol_probe=False, prefer_latest_sol=True)
+    assert plan.request.model == "gpt-6.3-sol"
+    assert plan.request.reasoning == "low"
+    assert rank(snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
+                resume_model=(principal.principal_id, "gpt-6.3-sol")) == (plan,)
+    assert rank(snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
+                resume_model=(principal.principal_id, "gpt-6.4-sol")) == ()
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6-sol", "gpt-6.12-sol"])

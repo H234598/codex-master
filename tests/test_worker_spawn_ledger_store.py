@@ -160,6 +160,122 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
     assert path.read_bytes() == raw
 
 
+@pytest.mark.parametrize("drift", (None, "latest", "unenrolled", "different_slot", "credential_mismatch"))
+def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatch, drift):
+    from dataclasses import asdict
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import queen_launch
+    from the_hive.dynamic_teamlead import DynamicTeamleadRequest, ProfileBinding, prepare_dynamic_teamlead
+    from the_hive.fleet_control_release_v2 import encode_control_release_v2
+    from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot
+    from the_hive.fleet_registry import FleetRuntimePrincipalV2, FleetSnapshotV2, RunnerKind
+    from the_hive.fleet_v1_boot_preparation import RegularV1Preparation
+
+    owner = fleet_v1_boot_owner
+    root = owner.root
+    principal_id = "tl-" + "c" * 32
+    profile = owner.ProfileCredentialBinding("BW_Work", "hmac-sha256:" + "f" * 64)
+    slot = ManagedTeamleadSlot(principal_id, profile.profile_id, "c311,c634")
+    account = FleetAccountV2(
+        "native-b", "B", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION, SecretState.CONFIGURED,
+        LimitState.READY, True, None, None, None, credential_binding_id=profile.binding_id,
+    )
+    principal = FleetRuntimePrincipalV2(
+        principal_id, account.account_id, profile.profile_id, profile.binding_id, "teamleiterin", "persistent",
+        account.provider, RunnerKind.CODEX_CLI, "gpt-6.2-sol", "low", True,
+    )
+    snapshot = FleetSnapshotV2(2, 20, (account,), (), (principal,))
+    raw_registry = _canonical_bytes(snapshot)
+    registry_path = state_root / "registry.json"
+    _write_private(registry_path, raw_registry)
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    digest = sha256(encode_control_release_v2(SPEC)).hexdigest()
+    preparation = RegularV1Preparation(
+        "a" * 32, "01234567-89ab-cdef-0123-456789abcdef", digest, "tl-" + "a" * 32, "b" * 64,
+        {
+            "identity": asdict(root.BrokerIdentity("tl-" + "a" * 32, 1, "c1,c9", "GPT1", 1, "c" * 64, "d" * 64, 0)),
+            "executable_path": "/usr/libexec/hive-agent",
+            "home_parent": asdict(root.DirectoryIdentity(7, 40, stat.S_IFDIR | 0o700)),
+        },
+        ((account.account_id, slot),),
+    )
+    assert RegularV1Preparation.decode(preparation.encode()) == preparation
+    auth = owner._StagedV1CanaryAuth(
+        profile, root.DirectoryIdentity(7, 41, stat.S_IFDIR | 0o700), slot.mcs_pair,
+        "e" * 64, sha256(b"backend-id").hexdigest(),
+    )
+    unit = root.agent_unit_name_for_mcs(slot.mcs_pair)
+    overlay_path = root._worker_openai_drop_in_path(unit)
+    profile_view = root._Pid1UnitFileProfile(
+        unit, next(role.sha256 for role in SPEC.payloads if role.role == "systemd_units"),
+        root._Pid1UnitFileSpec(root._PRODUCT_UNIT_DIRECTORY + SPEC.agent_unit_template, 0o644, "c" * 64, "release"),
+        (root._Pid1UnitFileSpec(overlay_path, 0o644, "d" * 64, "host"),),
+    )
+    view = root._PrivilegedPid1UnitView(preparation.boot_id, digest, profile_view, ((7, 51), (7, 52)))
+    authority = owner._InstalledWorkerProjectAuthority(
+        1, 2, 3, registry, b"release", None, (1000, 1000),
+        teamlead_slots=() if drift == "unenrolled" else preparation.teamlead_slots, regular_scope=preparation,
+    )
+    monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda usage, name, uid: name)
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {"backend_account_id": "backend-id"})
+    monkeypatch.setattr(owner, "_worker_openai_access_verifier", lambda fd: fd)
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", lambda unit: ("", "", "retired"))
+    issued = []
+    credentials = SimpleNamespace(_qualify_openai_profile_batch=lambda _: ((
+        account.account_id, replace(profile, binding_id="hmac-sha256:" + "a" * 64)
+        if drift == "credential_mismatch" else profile,
+    ),))
+    monkeypatch.setattr(owner, "_lease_worker_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(owner.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *a: "home" not in issued)
+    monkeypatch.setattr(owner, "_publish_managed_home", lambda *a, **k: issued.append("home"))
+    monkeypatch.setattr(owner, "_read_teamlead_home_auth", lambda *a: auth)
+    monkeypatch.setattr(owner, "_publish_managed_runner_overlay", lambda *a, **k: issued.append("overlay"))
+    monkeypatch.setattr(owner, "_attest_managed_runner_view", lambda *a, **k: view)
+    monkeypatch.setattr(root, "_pid1_runner_binding", lambda *a: (1, 2))
+    monkeypatch.setattr(root, "_lease_installed_v1_home_parent", lambda *a: nullcontext(17))
+    monkeypatch.setattr(root, "_lease_worker_project_receiver", lambda **k: nullcontext(("connection", 18)))
+    response = []
+
+    def send(connection, owner_pidfd, frame, raw, *, deadline_ns):
+        assert (connection, owner_pidfd, frame) == ("connection", 18, root.TEAMLEAD_RUNNER_PREPARE_FRAME)
+        reply = owner.prepare_teamlead_runner_once(raw, require_broker=lambda: None, deadline_ns=deadline_ns)
+        if drift == "different_slot":
+            reply = reply.replace(b"c311,c634", b"c311,c635")
+        response.append(reply)
+
+    monkeypatch.setattr(root, "send_worker_owner_request", send)
+    monkeypatch.setattr(root, "receive_worker_project_prepared", lambda *a, **k: response.pop())
+    model = "gpt-6.3-sol" if drift == "latest" else principal.model
+    request = DynamicTeamleadRequest(principal_id, account.account_id, snapshot.generation, model, "low")
+    plan = prepare_dynamic_teamlead(
+        snapshot, request, ProfileBinding(profile.profile_id, profile.binding_id), allow_sol_revision=True,
+    )
+
+    def reserve():
+        return root._lease_prepared_teamlead_runner(
+            1, SPEC, preparation, registry, plan, slot, None, None, deadline_ns=monotonic_ns() + 5_000_000_000,
+        )
+
+    if drift in (None, "latest"):
+        with reserve() as source:
+            assert source._teamlead_slot == slot
+            assert source._teamlead_auth == auth
+            assert source._runner_view.profile == profile_view
+            assert source._binding.home == auth.home
+            assert source._binding.codex_selection.model == model
+        with reserve() as source:
+            assert source._binding.home == auth.home
+        assert issued == ["home", "overlay", "overlay"]
+    else:
+        with pytest.raises(root.RootSystemBusError):
+            with reserve():
+                pytest.fail("unverified Teamleader reached the broker")
+        assert issued == (["home", "overlay"] if drift == "different_slot" else [])
+    assert registry_path.read_bytes() == raw_registry
+
+
 def _mock_worker_observer(monkeypatch, owner, *, uid, gid, home):
     account = SimpleNamespace(pw_name="operator", pw_gid=gid, pw_dir=str(home))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda actual_uid: account if actual_uid == uid else None)
@@ -1511,6 +1627,7 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
         },
         registry_sha256="b" * 64,
         principal_id="v1",
+        teamlead_slots=(),
     )
     expected_release = sha256(root.encode_control_release_v2(SPEC)).hexdigest()
     reads = []
@@ -1550,7 +1667,10 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
         }
         held_selection.append(True)
         try:
-            legacy = SimpleNamespace(admission_lock_identity=(7, 42), owner=(1000, 1000), selected_registry_generation=None)
+            legacy = SimpleNamespace(
+                admission_lock_identity=(7, 42), owner=(1000, 1000),
+                selected_registry_generation=None, teamlead_slots=(),
+            )
             yield lambda: None, legacy, None, digest
         finally:
             held_selection.pop()

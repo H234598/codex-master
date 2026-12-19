@@ -213,6 +213,7 @@ def _managed_worker_project_owner(
         WORKER_HOME_COMMIT_FRAME,
         WORKER_PLAN_PROJECT_FRAME,
         WORKER_RETURN_PROJECT_FRAME,
+        TEAMLEAD_RUNNER_PREPARE_FRAME,
         _NativeEnforcement,
         _OWNER_REQUEST_FRAMES,
         lease_worker_owner_peer,
@@ -231,7 +232,8 @@ def _managed_worker_project_owner(
         from the_hive.fleet_v1_boot_owner import (
             _WorkerProjectPlanOrder,
             bind_worker_project_once, cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
-            prepare_worker_project_handoff_once, qualify_worker_gpt1, return_worker_project_once,
+            prepare_teamlead_runner_once, prepare_worker_project_handoff_once, qualify_worker_gpt1,
+            return_worker_project_once,
         )
         from the_hive.fleet_root_system_bus import RootSystemBusError
 
@@ -334,6 +336,8 @@ def _managed_worker_project_owner(
                     order, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid, operator_gid=account.pw_gid,
                     require_broker=require_broker, deadline_ns=deadline,
                 )
+            elif operation == TEAMLEAD_RUNNER_PREPARE_FRAME:
+                reply = prepare_teamlead_runner_once(order, require_broker=require_broker, deadline_ns=deadline)
             else:
                 reply = cleanup_worker_home_once(order, require_broker=require_broker, deadline_ns=deadline)
             send_worker_project_prepared(connection, reply, deadline_ns=deadline)

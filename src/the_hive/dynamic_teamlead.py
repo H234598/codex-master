@@ -270,7 +270,7 @@ def rank_registered_teamleads(
             principal_id, model = resume_model
             if principal.principal_id != principal_id:
                 continue
-        elif prefer_latest_sol and (principal.profile_id, principal.reasoning) == ("GPT1", "low"):
+        elif prefer_latest_sol and principal.reasoning == "low":
             model = _latest_attested_sol(principal, evidence, now)
         else:
             model = principal.model
@@ -315,9 +315,7 @@ def rank_registered_teamleads(
         if capability is None:
             if evidence.model_invocability.status not in {"unattested", "stale", "complete"}:
                 continue
-            if resume_model is None and (
-                profile_id != "GPT1" or not allow_gpt1_sol_probe
-            ):
+            if profile_id != "GPT1" or (resume_model is None and not allow_gpt1_sol_probe):
                 continue
         elif not _usable_model_capability(capability):
             continue

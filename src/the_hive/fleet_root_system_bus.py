@@ -285,6 +285,7 @@ from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_P
 from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
 from the_hive.fleet_worker_project_handoff import (
     ROOT_WORKER_PROJECT_SOCKET,
+    TEAMLEAD_RUNNER_PREPARE_FRAME,
     WORKER_AUTHORIZATION_FRAME,
     WORKER_BIND_PROJECT_FRAME,
     WORKER_CAPACITY_FRAME,
@@ -1868,6 +1869,33 @@ def _encode_worker_project_prepared(
     ).encode("utf-8")
 
 
+def _decode_privileged_pid1_unit_view(raw_view: dict) -> _PrivilegedPid1UnitView:
+    raw_profile = raw_view["profile"]
+    profile = _Pid1UnitFileProfile(
+        raw_profile["unit_name"], raw_profile["systemd_units_archive_sha256"],
+        _Pid1UnitFileSpec(**raw_profile["fragment"]),
+        tuple(_Pid1UnitFileSpec(**item) for item in raw_profile["drop_ins"]),
+    )
+    return _PrivilegedPid1UnitView(
+        raw_view["boot_id"], raw_view["release_sha256"], profile,
+        tuple(tuple(identity) for identity in raw_view["file_identities"]),
+    )
+
+
+def _bind_isolated_runner_view(
+    view: _PrivilegedPid1UnitView, binding: PendingStartBinding, host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+) -> _Pid1UnitViewAttestation:
+    profile = view.profile
+    unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
+    _validate_pid1_unit_file_profile(binding.release, unit, profile)
+    overlay = _worker_openai_drop_in_path(unit)
+    if tuple(spec.path for spec in profile.drop_ins) not in ((overlay,), (_FEDORA_SERVICE_DROP_IN, overlay)):
+        _fail("pid1_worker_openai_overlay_unverified")
+    _pid1_runner_binding(host, runner_units)
+    return _Pid1UnitViewAttestation(view.boot_id, binding.release, runner_units, profile, view.file_identities)
+
+
 def _bind_worker_project_prepared(
     raw: bytes, lease: UseLease, binding: PendingStartBinding, host: FleetRootRuntimeHost,
     runner_units: RootHostParticipantBinding,
@@ -1875,17 +1903,7 @@ def _bind_worker_project_prepared(
     request = WorkerProjectHandoff.from_lease(lease)
     try:
         fields = json.loads(raw.decode("utf-8"))
-        raw_view = fields["view"]
-        raw_profile = raw_view["profile"]
-        profile = _Pid1UnitFileProfile(
-            raw_profile["unit_name"], raw_profile["systemd_units_archive_sha256"],
-            _Pid1UnitFileSpec(**raw_profile["fragment"]),
-            tuple(_Pid1UnitFileSpec(**item) for item in raw_profile["drop_ins"]),
-        )
-        view = _PrivilegedPid1UnitView(
-            raw_view["boot_id"], raw_view["release_sha256"], profile,
-            tuple(tuple(identity) for identity in raw_view["file_identities"]),
-        )
+        view = _decode_privileged_pid1_unit_view(fields["view"])
         project = DirectoryIdentity(**fields["project"])
         if (
             _encode_worker_project_prepared(request, view, project) != raw
@@ -1896,18 +1914,12 @@ def _bind_worker_project_prepared(
             or (project.dev, project.ino) != (lease.binding.device, lease.binding.inode)
             or not 0 <= project.mode <= 0o177777
             or not stat.S_ISDIR(project.mode)
-            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(profile.drop_ins))
+            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(view.profile.drop_ins))
         ):
             raise ValueError
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         raise RootSystemBusError("root_worker_project_preparation_unverified") from exc
-    unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
-    _validate_pid1_unit_file_profile(binding.release, unit, profile)
-    overlay = _worker_openai_drop_in_path(unit)
-    if tuple(spec.path for spec in profile.drop_ins) not in ((overlay,), (_FEDORA_SERVICE_DROP_IN, overlay)):
-        _fail("pid1_worker_openai_overlay_unverified")
-    _pid1_runner_binding(host, runner_units)
-    return _Pid1UnitViewAttestation(view.boot_id, binding.release, runner_units, profile, view.file_identities), project
+    return _bind_isolated_runner_view(view, binding, host, runner_units), project
 
 
 @dataclass(frozen=True, slots=True)
@@ -3826,6 +3838,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         runner_view: _Pid1UnitViewAttestation | None = None,
         allow_sol_revision: bool = False,
         teamlead_slot: ManagedTeamleadSlot | None = None,
+        teamlead_auth: _StagedV1CanaryAuth | None = None,
     ) -> None:
         if type(registry) is not RootFleetV2RegistryStore:
             _fail("root_agent_start_selection_invalid")
@@ -3841,6 +3854,12 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             or teamlead_slot.mcs_pair != binding.identity.mcs_pair
         ):
             _fail("root_agent_start_selection_invalid")
+        if teamlead_auth is not None and (
+            teamlead_slot is None or type(teamlead_auth) is not _StagedV1CanaryAuth
+            or teamlead_auth.home != binding.home or teamlead_auth.mcs_pair != teamlead_slot.mcs_pair
+            or teamlead_auth.profile != ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id)
+        ):
+            _fail("root_agent_start_selection_invalid")
         self._registry = registry
         self._selection = selection
         self._profile = profile
@@ -3850,6 +3869,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self._runner_view = runner_view
         self._allow_sol_revision = allow_sol_revision
         self._teamlead_slot = teamlead_slot
+        self._teamlead_auth = teamlead_auth
         self._use_lock = Lock()
         self._used = False
         self._owner: tuple[int, Thread] | None = None
@@ -7364,6 +7384,14 @@ class HomeBrokerControlService(dbus.service.Object):
         boot_id: str,
         worker_delivery_enabled: bool = False,
     ) -> None:
+        def start(source, proof, worker_fd, deadline, require_current, activity, **options):
+            return _start_managed_v1_pool_attempt(
+                self, source, proof, worker_fd, deadline, require_current, activity, listener=listener,
+                staged=staged if source._teamlead_auth is None else source._teamlead_auth,
+                relay_assets=relay_assets, runtime_directory=runtime_directory,
+                broker_group=broker_group, native_executable_mode=native_executable_mode, **options,
+            )
+
         def verify_review_input(review: PreparedRootReviewAssignment, selection: AgentStartCodexSelection) -> None:
             process = _NativePid1ProcessOperations()
             with (
@@ -7377,11 +7405,7 @@ class HomeBrokerControlService(dbus.service.Object):
 
         self.run_regular_pool_starts(
             helper, registry, read_usage, reserve,
-            partial(
-                _start_managed_v1_pool_attempt, self, listener=listener, staged=staged,
-                relay_assets=relay_assets, runtime_directory=runtime_directory,
-                broker_group=broker_group, native_executable_mode=native_executable_mode,
-            ),
+            start,
             sessions=sessions,
             model_account_sha256=staged.account_sha256,
             review_boot_id=boot_id,
@@ -7504,14 +7528,17 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("root_agent_start_selection_invalid")
                         require_current()
                         verify_revision = plan.request.model != plan.principal.model
+                        can_challenge_gpt1 = source._teamlead_slot is None and source._profile.profile_id == "GPT1"
                         if resume is not None:
-                            if not request_model(RegularModelChallenge(
+                            if can_challenge_gpt1 and not request_model(RegularModelChallenge(
                                 proof.request_id, plan.request.model, model_account_sha256,
                                 verify_only=True,
                             )):
                                 return False
                             require_current()
-                        elif not evidenced or verify_revision:
+                        elif not evidenced or (verify_revision and can_challenge_gpt1):
+                            if not can_challenge_gpt1:
+                                continue
                             if review is not None:
                                 assert verify_review_input is not None
                                 verify_review_input(review, source._binding.codex_selection)
@@ -9695,6 +9722,51 @@ def _lease_regular_gateway_recovery(
         os.close(stopped)
 
 
+@contextmanager
+def _lease_prepared_teamlead_runner(
+    root_fd: int, release: ControlReleaseSpecV2, preparation: RegularV1Preparation,
+    registry: RootFleetV2RegistryStore, plan: DynamicTeamleadPlan, slot: ManagedTeamleadSlot,
+    host: FleetRootRuntimeHost, runner: RootHostParticipantBinding, *, deadline_ns: int,
+) -> Iterator[_RootRegistryAgentStartSource]:
+    from the_hive.fleet_v1_boot_owner import (
+        _TeamleadRunnerOrder, _encode_teamlead_runner_prepared, _teamlead_runner_binding,
+    )
+
+    order = _TeamleadRunnerOrder(release, plan.request)
+    encoded = order.encode()
+    with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+        send_worker_owner_request(
+            connection, owner_pidfd, TEAMLEAD_RUNNER_PREPARE_FRAME, encoded, deadline_ns=deadline_ns,
+        )
+        raw = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+    try:
+        fields = json.loads(raw.decode("utf-8"))
+        raw_auth = fields["auth"]
+        auth = _StagedV1CanaryAuth(
+            ProfileCredentialBinding(**raw_auth["profile"]), _validate_directory_identity(DirectoryIdentity(**raw_auth["home"])),
+            raw_auth["mcs_pair"], raw_auth["auth_sha256"], raw_auth["account_sha256"],
+        )
+        view = _decode_privileged_pid1_unit_view(fields["view"])
+        if (
+            _encode_teamlead_runner_prepared(encoded, slot, auth, view) != raw
+            or (view.boot_id, view.release_sha256) != (preparation.boot_id, preparation.release_sha256)
+            or auth.mcs_pair != slot.mcs_pair
+            or not _valid_v1_auth_digests(auth.auth_sha256, auth.account_sha256)
+            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(view.profile.drop_ins))
+        ):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, RecursionError, ValueError):
+        _fail("root_teamlead_runner_preparation_unverified")
+    binding = _teamlead_runner_binding(order, slot, auth, preparation)
+    attestation = _bind_isolated_runner_view(view, binding, host, runner)
+    parent = _validate_directory_identity(DirectoryIdentity(**preparation.inputs["home_parent"]))
+    with _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd:
+        yield _RootRegistryAgentStartSource(
+            registry, plan.request, plan.profile_binding, binding, home_fd, parent,
+            runner_view=attestation, allow_sol_revision=True, teamlead_slot=slot, teamlead_auth=auth,
+        )
+
+
 def _serve_installed_regular_v1(
     service: HomeBrokerControlService,
     listener: socket.socket,
@@ -9764,7 +9836,19 @@ def _serve_installed_regular_v1(
         def reserve(selected: DynamicTeamleadPlan, _repository: str, deadline_ns: int):
             _pid1_now(deadline_ns)
             if not _matches_prepared_v1_pool_scope(selected, preparation.principal_id, profile):
-                yield None
+                slot = next((
+                    slot for account, slot in preparation.teamlead_slots
+                    if (account, slot.principal_id, slot.profile_id)
+                    == (selected.request.account_id, selected.request.agent_id, selected.profile_binding.profile_id)
+                ), None)
+                if slot is None:
+                    yield None
+                else:
+                    with _lease_prepared_teamlead_runner(
+                        root_fd, release, preparation, registry, selected, slot, service._host, runner,
+                        deadline_ns=deadline_ns,
+                    ) as source:
+                        yield source
                 return
             request = selected.request
             binding = PendingStartBinding(
