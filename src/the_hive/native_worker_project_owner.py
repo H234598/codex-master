@@ -1013,14 +1013,22 @@ def serve_child() -> int:
             lifecycle = WorktreeLifecycleStore(runtime.state)
             with lifecycle.hold_owner_inputs():
                 lease = request.resolve(lifecycle, request.principal_id)
-                with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
+                source = lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd)
+                with source as descriptor:
                     body = _encode_lease(lease)
+                    rights = [
+                        (socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", descriptor)),
+                    ]
                     if len(body) > _LEASE_BYTES or channel.sendmsg(
-                        [body], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", descriptor))],
+                        [body], rights,
                     ) != len(body):
-                        raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
+                        raise WorkerProjectHandoffError(
+                            "native_worker_project_lease_unverified",
+                        )
                     if channel.recv(1):
-                        raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
+                        raise WorkerProjectHandoffError(
+                            "native_worker_project_lease_unverified",
+                        )
     return 0
 
 

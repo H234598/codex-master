@@ -6,11 +6,13 @@ from pathlib import Path
 import re
 import select
 import socket
-from struct import Struct
 import sys
+from struct import Struct
 from time import monotonic_ns
 
-from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _REGULAR_REQUEST_BUDGET_NS, _require_live, _send, _wait
+from the_hive.dynamic_teamlead_gateway_socket import (
+    _CREDENTIALS, _REGULAR_REQUEST_BUDGET_NS, _require_live, _send, _wait,
+)
 from the_hive.fleet_home_broker_protocol import _mcs
 from the_hive.mcp_runtime_surface import (
     MCPFrameError, _error, _initialize, _result, _unknown_method, _valid_id,
@@ -138,7 +140,9 @@ def worker_order_cli(arguments: list[str]) -> int:
         return 64
     try:
         order = TeamleadWorkerOrder(request, repo, package, int(version))
-        result = submit_worker_order(order, deadline_ns=monotonic_ns() + WORKER_ORDER_BUDGET_NS)
+        result = submit_worker_order(
+            order, deadline_ns=monotonic_ns() + WORKER_ORDER_BUDGET_NS,
+        )
     except SpawnDenied:
         sys.stderr.write("Invalid Worker order.\n")
         return 64
@@ -155,7 +159,9 @@ def _call_worker_order(params: object) -> dict[str, object]:
     try:
         encoded = json.dumps(params["arguments"], separators=(",", ":"), ensure_ascii=False).encode()
         order = TeamleadWorkerOrder.decode(encoded)
-        status = submit_worker_order(order, deadline_ns=monotonic_ns() + WORKER_ORDER_BUDGET_NS)
+        status = submit_worker_order(
+            order, deadline_ns=monotonic_ns() + WORKER_ORDER_BUDGET_NS,
+        )
     except (KeyError, SpawnDenied, UnicodeError, RecursionError):
         status = "invalid_worker_order"
     except (NativeBindingError, OSError, ValueError):

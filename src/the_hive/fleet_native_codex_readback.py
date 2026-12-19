@@ -716,15 +716,18 @@ def _managed_role_parameters(
         if worker_workspace is not None:
             _readback_error()
         from the_hive.fleet_worker_order_ingress import (
-            WORKER_ORDER_MCP_NAME, WORKER_ORDER_MCP_TOOL, WORKER_ORDER_REPLY_RESERVE_SECONDS,
+            WORKER_ORDER_MCP_NAME,
+            WORKER_ORDER_MCP_TOOL,
+            WORKER_ORDER_REPLY_RESERVE_SECONDS,
             WORKER_ORDER_TIMEOUT_SECONDS,
         )
 
+        timeout = WORKER_ORDER_TIMEOUT_SECONDS + WORKER_ORDER_REPLY_RESERVE_SECONDS
         return {"config": {
             f"mcp_servers.{WORKER_ORDER_MCP_NAME}": {
                 "command": "/usr/libexec/the-hive-agent-launcher",
                 "args": ["worker-order-mcp"],
-                "tool_timeout_sec": WORKER_ORDER_TIMEOUT_SECONDS + WORKER_ORDER_REPLY_RESERVE_SECONDS,
+                "tool_timeout_sec": timeout,
                 "tools": {WORKER_ORDER_MCP_TOOL: {"approval_mode": "approve"}},
             },
         }}

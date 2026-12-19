@@ -305,9 +305,14 @@ from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
 )
 from the_hive.fleet_worker_order_ingress import (
-    WORKER_ORDER_BUDGET_NS, WORKER_ORDER_PACKET_MAX_BYTES, WORKER_ORDER_REPLY_RESERVE_SECONDS,
-    WORKER_ORDER_REQUEST_ID, WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT,
-    read_worker_order_request, send_worker_order_result,
+    WORKER_ORDER_BUDGET_NS,
+    WORKER_ORDER_PACKET_MAX_BYTES,
+    WORKER_ORDER_REPLY_RESERVE_SECONDS,
+    WORKER_ORDER_REQUEST_ID,
+    WORKER_ORDER_SOCKET,
+    WORKER_ORDER_SOCKET_CONTEXT,
+    read_worker_order_request,
+    send_worker_order_result,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
 from the_hive.runtime_process import WorkerServiceScopeIdentity
@@ -4226,7 +4231,8 @@ class _RootManagedPoolSessions:
                     teamlead_id = self._identify_worker_order_teamlead(peer, pidfd)
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
                 payload = _receive_gateway_peer_packet(
-                    connection, peer, pidfd, deadline_ns, limit=WORKER_ORDER_PACKET_MAX_BYTES,
+                    connection, peer, pidfd, deadline_ns,
+                    limit=WORKER_ORDER_PACKET_MAX_BYTES,
                 )
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
                 order, request_deadline = read_worker_order_request(
@@ -4236,7 +4242,9 @@ class _RootManagedPoolSessions:
                     _fail("root_worker_requester_unverified")
             except (OSError, ValueError) as exc:
                 raise RootSystemBusError("root_worker_requester_unverified") from exc
-            yield _AcceptedWorkerOrder(order, teamlead_id, peer, pidfd, self, request_deadline)
+            yield _AcceptedWorkerOrder(
+                order, teamlead_id, peer, pidfd, self, request_deadline,
+            )
 
     def _identify_worker_order_teamlead(self, peer: GatewaySocketPeer, pidfd: int) -> str:
         """Find the adopted Teamleiterin from kernel identity before reading the order."""
@@ -7229,21 +7237,30 @@ class HomeBrokerControlService(dbus.service.Object):
         def handle(connection: socket.socket, deadline: int) -> None:
             with connection:
                 try:
+                    accepted = sessions.lease_worker_order(
+                        connection, None, deadline_ns=deadline,
+                    )
                     with (
-                        sessions.lease_worker_order(connection, None, deadline_ns=deadline) as request,
+                        accepted as request,
                         ExitStack() as project_rollback,
                     ):
                         if cancelled.is_set():
                             return
                         reply_deadline = request.deadline_ns
                         if reply_deadline is None:
-                            _fail("root_worker_requester_unverified")
+                            raise RootSystemBusError("root_worker_requester_unverified")
                         start_deadline = reply_deadline - reply_reserve_ns
                         if start_deadline <= monotonic_ns():
-                            send_worker_order_result(connection, request.pidfd, "not_started", deadline_ns=reply_deadline)
+                            send_worker_order_result(
+                                connection, request.pidfd, "not_started",
+                                deadline_ns=reply_deadline,
+                            )
                             return
                         outcome = dispatch(request, start_deadline, project_rollback)
-                        send_worker_order_result(connection, request.pidfd, outcome["status"], deadline_ns=reply_deadline)
+                        send_worker_order_result(
+                            connection, request.pidfd, outcome["status"],
+                            deadline_ns=reply_deadline,
+                        )
                 except Exception as error:
                     _report_control2_failure(error)
 
@@ -9648,6 +9665,8 @@ def _serve_installed_regular_v1(
     from the_hive.fleet_v1_boot_owner import _CommittedWorkerHome, remote_worker_home_port
     deadline = monotonic_ns() + _REQUEST_BUDGET_NS
     release = service._release
+    if not isinstance(release, ControlReleaseSpecV2):
+        raise RootSystemBusError("control2_regular_preparation_invalid")
     boot = _control2_boot_id()
     manifest_sha256 = sha256(encode_control_release_v2(release)).hexdigest()
     if (preparation.boot_id, preparation.release_sha256) != (boot, manifest_sha256):
@@ -9793,7 +9812,11 @@ def _serve_installed_regular_v1(
             closing(_RootManagedPoolSessions(service._host)) as sessions,
             ExitStack() as ingress,
         ):
-            def dispatch_worker(request: _AcceptedWorkerOrder, expires: int, project_rollback: ExitStack) -> dict[str, str]:
+            def dispatch_worker(
+                request: _AcceptedWorkerOrder,
+                expires: int,
+                project_rollback: ExitStack,
+            ) -> dict[str, str]:
                 with registry._lease_current_snapshot() as snapshot:
                     profiles = registered_worker_account_profiles(snapshot)
                 approval = sessions.read_worker_assignment(
@@ -9917,8 +9940,10 @@ def _serve_installed_regular_v1(
                 outcome = provider.start_worker(
                     accepted_order=request, deadline_ns=expires,
                     projection=_DynamicWorkerProjectionPortV1(project),
-                    home=partial(remote_worker_home_port, provider=provider, release=release,
-                                 require_current_slot=require_slot, deadline_ns=expires),
+                    home=partial(
+                        remote_worker_home_port, provider=provider, release=release,
+                        require_current_slot=require_slot, deadline_ns=expires,
+                    ),
                     prepare=prepare, launch=launch,
                 )
                 if outcome["status"] == "started":
