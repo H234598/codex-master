@@ -7504,7 +7504,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 rank, prefer_latest_sol=resume is None and review is None, resume_model=resume_model,
             )
             initial, _ = rank_request()
-            for plan in initial:
+            for index, plan in enumerate(initial):
                 if review is not None and review.agent_id != plan.request.agent_id:
                     continue
                 account_id = plan.request.account_id
@@ -7559,6 +7559,10 @@ class HomeBrokerControlService(dbus.service.Object):
                                 proof.request_id, plan.request.model, model_account_sha256,
                                 verify_only=verify_revision,
                             )):
+                                if review is None and any(
+                                    alternative in plans for alternative in initial[index + 1:]
+                                ):
+                                    continue
                                 _fail("root_agent_start_selection_invalid")
                             _, evidenced = rank_request(plan)
                             if not evidenced:
