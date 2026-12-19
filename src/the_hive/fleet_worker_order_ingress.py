@@ -10,6 +10,7 @@ import sys
 from time import monotonic_ns
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _REGULAR_REQUEST_BUDGET_NS, _require_live, _send, _wait
+from the_hive.fleet_home_broker_protocol import _mcs
 from the_hive.mcp_runtime_surface import (
     MCPFrameError, _error, _initialize, _result, _unknown_method, _valid_id,
     read_mcp_message, write_mcp_message,
@@ -21,11 +22,12 @@ from the_hive.worker_spawn_ledger import TEAMLEAD_WORKER_ORDER_MAX_BYTES, SpawnD
 
 WORKER_ORDER_SOCKET = Path("/run/the-hive-home-broker/worker-order.sock")
 WORKER_ORDER_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-# An enforcing host can report the Broker's full socket range through SO_PEERSEC.
-_BROKER_SOCKET_CONTEXTS = frozenset({
-    b"system_u:system_r:the_hive_home_broker_t:s0",
-    b"system_u:system_r:the_hive_home_broker_t:s0-s0:c0.c1023",
-})
+_BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
+_BROKER_SOCKET_CONTEXTS = frozenset(
+    {_BROKER_CONTEXT, _BROKER_CONTEXT + b"-s0:c0.c1023"}
+)
+_CALLER_CONTEXT = Path("/proc/self/attr/current")
+_CALLER_CONTEXT_PREFIX = b"system_u:system_r:the_hive_agent_t:s0:"
 WORKER_ORDER_SOCKET_CONTEXT = b"system_u:object_r:the_hive_home_broker_stdio_t:s0"
 _RESULTS = frozenset({b"started", b"denied", b"not_started", b"quarantined", b"quarantine_unconfirmed"})
 _MAX_RESULT = max(map(len, _RESULTS))
@@ -59,7 +61,23 @@ def _require_worker_order_broker(connection: socket.socket) -> None:
         connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size),
     )
     context = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERSEC, 255)
-    if pid <= 0 or (uid, gid) != (0, 0) or context.rstrip(b"\0") not in _BROKER_SOCKET_CONTEXTS:
+    context = context.rstrip(b"\0")
+    if pid <= 0 or (uid, gid) != (0, 0):
+        raise ValueError("Worker order broker unverified")
+    if context in _BROKER_SOCKET_CONTEXTS:
+        return
+    if not context.startswith(_BROKER_CONTEXT + b":"):
+        raise ValueError("Worker order broker unverified")
+
+    # SELinux copies the connecting socket's categories to the accepted socket.
+    caller = _CALLER_CONTEXT.read_bytes().rstrip(b"\0\n")
+    if not caller.startswith(_CALLER_CONTEXT_PREFIX):
+        raise ValueError("Worker order broker unverified")
+    try:
+        mcs_pair = _mcs(caller.removeprefix(_CALLER_CONTEXT_PREFIX).decode("ascii"))
+    except ValueError as exc:
+        raise ValueError("Worker order broker unverified") from exc
+    if context != _BROKER_CONTEXT + b":" + mcs_pair.encode("ascii"):
         raise ValueError("Worker order broker unverified")
 
 
