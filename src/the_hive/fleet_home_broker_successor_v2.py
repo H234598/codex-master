@@ -63,6 +63,7 @@ _LIMIT = 32 * 1024 * 1024
 _PENDING_POINTER = "current-v2.successor"
 _ERROR = "host_successor_receipt_unverified"
 _LEDGER_ERROR = "host_worker_ledger_unverified"
+_TEAMLEAD_POOL_ERROR = "host_teamlead_pool_publication_unverified"
 _WORKER_RELAY_TEMPLATES = frozenset(
     "/usr/lib/systemd/system/" + path.rsplit("/", 1)[1]
     for path in _WORKER_SYSTEMD_MODES.keys() - _CANARY_SYSTEMD_MODES.keys()
@@ -205,36 +206,13 @@ def _advance_journaled_asset(
     if old is not None and owned is None:
         raise stage._InstallStageError("host_successor_asset_not_owned")
     directory_path, _, name = new.target.rpartition("/")
-    # A recorded new inode permits recognizing an interrupted exchange by
-    # readback, without adopting an identical file with unknown ownership.
-    if pending is not None:
-        try:
-            current = stage._read_host_asset_pin(root, new, _OWNER)
-        except stage._InstallStageError:
-            pass
-        else:
-            with host._lease_parent(root, new.target, _OWNER) as (parent, name):
-                if (
-                    list(stage._identity(os.fstat(parent))) != pending["parent"]
-                    or list(current.identity) != pending["file"]
-                    or stage._identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != current.identity
-                ):
-                    raise stage._InstallStageError(_ERROR)
-                if not committed:
-                    verify()
-                    os.fsync(parent)
-            return pending
+    if pending is not None and _confirm_journaled_replacement(
+        root, new, pending, verify=None if committed else verify,
+    ):
+        return pending
     if committed:
         raise stage._InstallStageError(_ERROR)
-    original = None
-    if old is None:
-        with host._lease_parent(root, new.target, _OWNER) as (parent, name):
-            if not filesystem._lstat_absent(parent, name):
-                raise stage._InstallStageError("host_successor_asset_not_owned")
-    else:
-        original = stage._read_host_asset_pin(root, old, _OWNER)
-        if list(original.identity) != owned["file"]:
-            raise stage._InstallStageError(_ERROR)
+    original = _original_journaled_asset(root, old, new.target, owned)
     temporary = ".the-hive-v2-" + sha256((transaction_id + new.target).encode()).hexdigest()[:32]
     staged_asset = replace(new, target=f"{directory_path}/{temporary}")
     (prepared,) = stage._install_host_asset_projection(root, (staged_asset,), _OWNER)
@@ -262,6 +240,65 @@ def _advance_journaled_asset(
     return next_owned
 
 
+def _confirm_journaled_replacement(
+    root: int, asset: stage._ControlReleaseHostAsset, pending: dict, *, verify: Callable[[], None] | None,
+) -> bool:
+    """Recognize a completed rename by its recorded inode."""
+    try:
+        current = stage._read_host_asset_pin(root, asset, _OWNER)
+    except stage._InstallStageError:
+        return False
+    with host._lease_parent(root, asset.target, _OWNER) as (parent, name):
+        if (
+            list(stage._identity(os.fstat(parent))) != pending["parent"]
+            or list(current.identity) != pending["file"]
+            or stage._identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != current.identity
+        ):
+            raise stage._InstallStageError(_ERROR)
+        if verify is not None:
+            verify()
+            os.fsync(parent)
+    return True
+
+
+def _original_journaled_asset(
+    root: int, old: stage._ControlReleaseHostAsset | None, target: str, owned: dict | None,
+) -> stage._ControlReleaseHostAssetPin | None:
+    if old is None:
+        with host._lease_parent(root, target, _OWNER) as (parent, name):
+            if not LocalFleetHomeV2Filesystem()._lstat_absent(parent, name):
+                raise stage._InstallStageError("host_successor_asset_not_owned")
+        return None
+    if owned is None:
+        raise stage._InstallStageError("host_successor_asset_not_owned")
+    original = stage._read_host_asset_pin(root, old, _OWNER)
+    if list(original.identity) != owned["file"]:
+        raise stage._InstallStageError(_ERROR)
+    return original
+
+
+def _pending_teamlead_registry_swap(
+    pending: dict | None, pin: stage._ControlReleaseHostAssetPin, parent: list[int],
+    plan_sha256: str, original_sha256: str, candidate_sha256: str,
+) -> tuple[list[int], dict | None]:
+    if pending is None:
+        if pin.sha256 != original_sha256:
+            raise stage._InstallStageError(_TEAMLEAD_POOL_ERROR)
+        return list(pin.identity), None
+    old_inode, replacement = pending["previous"], pending["replacement"]
+    if (
+        pending["plan_sha256"] != plan_sha256
+        or not host._valid_identity(old_inode)
+        or not host._valid_identity(replacement.get("file"))
+        or replacement.get("parent") != parent
+        or (list(pin.identity), pin.sha256) not in (
+            (old_inode, original_sha256), (replacement["file"], candidate_sha256),
+        )
+    ):
+        raise stage._InstallStageError(_TEAMLEAD_POOL_ERROR)
+    return old_inode, replacement
+
+
 def _publish_prepared_teamlead_enrollment(
     root: int, journal: int, prepared: "_PlannedTeamleadPoolEnrollment", *,
     verify: Callable[[], None],
@@ -269,7 +306,7 @@ def _publish_prepared_teamlead_enrollment(
     """Publish the new Registry inode and base in the existing selection journal."""
     from the_hive.fleet_v1_boot_owner import _PlannedTeamleadPoolEnrollment
 
-    error = "host_teamlead_pool_publication_unverified"
+    error = _TEAMLEAD_POOL_ERROR
     if type(prepared) is not _PlannedTeamleadPoolEnrollment:
         raise stage._InstallStageError(error)
     evidence = prepared.evidence
@@ -320,22 +357,9 @@ def _publish_prepared_teamlead_enrollment(
     ):
         raise stage._InstallStageError(error)
     parent = authority["state_source"]["objects"][0]
-    if pending is None:
-        if pin.sha256 != evidence["registry_sha256"]:
-            raise stage._InstallStageError(error)
-        old_inode, replacement = list(pin.identity), None
-    else:
-        old_inode, replacement = pending["previous"], pending["replacement"]
-        if (
-            pending["plan_sha256"] != route["plan_sha256"]
-            or not host._valid_identity(old_inode)
-            or not host._valid_identity(replacement.get("file"))
-            or replacement.get("parent") != parent
-            or (list(pin.identity), pin.sha256) not in (
-                (old_inode, evidence["registry_sha256"]), (replacement["file"], expected_live),
-            )
-        ):
-            raise stage._InstallStageError(error)
+    old_inode, replacement = _pending_teamlead_registry_swap(
+        pending, pin, parent, route["plan_sha256"], evidence["registry_sha256"], expected_live,
+    )
 
     new = replace(registry, member=replace(registry.member, data=prepared.registry))
     old = registry if pin.sha256 != expected_live else None
@@ -397,7 +421,7 @@ def apply_prepared_teamlead_enrollment(
         _require_worker_home_parent,
     )
 
-    error = "host_teamlead_pool_publication_unverified"
+    error = _TEAMLEAD_POOL_ERROR
     release_sha = sha256(encode_control_release_v2(release)).hexdigest()
     if type(evidence) is not dict or evidence.get("release_sha256") != release_sha:
         raise stage._InstallStageError(error)

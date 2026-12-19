@@ -210,6 +210,7 @@ def _managed_worker_project_owner(
         WORKER_CAPACITY_RELEASE,
         WORKER_CAPACITY_RELEASED,
         WORKER_CAPACITY_REQUEST,
+        WORKER_HOME_CLEANUP_FRAME,
         WORKER_HOME_COMMIT_FRAME,
         WORKER_PLAN_PROJECT_FRAME,
         WORKER_RETURN_PROJECT_FRAME,
@@ -256,6 +257,15 @@ def _managed_worker_project_owner(
     def borrow(request, owner_pidfd, deadline):
         with host_operator() as operator, borrow_operator_worktree(request, owner_pidfd, deadline, **operator) as source:
             yield source
+
+    preparation_handlers = {
+        WORKER_HOME_COMMIT_FRAME: partial(
+            commit_worker_home_once, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid,
+            operator_gid=account.pw_gid,
+        ),
+        WORKER_HOME_CLEANUP_FRAME: cleanup_worker_home_once,
+        TEAMLEAD_RUNNER_PREPARE_FRAME: prepare_teamlead_runner_once,
+    }
 
     def serve(connection: socket.socket) -> None:
         received_at = monotonic_ns()
@@ -331,15 +341,8 @@ def _managed_worker_project_owner(
                 reply = return_worker_project_once(order, finish=finish, require_broker=require_broker, deadline_ns=deadline)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return
-            elif operation == WORKER_HOME_COMMIT_FRAME:
-                reply = commit_worker_home_once(
-                    order, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid, operator_gid=account.pw_gid,
-                    require_broker=require_broker, deadline_ns=deadline,
-                )
-            elif operation == TEAMLEAD_RUNNER_PREPARE_FRAME:
-                reply = prepare_teamlead_runner_once(order, require_broker=require_broker, deadline_ns=deadline)
             else:
-                reply = cleanup_worker_home_once(order, require_broker=require_broker, deadline_ns=deadline)
+                reply = preparation_handlers[operation](order, require_broker=require_broker, deadline_ns=deadline)
             send_worker_project_prepared(connection, reply, deadline_ns=deadline)
 
     return serve
