@@ -229,6 +229,7 @@ def _managed_worker_project_owner(
 
     with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as root, _lease_system_site_paths(root):
         from the_hive.fleet_v1_boot_owner import (
+            _WorkerProjectPlanOrder,
             bind_worker_project_once, cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
             prepare_worker_project_handoff_once, qualify_worker_gpt1, return_worker_project_once,
         )
@@ -236,6 +237,7 @@ def _managed_worker_project_owner(
 
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
     from the_hive.fleet_control_release_v2 import decode_control_release_v2
+    from the_hive.fleet_worker_order_ingress import WORKER_ORDER_BUDGET_NS
     from the_hive.native_worker_project_owner import (
         bind_operator_worker_runtime, borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
         lease_worker_operator_image, plan_operator_worker_project, return_operator_worker_project,
@@ -254,7 +256,8 @@ def _managed_worker_project_owner(
             yield source
 
     def serve(connection: socket.socket) -> None:
-        deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+        received_at = monotonic_ns()
+        deadline = received_at + _REGULAR_REQUEST_BUDGET_NS
         with lease_worker_owner_peer(connection, _NativeEnforcement(), deadline_ns=deadline) as (
             broker_pidfd, credentials, operation,
         ):
@@ -295,6 +298,10 @@ def _managed_worker_project_owner(
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return
             elif operation == WORKER_PLAN_PROJECT_FRAME:
+                deadline = _WorkerProjectPlanOrder.decode(order).bounded_deadline(
+                    deadline, received_at + WORKER_ORDER_BUDGET_NS,
+                )
+
                 def plan(query: bytes, projection: tuple[int, int, str]) -> bytes:
                     with host_operator() as operator:
                         return plan_operator_worker_project(
