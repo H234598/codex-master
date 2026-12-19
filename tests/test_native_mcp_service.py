@@ -4,6 +4,37 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_project_runtime_respects_inherited_descriptor_limits(self):
+        import resource
+        from unittest.mock import patch
+
+        from the_hive import native_worker_project_owner
+
+        for soft, hard, expected in (
+            (1024, 524288, (4096, 524288)),
+            (1024, 2048, (2048, 2048)),
+            (1024, resource.RLIM_INFINITY, (4096, resource.RLIM_INFINITY)),
+            (8192, 524288, None),
+            (resource.RLIM_INFINITY, resource.RLIM_INFINITY, None),
+        ):
+            with (
+                self.subTest(soft=soft, hard=hard),
+                patch.object(resource, "getrlimit", return_value=(soft, hard)) as read_limit,
+                patch.object(resource, "setrlimit") as set_limit,
+                patch("the_hive.server.build_current_hive_runtime") as build_runtime,
+            ):
+                def verify_limit(**_):
+                    if expected is None:
+                        set_limit.assert_not_called()
+                    else:
+                        set_limit.assert_called_once_with(resource.RLIMIT_NOFILE, expected)
+                    return self
+
+                build_runtime.side_effect = verify_limit
+                self.assertIs(native_worker_project_owner._worker_project_runtime(), self)
+                build_runtime.assert_called_once_with(repository_roots=None, materialize_principals=False)
+                read_limit.assert_called_once_with(resource.RLIMIT_NOFILE)
+
     def test_worker_capacity_accepts_only_green_resources_or_the_separate_model_check(self):
         from the_hive.native_worker_project_owner import _worker_capacity_ready
 
