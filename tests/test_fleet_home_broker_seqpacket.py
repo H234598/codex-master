@@ -3251,6 +3251,8 @@ with open(legacy, "rb") as contender:
         with seqpacket.lease_agent_start_listener(pin) as listener:
             assert mode == "valid" and listener.fileno() == 3
             assert not os.get_inheritable(4)
+            with open(legacy, "rb") as project_reader:
+                fcntl.flock(project_reader, fcntl.LOCK_SH | fcntl.LOCK_NB)
             try:
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except BlockingIOError:

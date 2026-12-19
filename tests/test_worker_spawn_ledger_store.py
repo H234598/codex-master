@@ -1447,9 +1447,17 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
         return None if drift == "selection" and len(scope_reads) == 2 else installed
 
     @contextmanager
-    def selection(_fd, release, actual_boot, digest, stage):
+    def selection(_fd, release, actual_boot, digest, stage, *, shared_admission):
         assert (release, actual_boot, digest) == (expected_release, boot, installed.registry_sha256)
-        assert stage["mcs_pair"] == "c1,c9"
+        assert shared_admission is True
+        assert stage == {
+            "profile": "GPT1",
+            "credential_binding_id": installed.inputs["credential_binding_id"],
+            "home": [7, 8, stat.S_IFDIR | 0o700],
+            "mcs_pair": "c1,c9",
+            "auth_sha256": installed.inputs["staged_auth_sha256"],
+            "account_sha256": installed.inputs["backend_account_sha256"],
+        }
         held_selection.append(True)
         try:
             legacy = SimpleNamespace(admission_lock_identity=(7, 42), owner=(1000, 1000))
@@ -1483,7 +1491,6 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
     monkeypatch.setattr(root, "_installed_preparation_participants", lambda values, **_: values)
     monkeypatch.setattr(fleet_v1_boot_owner, "_require_pid1_state_owner", lambda *_args: None)
     monkeypatch.setattr(fleet_v1_boot_owner, "_require_installed_v1_selection", selection)
-    monkeypatch.setattr(fleet_v1_boot_owner, "_v1_stage_scope", lambda _a, _p, slot: {"mcs_pair": slot})
     monkeypatch.setattr(
         fleet_v1_boot_owner, "legacy_admission_identity",
         lambda _inputs: (7, 43 if drift == "admission" else 42, 1000, 1000),

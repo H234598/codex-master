@@ -97,6 +97,26 @@ def test_legacy_source_reader_refuses_when_spawn_admission_is_held(tmp_path):
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+def test_worker_legacy_source_reader_preserves_the_spawn_fence(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, snapshot, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    admission = tmp_path / "locks" / "spawn-admission.lock"
+    with _directory(tmp_path) as root, admission.open("rb") as incumbent:
+        fcntl.flock(incumbent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        with pytest.raises(selection._InstallStageError, match="legacy_registry_source_unverified"):
+            with selection._lease_legacy_source(root, pin):
+                pytest.fail("the installer entered while the broker held admission")
+        with selection._lease_legacy_source(root, pin, shared_admission=True) as (read_source, _):
+            assert read_source() == snapshot
+            for path in (legacy / "mutation.lock", legacy / "registry.lock", admission):
+                with path.open("rb") as contender, pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with admission.open("rb") as contender, pytest.raises(BlockingIOError):
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
 @pytest.mark.parametrize("replace_directory", [False, True])
 def test_legacy_source_reader_rechecks_admission_identity(tmp_path, replace_directory):
     from the_hive import fleet_home_broker_selection_v2 as selection
