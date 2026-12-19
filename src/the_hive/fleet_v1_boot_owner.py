@@ -1454,6 +1454,31 @@ class _WorkerProjectPlanOrder:
             raise root.RootSystemBusError("root_worker_project_plan_unverified") from error
 
 
+def _available_managed_runner_slot(
+    principal_id: str, home_parent: int, *, deadline_ns: int,
+) -> str | None:
+    """Find a candidate with no Home and no live unit under the caller's owner lease."""
+    filesystem = LocalFleetHomeV2Filesystem()
+    for attempt in range(32):
+        root._pid1_now(deadline_ns)
+        candidate = sha256(f"{principal_id}:{attempt}".encode("ascii")).digest()
+        low, high = sorted((
+            int.from_bytes(candidate[:2], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
+            int.from_bytes(candidate[2:4], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
+        ))
+        if low == high:
+            continue
+        pair = f"c{low},c{high}"
+        home = root.agent_start_home_path_for_mcs(pair).rsplit("/", 1)[-1]
+        if not filesystem._lstat_absent(home_parent, home):
+            continue
+        if worker_service_unit_snapshot(root.agent_unit_name_for_mcs(pair)) in (
+            ("", "", "retired"), ("", "", "not-found"),
+        ):
+            return pair
+    return None
+
+
 def plan_worker_project_once(
     raw: bytes, *,
     plan: Callable[[bytes, tuple[int, int, str]], bytes],
@@ -1512,25 +1537,10 @@ def plan_worker_project_once(
             ):
                 root._fail("root_worker_project_plan_unverified")
             require_broker()
-            filesystem = LocalFleetHomeV2Filesystem()
-            for attempt in range(32):
-                root._pid1_now(deadline_ns)
-                candidate = sha256(f"{query.worker_id}:{attempt}".encode("ascii")).digest()
-                low, high = sorted((
-                    int.from_bytes(candidate[:2], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
-                    int.from_bytes(candidate[2:4], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
-                ))
-                if low == high:
-                    continue
-                pair = f"c{low},c{high}"
-                home = root.agent_start_home_path_for_mcs(pair).rsplit("/", 1)[-1]
-                if not filesystem._lstat_absent(authority.home_parent, home):
-                    continue
-                if worker_service_unit_snapshot(root.agent_unit_name_for_mcs(pair)) in (
-                    ("", "", "retired"), ("", "", "not-found"),
-                ):
-                    break
-            else:
+            pair = _available_managed_runner_slot(
+                query.worker_id, authority.home_parent, deadline_ns=deadline_ns,
+            )
+            if pair is None:
                 root._fail("root_worker_project_plan_slot_unavailable")
             require_broker()
             response = plan(query.encode(), (broker_group, order.fence, pair))
