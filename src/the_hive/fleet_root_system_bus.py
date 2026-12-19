@@ -171,6 +171,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartExecutablePin,
     BindingExpectation,
     DirectoryIdentity,
+    ManagedTeamleadSlot,
     MAX_CHPB_DEVICE,
     MAX_CHPB_GENERATION,
     MAX_CHPB_INODE,
@@ -3824,8 +3825,21 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         *,
         runner_view: _Pid1UnitViewAttestation | None = None,
         allow_sol_revision: bool = False,
+        teamlead_slot: ManagedTeamleadSlot | None = None,
     ) -> None:
         if type(registry) is not RootFleetV2RegistryStore:
+            _fail("root_agent_start_selection_invalid")
+        if teamlead_slot is not None and (
+            type(teamlead_slot) is not ManagedTeamleadSlot
+            or type(selection) is not DynamicTeamleadRequest
+            or type(profile) is not ProfileBinding
+            or type(binding) is not PendingStartBinding
+            or type(binding.identity) is not BrokerIdentity
+            or teamlead_slot.principal_id != selection.agent_id
+            or teamlead_slot.principal_id != binding.logical_principal_id
+            or teamlead_slot.profile_id != profile.profile_id
+            or teamlead_slot.mcs_pair != binding.identity.mcs_pair
+        ):
             _fail("root_agent_start_selection_invalid")
         self._registry = registry
         self._selection = selection
@@ -3835,6 +3849,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self._parent_identity = parent_identity
         self._runner_view = runner_view
         self._allow_sol_revision = allow_sol_revision
+        self._teamlead_slot = teamlead_slot
         self._use_lock = Lock()
         self._used = False
         self._owner: tuple[int, Thread] | None = None
@@ -3892,7 +3907,9 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self, principal_id: str, permissions: WorkerPermissionReceipt | None,
     ) -> bool:
         if permissions is None:
-            return self._profile.profile_id == "GPT1"
+            if self._teamlead_slot is None:
+                return self._profile.profile_id == "GPT1"
+            return self._teamlead_slot.principal_id == principal_id
         selection = self._selection
         return (
             type(selection) is _PreparedRootWorkerSelection
@@ -5944,6 +5961,22 @@ class _RootAgentStartAttempt(_NonTransferable):
             _fail("root_worker_project_start_unverified")
         if stdio.worker_project is None and relay.worker_mcs_pair is not None:
             _fail("root_agent_openai_scope_invalid")
+        teamlead_slot = relay.teamlead_slot
+        if (
+            type(self._source) is _RootRegistryAgentStartSource
+            and self._source._teamlead_slot != teamlead_slot
+        ):
+            _fail("root_agent_openai_scope_invalid")
+        if teamlead_slot is not None:
+            source = self._source
+            if (
+                type(source) is not _RootRegistryAgentStartSource
+                or stdio.worker_project is not None
+                or teamlead_slot.principal_id != stdio.logical_principal_id
+                or teamlead_slot.mcs_pair != binding.identity.mcs_pair
+                or teamlead_slot.profile_id != source._profile.profile_id
+            ):
+                _fail("root_agent_openai_scope_invalid")
         observer._check_owner(deadline)
         service = observer._service(unit, deadline)
         if (
@@ -5988,6 +6021,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 worker_view=stdio.worker_project[0] if stdio.worker_project is not None else None,
                 worker_principal_id=stdio.logical_principal_id if stdio.worker_project is not None else None,
                 worker_write_roots=stdio.worker_project[1].write_roots if stdio.worker_project is not None else (),
+                teamlead_slot=teamlead_slot,
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -8528,6 +8562,8 @@ def _start_managed_v1_pool_attempt(
         _fail("root_agent_openai_scope_invalid")
     prepared = source._binding
     view = source._runner_view
+    teamlead_slot = source._teamlead_slot
+    isolated_relay = worker_project is not None or teamlead_slot is not None
     if worker_project is not None:
         if type(proof) is not _ManagedWorkerStartAuthorization or proof.selection is not source._selection:
             _fail("root_worker_project_start_unverified")
@@ -8569,7 +8605,7 @@ def _start_managed_v1_pool_attempt(
         or native_executable_mode not in (0o555, 0o755)
     ):
         _fail("root_agent_openai_scope_invalid")
-    if worker_project is not None:
+    if isolated_relay:
         unit = agent_unit_name_for_mcs(staged.mcs_pair)
         worker_overlay = _worker_openai_drop_in_path(unit)
         if view.profile.unit_name != unit or tuple(spec.path for spec in view.profile.drop_ins) not in (
@@ -8618,7 +8654,7 @@ def _start_managed_v1_pool_attempt(
         selected_relay_assets = tuple(
             asset for asset in relay_assets
             if asset.target == _FEDORA_SERVICE_DROP_IN
-            or (asset.target in _WORKER_OPENAI_RELAY_PATHS) == (worker_project is not None)
+            or (asset.target in _WORKER_OPENAI_RELAY_PATHS) == isolated_relay
         )
         for asset in selected_relay_assets:
             spec = _Pid1UnitFileSpec(asset.target, asset.mode, asset.sha256, "host")
@@ -8641,7 +8677,7 @@ def _start_managed_v1_pool_attempt(
             None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=deadline_ns,
         )
         stop_worker = None
-        if worker_project is not None:
+        if isolated_relay:
             worker_unit = OpenAICanaryInstalledUnit(
                 view.profile.unit_name, view.profile.fragment.path,
                 tuple(item.path for item in view.profile.drop_ins),
@@ -8662,7 +8698,7 @@ def _start_managed_v1_pool_attempt(
             "deadline_ns": deadline_ns, "manager": manager,
         }
         release_digest = sha256(encode_control_release_v2(prepared.release)).hexdigest()
-        if worker_project is None:
+        if not isolated_relay:
             relay_units = qualify_openai_canary_boot_units(selected_relay_assets, **relay_options)
             relay_context = _lease_openai_v1_relay(
                 proof.request_id, view.boot_id, release_digest, relay_units,
@@ -8677,8 +8713,9 @@ def _start_managed_v1_pool_attempt(
                 proof.request_id, view.boot_id, release_digest, relay_units,
                 runtime_directory, broker_group, deadline_ns=deadline_ns,
                 manager=manager, managed=True,
-                worker_principal_id=prepared.logical_principal_id,
-                worker_mcs_pair=staged.mcs_pair,
+                worker_principal_id=prepared.logical_principal_id if worker_project is not None else None,
+                worker_mcs_pair=staged.mcs_pair if worker_project is not None else None,
+                teamlead_slot=teamlead_slot,
             )
         relay = lifetime.enter_context(relay_context)
         attempt = _RootAgentStartAttempt(

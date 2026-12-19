@@ -16,7 +16,7 @@ import sys
 from threading import Event
 from time import monotonic_ns
 
-from the_hive.fleet_home_broker_protocol import worker_openai_relay_unit_names
+from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot, worker_openai_relay_unit_names
 from the_hive.fleet_openai_canary_proxy import (
     CanaryProxyError,
     _socket_network_namespace_cookie,
@@ -124,6 +124,13 @@ class OpenAICanaryRelayBinding:
     managed: bool = False
     worker_principal_id: str | None = None
     worker_mcs_pair: str | None = None
+    teamlead_slot: ManagedTeamleadSlot | None = None
+
+    @property
+    def slot_mcs_pair(self) -> str | None:
+        if self.teamlead_slot is not None:
+            return self.teamlead_slot.mcs_pair
+        return self.worker_mcs_pair
 
 
 def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> bytes:
@@ -151,7 +158,20 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
         "agent_namespace_cookie": binding.agent_namespace_cookie,
         "deadline_ns": binding.deadline_ns,
     }
-    if binding.worker_mcs_pair is None and binding.worker_principal_id is None:
+    if binding.teamlead_slot is not None:
+        slot = binding.teamlead_slot
+        if (
+            not binding.managed
+            or type(slot) is not ManagedTeamleadSlot
+            or binding.worker_mcs_pair is not None
+            or binding.worker_principal_id is not None
+        ):
+            raise CanaryProxyError("relay_binding_invalid")
+        document.update(
+            schema_version=4, agent=slot.principal_id, profile=slot.profile_id,
+            mcs_pair=slot.mcs_pair,
+        )
+    elif binding.worker_mcs_pair is None and binding.worker_principal_id is None:
         document.update(schema_version=2 if binding.managed else 1, agent="v1", profile="GPT1")
     else:
         if (
@@ -229,15 +249,20 @@ def _decode_binding(
 ) -> OpenAICanaryRelayBinding:
     try:
         document = json.loads(raw.decode("ascii"))
+        schema = document["schema_version"]
         binding = OpenAICanaryRelayBinding(
             activation_id=document["activation_id"],
             boot_id=document["boot_id"],
             release_manifest_sha256=document["release_manifest_sha256"],
             agent_namespace_cookie=document["agent_namespace_cookie"],
             deadline_ns=document["deadline_ns"],
-            managed=document["schema_version"] in (2, 3),
-            worker_principal_id=document["agent"] if document["schema_version"] == 3 else None,
-            worker_mcs_pair=document["mcs_pair"] if document["schema_version"] == 3 else None,
+            managed=schema in (2, 3, 4),
+            worker_principal_id=document["agent"] if schema == 3 else None,
+            worker_mcs_pair=document["mcs_pair"] if schema == 3 else None,
+            teamlead_slot=(
+                ManagedTeamleadSlot(document["agent"], document["profile"], document["mcs_pair"])
+                if schema == 4 else None
+            ),
         )
         if raw != encode_openai_canary_relay_binding(binding):
             raise ValueError
@@ -246,7 +271,7 @@ def _decode_binding(
     if (
         binding.boot_id + "\n" != _BOOT_ID_PATH.read_text(encoding="ascii")
         or binding.release_manifest_sha256 != release_sha256
-        or binding.worker_mcs_pair != worker_mcs_pair
+        or binding.slot_mcs_pair != worker_mcs_pair
         or binding.deadline_ns <= monotonic_ns()
     ):
         raise CanaryProxyError("relay_binding_out_of_scope")

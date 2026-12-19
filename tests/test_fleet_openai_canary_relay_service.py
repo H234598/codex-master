@@ -62,15 +62,18 @@ def test_credential_must_match_live_boot_release_and_deadline(binding, field):
         relay._decode_binding(raw, binding.release_manifest_sha256)
 
 
-def test_worker_credential_only_authorizes_the_bound_slot(binding):
-    worker = replace(
-        binding, managed=True, worker_principal_id="dw-" + "7" * 32,
-        worker_mcs_pair="c1,c9",
+@pytest.mark.parametrize("role", ("worker", "teamlead"))
+def test_managed_credential_only_authorizes_the_bound_slot(binding, role):
+    scope = (
+        {"worker_principal_id": "dw-" + "7" * 32, "worker_mcs_pair": "c1,c9"}
+        if role == "worker"
+        else {"teamlead_slot": relay.ManagedTeamleadSlot("tl-" + "8" * 32, "BW_Work", "c1,c9")}
     )
-    raw = relay.encode_openai_canary_relay_binding(worker)
+    managed = replace(binding, managed=True, **scope)
+    raw = relay.encode_openai_canary_relay_binding(managed)
     assert relay._decode_binding(
         raw, binding.release_manifest_sha256, worker_mcs_pair="c1,c9",
-    ) == worker
+    ) == managed
     with pytest.raises(relay.CanaryProxyError, match="relay_binding_out_of_scope"):
         relay._decode_binding(raw, binding.release_manifest_sha256, worker_mcs_pair="c1,c10")
     with pytest.raises(relay.CanaryProxyError, match="relay_binding_out_of_scope"):

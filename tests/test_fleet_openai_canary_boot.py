@@ -224,10 +224,21 @@ def test_worker_relays_are_bound_to_disjoint_units_and_credentials(monkeypatch, 
     with boot._lease_openai_relay("a" * 32, boot_id, "b" * 64, units, directory, 23, **params) as binding:
         assert binding.worker_mcs_pair == pair
         assert set(active) == {names[0], names[2]}
+        teamlead = boot.ManagedTeamleadSlot("tl-" + "8" * 32, "BW_Work", foreign_pair)
+        with boot._lease_openai_relay(
+            "c" * 32, boot_id, "b" * 64, other_units, directory, 23,
+            deadline_ns=deadline, manager=None, managed=True, teamlead_slot=teamlead,
+        ) as teamlead_binding:
+            assert teamlead_binding.teamlead_slot == teamlead
+            assert teamlead_binding.worker_principal_id is None
+            assert set(active) == {names[0], names[2], other_units[0].name, other_units[2].name}
+        assert set(active) == {names[0], names[2]}
     assert active == {}
     assert credentials == [
         ("worker-openai-relay-c1,c9.json", boot._CREDENTIAL_SOURCE,
          boot.encode_openai_canary_relay_binding(binding)),
+        ("worker-openai-relay-c1,c10.json", boot._CREDENTIAL_SOURCE,
+         boot.encode_openai_canary_relay_binding(teamlead_binding)),
     ]
 
 

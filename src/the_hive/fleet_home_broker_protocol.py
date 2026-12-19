@@ -17,6 +17,8 @@ from the_hive.fleet_registry import (
     DYNAMIC_TEAMLEAD_REASONING_LEVELS,
     _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
     _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH,
+    _PROFILE_ID_RE,
+    _RUNTIME_PRINCIPAL_ID_RE,
     is_dynamic_teamlead_sol_model,
 )
 
@@ -430,6 +432,25 @@ def worker_openai_relay_unit_names(mcs_pair: str) -> tuple[str, str, str]:
         namespace_unit.replace("@.", f"@{instance}."),
         relay_unit.replace("@.", f"@{instance}."),
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ManagedTeamleadSlot:
+    """Bind the same managed Teamleiterin to the launcher and its isolated relay."""
+
+    principal_id: str
+    profile_id: str
+    mcs_pair: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.principal_id) is not str
+            or _RUNTIME_PRINCIPAL_ID_RE.fullmatch(self.principal_id) is None
+            or type(self.profile_id) is not str
+            or _PROFILE_ID_RE.fullmatch(self.profile_id) is None
+        ):
+            _fail(ChpbValidationCode.INVALID_BINDING)
+        agent_unit_name_for_mcs(self.mcs_pair)
 
 
 def _fail(code: ChpbValidationCode):

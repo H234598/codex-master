@@ -27,6 +27,7 @@ from the_hive.fleet_home_broker_client_seqpacket import (
 from the_hive.fleet_home_broker_protocol import (
     AgentStartExecutablePin,
     DirectoryIdentity,
+    ManagedTeamleadSlot,
     MAX_CHPB_DEVICE,
     MAX_CHPB_GENERATION,
     MAX_CHPB_INODE,
@@ -76,6 +77,7 @@ class AgentLauncherPreparationV2:
     worker_view: DirectoryIdentity | None = None
     worker_principal_id: str | None = None
     worker_write_roots: tuple[tuple[str, int, int, str], ...] = ()
+    teamlead_slot: ManagedTeamleadSlot | None = None
 
 
 def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> bytes:
@@ -172,6 +174,15 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
             worker_view=[identity.dev, identity.ino, identity.mode],
             worker_write_roots=prepared.worker_write_roots,
         )
+    if prepared.teamlead_slot is not None:
+        slot = prepared.teamlead_slot
+        if (
+            type(slot) is not ManagedTeamleadSlot
+            or slot.mcs_pair != prepared.mcs_pair
+            or prepared.worker_view is not None
+        ):
+            raise LauncherError("agent launch preparation invalid")
+        document.update(schema_version=4, agent=slot.principal_id, profile=slot.profile_id)
     raw = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
@@ -209,6 +220,10 @@ def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
             worker_write_roots=tuple(
                 (path, device, inode, kind)
                 for path, device, inode, kind in fields.get("worker_write_roots", ())
+            ),
+            teamlead_slot=(
+                ManagedTeamleadSlot(fields["agent"], fields["profile"], fields["mcs_pair"])
+                if fields["schema_version"] == 4 else None
             ),
         )
         if raw == encode_agent_launcher_preparation(prepared):
@@ -447,7 +462,10 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
             cgroup_ino,
             prepared.executable,
             directory,
-            principal_id=prepared.worker_principal_id,
+            principal_id=(
+                prepared.teamlead_slot.principal_id
+                if prepared.teamlead_slot is not None else prepared.worker_principal_id
+            ),
         )
         responder = AgentStartResponderIdentity(
             prepared.broker_pid,
