@@ -146,33 +146,52 @@ def test_v2_worker_order_mcp_uses_the_verified_launcher(monkeypatch, capsys) -> 
     assert submitted == [order]
 
 
-@pytest.mark.parametrize(("context", "uid", "expected"), [
-    (b"system_u:system_r:the_hive_home_broker_t:s0", 0, True),
-    (b"system_u:system_r:the_hive_home_broker_t:s0-s0:c0.c1023", 0, True),
-    (b"system_u:system_r:the_hive_home_broker_t:s0-s0:c0.c1022", 0, False),
-    (b"system_u:system_r:the_hive_agent_t:s0-s0:c0.c1023", 0, False),
-    (b"system_u:system_r:the_hive_home_broker_t:s0-s0:c0.c1023", 1000, False),
-])
-def test_v2_worker_order_pins_the_root_broker_socket_range(context, uid, expected) -> None:
+@pytest.mark.parametrize(
+    ("peer_domain", "peer_suffix", "caller_domain", "caller_suffix", "uid", "expected"),
+    [
+        (BROKER, "", AGENT, "", 0, True),
+        (BROKER, "-s0:c0.c1023", AGENT, "", 0, True),
+        (BROKER, "-s0:c0.c1022", AGENT, "", 0, False),
+        (AGENT, "-s0:c0.c1023", AGENT, "", 0, False),
+        (BROKER, "-s0:c0.c1023", AGENT, "", 1000, False),
+        (BROKER, ":c109,c497", AGENT, ":c109,c497", 0, True),
+        (BROKER, ":c12,c703", AGENT, ":c12,c703", 0, True),
+        (BROKER, ":c109,c498", AGENT, ":c109,c497", 0, False),
+        (BROKER, ":c109,c497", BROKER, ":c109,c497", 0, False),
+        (BROKER, ":c497,c109", AGENT, ":c497,c109", 0, False),
+        (BROKER, ":c109,c1024", AGENT, ":c109,c1024", 0, False),
+        (BROKER, ":c109,c497", AGENT, ":c109,c497", 1000, False),
+    ],
+)
+def test_v2_worker_order_pins_the_root_broker_socket_range(
+    tmp_path, monkeypatch, peer_domain, peer_suffix, caller_domain, caller_suffix,
+    uid, expected,
+) -> None:
     import socket
     import struct
-    from types import SimpleNamespace
+    from unittest.mock import call, create_autospec
 
-    from the_hive.fleet_worker_order_ingress import _require_worker_order_broker
+    from the_hive import fleet_worker_order_ingress as ingress
 
-    def getsockopt(level, option, _length):
-        assert level == socket.SOL_SOCKET
-        if option == socket.SO_PEERCRED:
-            return struct.pack("=iii", 10, uid, 0)
-        assert option == socket.SO_PEERSEC
-        return context + b"\0"
-
-    peer = SimpleNamespace(getsockopt=getsockopt)
+    caller_context = tmp_path / "current"
+    caller_context.write_bytes(
+        f"system_u:system_r:{caller_domain}:s0{caller_suffix}\0".encode("ascii")
+    )
+    monkeypatch.setattr(ingress, "_CALLER_CONTEXT", caller_context)
+    peer = create_autospec(socket.socket, instance=True, spec_set=True)
+    peer.getsockopt.side_effect = [
+        struct.pack("=iii", 10, uid, 0),
+        f"system_u:system_r:{peer_domain}:s0{peer_suffix}\0".encode("ascii"),
+    ]
     if expected:
-        _require_worker_order_broker(peer)
+        ingress._require_worker_order_broker(peer)
     else:
         with pytest.raises(ValueError, match="Worker order broker unverified"):
-            _require_worker_order_broker(peer)
+            ingress._require_worker_order_broker(peer)
+    peer.getsockopt.assert_has_calls([
+        call(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+        call(socket.SOL_SOCKET, socket.SO_PEERSEC, 255),
+    ])
 
 
 def test_v2_home_boundaries() -> None:
