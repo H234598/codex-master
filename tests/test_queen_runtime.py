@@ -170,6 +170,21 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
             descriptor, config, os.geteuid(), os.getegid()
         )
         assert (tmp_path / "config.toml").read_bytes() == tui_config
+        notice_config = tui_config + b"\n[notice]\nhide_rate_limit_model_nudge = true\n"
+        (tmp_path / "config.toml").write_bytes(notice_config)
+        queen_launch._ensure_configuration(
+            descriptor, config, os.geteuid(), os.getegid()
+        )
+        assert (tmp_path / "config.toml").read_bytes() == notice_config
+        for invalid_notice in (
+            notice_config.replace(b"_nudge = true", b'_nudge = "true"'),
+            notice_config + b"unrecognized_setting = true\n",
+        ):
+            (tmp_path / "config.toml").write_bytes(invalid_notice)
+            with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
+                queen_launch._ensure_configuration(
+                    descriptor, config, os.geteuid(), os.getegid()
+                )
         project = tmp_path / "repo"
         project.mkdir()
         _, trusted_project = queen_launch._queen_working_root_arguments(
