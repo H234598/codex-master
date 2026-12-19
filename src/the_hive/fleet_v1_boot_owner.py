@@ -1204,8 +1204,10 @@ def _lease_installed_worker_project_authority(
             canary_mcs_pair=identity.mcs_pair,
         )
         runtime_fd, runtime = held.enter_context(root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"]))
+        # Home publication syncs the parent directory after the atomic rename.
         home_parent = held.enter_context(process._lease(
-            root._openat2, pid1_root, _WORKER_HOME_PARENT.removeprefix("/"), root._DIRECTORY_FLAGS,
+            root._openat2, pid1_root, _WORKER_HOME_PARENT.removeprefix("/"),
+            os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
         ))
         _require_worker_home_parent(home_parent)
         if (

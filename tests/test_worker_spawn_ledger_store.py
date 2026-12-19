@@ -1437,9 +1437,17 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
     _write_private(state_root / "registry.json", registry_bytes)
     descriptor = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
 
+    @contextmanager
     def lease(_self, _op, *args):
         reads.append(args)
-        return nullcontext(descriptor)
+        if len(args) == 3 and args[1] == fleet_v1_boot_owner._WORKER_HOME_PARENT.removeprefix("/"):
+            home_parent = os.open(state_root, args[2])
+            try:
+                yield home_parent
+            finally:
+                os.close(home_parent)
+            return
+        yield descriptor
 
     def current_scope(_root, *, boot_id, release_sha256):
         assert (boot_id, release_sha256) == (boot, expected_release)
@@ -1500,7 +1508,10 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
     monkeypatch.setattr(fleet_v1_boot_owner, "_attest_active_control_release_with_systemd_archive", attest)
     runtime = root.DirectoryIdentity(7, 0 if drift == "runtime" else 9, stat.S_IFDIR | 0o750)
     monkeypatch.setattr(root, "_lease_installed_v1_runtime", lambda *_args: nullcontext((descriptor, runtime)))
-    monkeypatch.setattr(fleet_v1_boot_owner, "_require_worker_home_parent", lambda fd: fd == descriptor)
+    def verify_home_parent(fd):
+        assert os.path.samestat(os.fstat(fd), os.stat(state_root))
+
+    monkeypatch.setattr(fleet_v1_boot_owner, "_require_worker_home_parent", verify_home_parent)
     monkeypatch.setattr(fleet_v1_boot_owner, "_lease_worker_unit_inspection", lambda _deadline: nullcontext(inspect_unit))
     if drift == "state_root":
         installed.inputs["state_root_identity"] = [7, 42]
@@ -1511,7 +1522,8 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
             with authority as opened:
                 assert opened.systemd_archive == b"installed systemd archive"
                 assert opened.registry._state._root_identity == _identity(state_root)
-                assert opened.pid1_root == opened.home_parent == opened.runtime_fd == descriptor
+                assert opened.pid1_root == opened.runtime_fd == descriptor
+                os.fsync(opened.home_parent)
                 assert opened.inspect_unit is inspect_unit
                 assert held_selection == [True]
             assert (descriptor, "usr/lib/the-hive-home-broker", root._DIRECTORY_FLAGS) in reads
