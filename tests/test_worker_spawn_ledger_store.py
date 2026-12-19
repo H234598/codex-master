@@ -384,6 +384,14 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
             with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
                 boot.plan_worker_project_once(invalid.encode(), plan=produce, require_broker=lambda: None,
                                               deadline_ns=monotonic_ns() + 1_000_000_000)
+        for invalid in (
+            replace(order, deadline_ns=True),
+            replace(order, deadline_ns=0),
+            replace(order, deadline_ns=2**63),
+            replace(order, cancel=True, deadline_ns=monotonic_ns()),
+        ):
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
+                boot._WorkerProjectPlanOrder.decode(invalid.encode())
         stage[0] = ("/system.slice/occupied", "a" * 32, "loaded")
         with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_slot_unavailable"):
             boot.plan_worker_project_once(order.encode(), plan=produce, require_broker=lambda: None,
@@ -430,8 +438,11 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
 
         def receive(_connection, _owner, *, deadline_ns):
             payload = sent[-1]
-            if not boot._WorkerProjectPlanOrder.decode(payload).cancel:
+            order = boot._WorkerProjectPlanOrder.decode(payload)
+            if not order.cancel:
+                assert order.deadline_ns == request_deadline == deadline_ns
                 raise TimeoutError("project plan reply lost")
+            assert order.deadline_ns is None
             reply = boot.plan_worker_project_once(
                 payload, plan=produce, require_broker=lambda: None, deadline_ns=deadline_ns,
             )
@@ -443,10 +454,11 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
             SimpleNamespace(workpackage_id=query.assignment.order.work_package_id, version=1),
             query.topic_digest, harness.teamlead, query.worker_id,
         )
+        request_deadline = monotonic_ns() + 1_000_000_000
         with pytest.raises(TimeoutError, match="project plan reply lost"):
             sessions.plan_worker_project(
                 object(), approval, ticket, lambda _: None, release=SPEC,
-                deadline_ns=monotonic_ns() + 1_000_000_000, rollback=rollback,
+                deadline_ns=request_deadline, rollback=rollback,
             )
         identity = harness.projection_port.project(ticket, carrier, lease_binding)
         return harness.module.WorkerStartProjection(

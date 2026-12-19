@@ -4473,8 +4473,11 @@ class _RootManagedPoolSessions:
         )
         order = _WorkerProjectPlanOrder(
             release, reservation, ticket.ledger_revision.value, ticket.fence_epoch.value,
+            deadline_ns=deadline_ns,
         )
-        rollback.callback(self._cancel_worker_project, replace(order, cancel=True).encode())
+        rollback.callback(
+            self._cancel_worker_project, replace(order, cancel=True, deadline_ns=None).encode(),
+        )
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
                 connection, owner_pidfd, WORKER_PLAN_PROJECT_FRAME, order.encode(), deadline_ns=deadline_ns,
