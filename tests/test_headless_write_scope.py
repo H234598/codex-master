@@ -704,7 +704,6 @@ def test_journal_record_listing_uses_pinned_directory_fd(
 ) -> None:
     repository, worktree = _repository(tmp_path)
     store = HeadlessWriteScopeStore(tmp_path / "state")
-    store.create("a", repository, worktree, base_ref=None)
     original_glob = Path.glob
 
     def reject_path_listing(path: Path, pattern: str):
@@ -714,7 +713,10 @@ def test_journal_record_listing_uses_pinned_directory_fd(
 
     monkeypatch.setattr(Path, "glob", reject_path_listing)
 
-    assert store.has_available("a") is True
+    with store._locked():
+        assert store.available_worktree("a") is None
+        attestation = store.create("a", repository, worktree, base_ref=None)
+        assert store.available_worktree("a") == attestation
 
 
 def test_repository_identity_change_rejects_binding(tmp_path: Path) -> None:

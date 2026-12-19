@@ -922,7 +922,16 @@ class HeadlessWriteScopeStore:
                 "repair the Masterjet attestation store before retrying",
             )
         try:
-            names = os.listdir(directory_fd)
+            # Use a fresh directory stream so a scan under this same lock
+            # sees records published since the preceding scan.
+            listing_fd = os.open(
+                ".", os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=directory_fd,
+            )
+            try:
+                names = os.listdir(listing_fd)
+            finally:
+                os.close(listing_fd)
         except OSError as exc:
             raise self._failure(
                 "headless_attestation_invalid",
