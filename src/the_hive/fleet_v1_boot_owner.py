@@ -2064,6 +2064,25 @@ def _publish_worker_home(
     _require_worker_home_parent(parent_fd)
     if type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.PROJECTED:
         root._fail("root_worker_home_scope_unverified")
+
+    def seal_worker(home_fd: int, boot: str, auth: _StagedV1CanaryAuth) -> None:
+        os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
+
+    boot, original, auth = _publish_managed_home(
+        parent_fd, mcs_pair, stage_auth=stage_auth, seal_home=seal_worker,
+        lease_publication=lease_publication, require_current=require_current,
+    )
+    return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot, original, auth)
+
+
+def _publish_managed_home(
+    parent_fd: int, mcs_pair: str,
+    *, stage_auth: Callable[[int, root.DirectoryIdentity], _StagedV1CanaryAuth],
+    seal_home: Callable[[int, str, _StagedV1CanaryAuth], None],
+    lease_publication: Callable[[], AbstractContextManager[None]],
+    require_current: Callable[[], None],
+) -> tuple[str, _FilesystemIdentity, _StagedV1CanaryAuth]:
+    """Stage an isolated Home, then publish it under its role owner's current lease."""
     target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
     require_current()
     filesystem = LocalFleetHomeV2Filesystem()
@@ -2095,7 +2114,7 @@ def _publish_worker_home(
         ) as instructions:
             os.setxattr(instructions, "security.selinux", label + b"\0")
             os.fsync(instructions)
-        os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
+        seal_home(home_fd, boot, auth)
         filesystem.fsync_directory(home_fd)
         with lease_publication():
             require_current()
@@ -2104,7 +2123,7 @@ def _publish_worker_home(
             filesystem.fsync_directory(parent_fd)
             if not filesystem._same_object(filesystem.identity_at(parent_fd, target), original):
                 root._fail("root_worker_home_scope_unverified")
-        return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot, original, auth)
+        return boot, original, auth
     finally:
         os.close(home_fd)
         if not published and original is not None:
