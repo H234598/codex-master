@@ -33,13 +33,34 @@ def test_vault_read_accepted_record_revalidates_once_and_copies(monkeypatch, kin
     assert calls == ["checked"]
 
 
-def test_held_project_location_revalidates_its_access_once_on_exit():
+def test_held_project_location_revalidates_its_access_once_on_exit(monkeypatch):
+    from the_hive.hive import repositories
     from the_hive.hive.runtime import HiveRuntime
 
     checks = []
-    access = SimpleNamespace(revalidate=lambda: checks.append("access"))
+    mount_reads = []
+    mounted = {1: ("project",)}
+
+    def mount_table():
+        mount_reads.append("fresh")
+        return mounted
+
+    def check_mount():
+        for _ in range(3):
+            assert repositories._mount_row(1) == mounted[1]
+
+    def revalidate():
+        checks.append("access")
+        check_mount()
+
+    def locate(_kind):
+        check_mount()
+        return location
+
+    monkeypatch.setattr(repositories, "_mount_table", mount_table)
+    access = SimpleNamespace(revalidate=revalidate)
     location = SimpleNamespace(relative_parts=(), dir_fd=3, revalidate=access.revalidate)
-    access.location = lambda _kind: location
+    access.location = locate
     binding = SimpleNamespace(common_git_identity=SimpleNamespace(key="common"))
     registry = SimpleNamespace(
         _bindings={"repo": binding},
@@ -55,8 +76,11 @@ def test_held_project_location_revalidates_its_access_once_on_exit():
     runtime = SimpleNamespace(config=config, repositories=registry)
     with HiveRuntime.hold_lifecycle_project_accesses(runtime) as accesses:
         assert accesses["repo"] is access
+        assert repositories._MOUNT_OBSERVATION.get() is None
+        assert len(mount_reads) == 2
         checks.clear()
     assert checks == ["access"]
+    assert len(mount_reads) == 4
 
 
 def test_vault_config_binding_validates_the_config_and_generation_together(monkeypatch):

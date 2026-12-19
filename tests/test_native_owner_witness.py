@@ -520,9 +520,19 @@ def test_queen_start_client_holds_the_supervisor_descriptor(monkeypatch):
 
 
 @pytest.mark.parametrize("authorized", (False, True))
-def test_worker_order_publication_uses_supervisor_owned_channel(authorized):
+def test_worker_order_publication_uses_supervisor_owned_channel(authorized, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from the_hive import native_owner_witness as witness
+    from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS
+
+    send_publication = witness.send_worker_publication_request
+    observed_budgets = []
+
+    def observe_budget(channel, pidfd, payload, deadline_ns):
+        observed_budgets.append(deadline_ns - time.monotonic_ns())
+        send_publication(channel, pidfd, payload, deadline_ns)
+
+    monkeypatch.setattr(witness, "send_worker_publication_request", observe_budget)
 
     with ExitStack() as cleanup:
         supervisor = _pin(cleanup, os.getpid())
@@ -561,6 +571,11 @@ def test_worker_order_publication_uses_supervisor_owned_channel(authorized):
                     factory.publish_worker_order(payload)
             answer.result(timeout=3)
         assert channels[0].fileno() == -1
+        if authorized:
+            budget, = observed_budgets
+            assert _REGULAR_REQUEST_BUDGET_NS - 5_000_000_000 <= budget <= _REGULAR_REQUEST_BUDGET_NS
+        else:
+            assert observed_budgets == []
 
 
 def test_presentation_rechecks_the_home_on_the_held_original(monkeypatch):

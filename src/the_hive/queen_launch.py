@@ -176,6 +176,12 @@ def _ensure_default_instructions(home_fd: int, uid: int, gid: int) -> None:
     )
 
 
+def _optional_boolean_preference(section: object, key: str) -> bool:
+    return section is None or (
+        isinstance(section, dict) and section.keys() == {key} and type(section[key]) is bool
+    )
+
+
 def _verify_configuration(
     home_fd: int,
     config: bytes,
@@ -206,14 +212,10 @@ def _verify_configuration(
         except (UnicodeError, ValueError) as exc:
             raise QueenRuntimeError("queen_runtime_configuration_changed") from exc
         tui = parsed.pop("tui", None)
+        notice = parsed.pop("notice", None)
         projects = parsed.pop("projects", None)
         if parsed.get("service_tier") == "default":
             del parsed["service_tier"]
-        valid_tui = tui is None or (
-            isinstance(tui, dict)
-            and tui.keys() == {"screen_reader_detection_done"}
-            and type(tui["screen_reader_detection_done"]) is bool
-        )
         valid_projects = projects is None or (
             trusted_project is not None
             and projects == {str(trusted_project): {"trust_level": "trusted"}}
@@ -221,7 +223,8 @@ def _verify_configuration(
         if (
             len(observed) != info.st_size
             or parsed != expected
-            or not valid_tui
+            or not _optional_boolean_preference(tui, "screen_reader_detection_done")
+            or not _optional_boolean_preference(notice, "hide_rate_limit_model_nudge")
             or not valid_projects
         ):
             raise QueenRuntimeError("queen_runtime_configuration_changed")
