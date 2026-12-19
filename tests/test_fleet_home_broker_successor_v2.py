@@ -21,7 +21,9 @@ from the_hive.worker_spawn_ledger import LedgerRevision, SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _encode_state
 
 
-@pytest.mark.parametrize("interrupt", (None, "before_registry", "before_receipt", "foreign_inode", "slot_busy"))
+@pytest.mark.parametrize("interrupt", (
+    None, "before_registry", "before_receipt", "foreign_inode", "slot_busy", "primary_backend",
+))
 def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, monkeypatch, interrupt):
     from time import monotonic_ns
     from test_fleet_control_release_v2 import SPEC
@@ -53,6 +55,7 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
     evidence = {
         "release_sha256": release, "boot_id": boot, "account_id": "native-b", "profile_id": "BW_Work",
         "principal_id": principal, "mcs_pair": "c311,c634", "model": "gpt-6.2-sol", "reasoning": "low",
+        "backend_account_sha256": ("f" if interrupt == "primary_backend" else "e") * 64,
         "registry_generation": 20,
         "registry_sha256": sha256(before_registry).hexdigest(),
         "candidate_registry_sha256": sha256(after_registry).hexdigest(),
@@ -73,7 +76,7 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
         lock_pin = [parent_pin[0], parent_pin[1] + 1]
         scope = host._host_asset_scope(
             root_fd, (replace(registry, member=replace(registry.member, data=before_base)),), owner, release, {
-                "boot": boot, "v1_stage": {"mcs_pair": "c1,c9"},
+                "boot": boot, "v1_stage": {"mcs_pair": "c1,c9", "account_sha256": "f" * 64},
                 "state_source": {"volume": None, "objects": [parent_pin, lock_pin]},
             },
         )
@@ -165,7 +168,7 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
             )
             return successor._read(journal_fd, name)
 
-        if interrupt == "slot_busy":
+        if interrupt in {"slot_busy", "primary_backend"}:
             with pytest.raises(stage._InstallStageError, match="host_teamlead_pool_publication_unverified"):
                 publish()
             assert list(stage._identity(registry_path.stat())) == original_pin

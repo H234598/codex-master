@@ -453,6 +453,20 @@ class ManagedTeamleadSlot:
         agent_unit_name_for_mcs(self.mcs_pair)
 
 
+@dataclass(frozen=True, slots=True)
+class ManagedTeamleadEnrollment:
+    """Keep the elected backend account independent of an access-token renewal."""
+
+    account_id: str
+    slot: ManagedTeamleadSlot
+    backend_account_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.account_id) is not str or not self.account_id or type(self.slot) is not ManagedTeamleadSlot:
+            _fail(ChpbValidationCode.INVALID_BINDING)
+        _digest(self.backend_account_sha256, 64)
+
+
 def _fail(code: ChpbValidationCode):
     raise ChpbValidationError(code)
 

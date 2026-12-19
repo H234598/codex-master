@@ -90,6 +90,32 @@ def _next(state, **changes):
     )
 
 
+def test_only_teamlead_installation_planning_can_offer_a_verified_masked_slot(tmp_path, monkeypatch):
+    from the_hive import fleet_home_broker_successor_v2 as successor
+
+    owner = fleet_v1_boot_owner
+    principal = "tl-c33484349b0b4a0f86ad653fd5b9ec08"
+
+    def observe(unit):
+        assert unit == owner.root.agent_unit_name_for_mcs("c311,c634")
+        raise owner.BoundedProcessError("unit is masked")
+
+    def show(_deadline, command, _properties, separator, unit):
+        assert (command, separator, unit) == ("show", "--", owner.root.agent_unit_name_for_mcs("c311,c634"))
+        return b"LoadState=masked\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlGroup=\nInvocationID=\nJob=\n"
+
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", observe)
+    monkeypatch.setattr(successor.host, "_systemctl", show)
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = monotonic_ns() + 1_000_000_000
+        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline, allow_masked=True) == "c311,c634"
+        with pytest.raises(owner.BoundedProcessError, match="unit is masked"):
+            owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline)
+    finally:
+        os.close(parent)
+
+
 @pytest.mark.parametrize("drift", (None, "already_enabled", "credential_profile", "slot_unavailable"))
 def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, monkeypatch, drift):
     from test_dynamic_worker_coordinator import _coordinate_success
@@ -150,7 +176,7 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
         assert set(plan) == {
             "release_sha256", "boot_id", "account_id", "profile_id", "principal_id", "model",
             "reasoning", "mcs_pair", "registry_generation", "registry_sha256", "selected_base_sha256",
-            "candidate_registry_sha256", "candidate_base_sha256",
+            "candidate_registry_sha256", "candidate_base_sha256", "backend_account_sha256",
         }
     else:
         error = "root_teamlead_pool_slot_unavailable" if drift == "slot_unavailable" else "root_teamlead_pool_scope_unverified"
@@ -160,14 +186,16 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
     assert path.read_bytes() == raw
 
 
-@pytest.mark.parametrize("drift", (None, "latest", "unenrolled", "different_slot", "credential_mismatch"))
+@pytest.mark.parametrize("drift", (
+    None, "latest", "renewed", "unenrolled", "different_slot", "different_backend", "different_qualified_profile",
+))
 def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatch, drift):
     from dataclasses import asdict
     from test_fleet_control_release_v2 import SPEC
     from the_hive import queen_launch
     from the_hive.dynamic_teamlead import DynamicTeamleadRequest, ProfileBinding, prepare_dynamic_teamlead
     from the_hive.fleet_control_release_v2 import encode_control_release_v2
-    from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot
+    from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
     from the_hive.fleet_registry import FleetRuntimePrincipalV2, FleetSnapshotV2, RunnerKind
     from the_hive.fleet_v1_boot_preparation import RegularV1Preparation
 
@@ -176,6 +204,7 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
     principal_id = "tl-" + "c" * 32
     profile = owner.ProfileCredentialBinding("BW_Work", "hmac-sha256:" + "f" * 64)
     slot = ManagedTeamleadSlot(principal_id, profile.profile_id, "c311,c634")
+    backend_sha = sha256(b"backend-id").hexdigest()
     account = FleetAccountV2(
         "native-b", "B", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION, SecretState.CONFIGURED,
         LimitState.READY, True, None, None, None, credential_binding_id=profile.binding_id,
@@ -184,6 +213,7 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
         principal_id, account.account_id, profile.profile_id, profile.binding_id, "teamleiterin", "persistent",
         account.provider, RunnerKind.CODEX_CLI, "gpt-6.2-sol", "low", True,
     )
+    enrollment = ManagedTeamleadEnrollment(account.account_id, slot, backend_sha)
     snapshot = FleetSnapshotV2(2, 20, (account,), (), (principal,))
     raw_registry = _canonical_bytes(snapshot)
     registry_path = state_root / "registry.json"
@@ -197,12 +227,13 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
             "executable_path": "/usr/libexec/hive-agent",
             "home_parent": asdict(root.DirectoryIdentity(7, 40, stat.S_IFDIR | 0o700)),
         },
-        ((account.account_id, slot),),
+        (enrollment,),
     )
     assert RegularV1Preparation.decode(preparation.encode()) == preparation
+    current_profile = replace(profile, binding_id="hmac-sha256:" + "a" * 64) if drift == "renewed" else profile
     auth = owner._StagedV1CanaryAuth(
-        profile, root.DirectoryIdentity(7, 41, stat.S_IFDIR | 0o700), slot.mcs_pair,
-        "e" * 64, sha256(b"backend-id").hexdigest(),
+        current_profile, root.DirectoryIdentity(7, 41, stat.S_IFDIR | 0o700), slot.mcs_pair,
+        "e" * 64, backend_sha,
     )
     unit = root.agent_unit_name_for_mcs(slot.mcs_pair)
     overlay_path = root._worker_openai_drop_in_path(unit)
@@ -219,18 +250,34 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
     monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
     monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda usage, name, uid: name)
-    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {"backend_account_id": "backend-id"})
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {
+        "backend_account_id": "different-backend" if drift == "different_backend" else "backend-id",
+    })
     monkeypatch.setattr(owner, "_worker_openai_access_verifier", lambda fd: fd)
     monkeypatch.setattr(owner, "worker_service_unit_snapshot", lambda unit: ("", "", "retired"))
     issued = []
-    credentials = SimpleNamespace(_qualify_openai_profile_batch=lambda _: ((
-        account.account_id, replace(profile, binding_id="hmac-sha256:" + "a" * 64)
-        if drift == "credential_mismatch" else profile,
-    ),))
+    credentials = SimpleNamespace(
+        _qualify_openai_profile_batch=lambda _: ((
+            account.account_id, replace(profile, profile_id="Other_Profile")
+            if drift == "different_qualified_profile" else current_profile,
+        ),),
+        _lock=nullcontext(), _require_open=lambda: None,
+        _managed_access_only_auth=lambda entry, binding: b"current access payload",
+    )
     monkeypatch.setattr(owner, "_lease_worker_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
     monkeypatch.setattr(owner.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *a: "home" not in issued)
-    monkeypatch.setattr(owner, "_publish_managed_home", lambda *a, **k: issued.append("home"))
-    monkeypatch.setattr(owner, "_read_teamlead_home_auth", lambda *a: auth)
+    def publish_home(*_args, **_kwargs):
+        issued.append("home")
+        return preparation.boot_id, None, auth
+
+    def refresh_home(_parent, _name, scope, profile, payload, verify):
+        verify()
+        assert (scope, profile, payload) == (enrollment, current_profile, b"current access payload")
+        issued.append("checked access")
+        return auth
+
+    monkeypatch.setattr(owner, "_publish_managed_home", publish_home)
+    monkeypatch.setattr(owner, "_refresh_teamlead_home_auth", refresh_home)
     monkeypatch.setattr(owner, "_publish_managed_runner_overlay", lambda *a, **k: issued.append("overlay"))
     monkeypatch.setattr(owner, "_attest_managed_runner_view", lambda *a, **k: view)
     monkeypatch.setattr(root, "_pid1_runner_binding", lambda *a: (1, 2))
@@ -255,10 +302,10 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
 
     def reserve():
         return root._lease_prepared_teamlead_runner(
-            1, SPEC, preparation, registry, plan, slot, None, None, deadline_ns=monotonic_ns() + 5_000_000_000,
+            1, SPEC, preparation, registry, plan, enrollment, None, None, deadline_ns=monotonic_ns() + 5_000_000_000,
         )
 
-    if drift in (None, "latest"):
+    if drift in (None, "latest", "renewed"):
         with reserve() as source:
             assert source._teamlead_slot == slot
             assert source._teamlead_auth == auth
@@ -267,13 +314,85 @@ def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatc
             assert source._binding.codex_selection.model == model
         with reserve() as source:
             assert source._binding.home == auth.home
-        assert issued == ["home", "overlay", "overlay"]
+        assert issued == ["home", "overlay", "checked access", "overlay"]
     else:
         with pytest.raises(root.RootSystemBusError):
             with reserve():
                 pytest.fail("unverified Teamleader reached the broker")
         assert issued == (["home", "overlay"] if drift == "different_slot" else [])
     assert registry_path.read_bytes() == raw_registry
+
+
+@pytest.mark.parametrize("mode", ("renew", "interrupted", "foreign_owner", "symlink"))
+def test_teamlead_auth_refresh_replaces_only_the_pinned_home_access(tmp_path, monkeypatch, mode):
+    from the_hive import fleet_home_broker_successor_v2 as successor
+    from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
+
+    owner = fleet_v1_boot_owner
+    root = owner.root
+    backing = os.geteuid()
+    if backing != os.getegid():
+        pytest.skip("fixture needs matching user and group")
+    monkeypatch.setattr(owner, "_STATE_DIRECTORY_BACKING_ID", backing)
+    monkeypatch.setattr(successor, "_V1_BACKING_OWNER", (backing, backing))
+    slot = ManagedTeamleadSlot("tl-" + "c" * 32, "BW_Work", "c311,c634")
+    enrollment = ManagedTeamleadEnrollment("native-b", slot, "e" * 64)
+    profile = owner.ProfileCredentialBinding(slot.profile_id, "hmac-sha256:" + "f" * 64)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    target = home / "auth.json"
+    previous, payload = b"previous access-only fixture", b"renewed access-only fixture"
+    foreign = tmp_path / "foreign"
+    if mode == "symlink":
+        foreign.write_bytes(previous)
+        target.symlink_to(foreign)
+    else:
+        target.write_bytes(previous)
+        target.chmod(0o400)
+    observed = home.stat()
+    identity = root.DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode)
+
+    def getxattr(fd, name):
+        if name == owner._TEAMLEAD_HOME_OWNER_XATTR:
+            return b"foreign owner" if mode == "foreign_owner" else owner._encode_teamlead_home_owner(enrollment, identity)
+        assert name == "security.selinux"
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            return f"system_u:object_r:the_hive_agent_home_t:s0:{slot.mcs_pair}".encode("ascii")
+        return successor._v1_gpt1_auth_context(slot.mcs_pair)
+
+    monkeypatch.setattr(os, "getxattr", getxattr)
+    monkeypatch.setattr(os, "setxattr", lambda *a: None)
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    checks = []
+
+    def verify():
+        checks.append(True)
+        if mode == "interrupted" and len(checks) == 2:
+            raise InterruptedError("before credential replacement")
+
+    try:
+        old_inode = target.lstat().st_ino
+        if mode == "renew":
+            auth = owner._refresh_teamlead_home_auth(parent, home.name, enrollment, profile, payload, verify)
+            new_inode = target.stat().st_ino
+            assert auth.home == identity
+            assert auth.profile == profile
+            assert auth.auth_sha256 == sha256(payload).hexdigest()
+            assert auth.account_sha256 == enrollment.backend_account_sha256
+            assert new_inode != old_inode and target.read_bytes() == payload
+            assert owner._refresh_teamlead_home_auth(parent, home.name, enrollment, profile, payload, verify) == auth
+            assert target.stat().st_ino == new_inode
+        else:
+            expected = root.RootSystemBusError if mode == "foreign_owner" else OSError
+            with pytest.raises(expected):
+                owner._refresh_teamlead_home_auth(parent, home.name, enrollment, profile, payload, verify)
+            assert target.lstat().st_ino == old_inode
+            assert target.read_bytes() == previous
+            if mode == "symlink":
+                assert target.is_symlink() and foreign.read_bytes() == previous
+        assert tuple(home.iterdir()) == (target,)
+    finally:
+        os.close(parent)
 
 
 def _mock_worker_observer(monkeypatch, owner, *, uid, gid, home):

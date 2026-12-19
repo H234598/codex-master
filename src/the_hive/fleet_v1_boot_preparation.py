@@ -8,7 +8,7 @@ import re
 import stat
 
 from the_hive.fleet_openai_canary_relay_service import _open
-from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot
+from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
 from the_hive.fleet_registry import _RUNTIME_PRINCIPAL_ID_RE
 
 _NAME = "v1-boot.json"
@@ -33,7 +33,7 @@ class RegularV1Preparation:
     principal_id: str
     registry_sha256: str
     inputs: dict
-    teamlead_slots: tuple[tuple[str, ManagedTeamleadSlot], ...] = ()
+    teamlead_slots: tuple[ManagedTeamleadEnrollment, ...] = ()
 
     def encode(self) -> bytes:
         for value, pattern in (
@@ -54,17 +54,16 @@ class RegularV1Preparation:
         if self.teamlead_slots:
             if (
                 type(self.teamlead_slots) is not tuple
-                or any(type(account) is not str or not account or type(slot) is not ManagedTeamleadSlot
-                       for account, slot in self.teamlead_slots)
-                or len({slot.principal_id for _, slot in self.teamlead_slots}) != len(self.teamlead_slots)
-                or len({slot.mcs_pair for _, slot in self.teamlead_slots}) != len(self.teamlead_slots)
-                or any(slot.principal_id == self.principal_id or slot.mcs_pair == self.inputs["identity"]["mcs_pair"]
-                       for _, slot in self.teamlead_slots)
+                or any(type(entry) is not ManagedTeamleadEnrollment for entry in self.teamlead_slots)
+                or len({entry.slot.principal_id for entry in self.teamlead_slots}) != len(self.teamlead_slots)
+                or len({entry.slot.mcs_pair for entry in self.teamlead_slots}) != len(self.teamlead_slots)
+                or any(
+                    entry.slot.principal_id == self.principal_id or entry.slot.mcs_pair == self.inputs["identity"]["mcs_pair"]
+                    for entry in self.teamlead_slots
+                )
             ):
                 raise V1BootPreparationError("v1_regular_preparation_invalid")
-            document["teamlead_slots"] = [
-                {"account_id": account, "slot": asdict(slot)} for account, slot in self.teamlead_slots
-            ]
+            document["teamlead_slots"] = [asdict(entry) for entry in self.teamlead_slots]
         raw = _canonical(document)
         if len(raw) > _MAX_BYTES:
             raise V1BootPreparationError("v1_regular_preparation_invalid")
@@ -77,7 +76,9 @@ class RegularV1Preparation:
                 raise ValueError
             fields = json.loads(raw.decode("ascii"))
             slots = tuple(
-                (item["account_id"], ManagedTeamleadSlot(**item["slot"]))
+                ManagedTeamleadEnrollment(
+                    item["account_id"], ManagedTeamleadSlot(**item["slot"]), item["backend_account_sha256"],
+                )
                 for item in fields.pop("teamlead_slots", ())
             )
             prepared = cls(**fields, teamlead_slots=slots)

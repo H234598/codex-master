@@ -70,7 +70,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_host_asset_pin,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
-from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot
+from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
@@ -127,7 +127,7 @@ from the_hive.fleet_worker_project_handoff import (
 from the_hive.fleet_worker_assignment_handoff import WorkerProjectReservationQuery
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import AllocationDenied, RuntimeAccountAllocator, _lease_binding_reference_to_document
-from the_hive.runtime_process import worker_service_unit_snapshot
+from the_hive.runtime_process import BoundedProcessError, worker_service_unit_snapshot
 from the_hive.worker_spawn_ledger import (
     teamlead_assignment_request_id,
     CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureOriginV1, WorkerPermissionReceipt,
@@ -356,7 +356,7 @@ def _qualify_installed_v1(
     broker_group: int,
     vendor_drop_in: _ControlReleaseHostAsset | None,
     deadline_ns: int,
-) -> tuple[journal._V1ActivationBinding, dict, tuple[tuple[str, ManagedTeamleadSlot], ...]]:
+) -> tuple[journal._V1ActivationBinding, dict, tuple[ManagedTeamleadEnrollment, ...]]:
     if (
         (os.geteuid(), os.getegid()) != (0, 0)
         or type(host) is not root.FleetRootRuntimeHost
@@ -1182,7 +1182,7 @@ class _InstalledWorkerProjectAuthority:
     operator_owner: tuple[int, int]
     gpt1_auth: _StagedV1CanaryAuth | None = None
     read_selected_pool_base: Callable[[bytes], bytes] | None = None
-    teamlead_slots: tuple[tuple[str, ManagedTeamleadSlot], ...] = ()
+    teamlead_slots: tuple[ManagedTeamleadEnrollment, ...] = ()
     regular_scope: RegularV1Preparation | None = None
 
 
@@ -1522,6 +1522,7 @@ class _WorkerProjectPlanOrder:
 
 def _available_managed_runner_slot(
     principal_id: str, home_parent: int, *, deadline_ns: int, excluded: frozenset[str] = frozenset(),
+    allow_masked: bool = False,
 ) -> str | None:
     """Find a candidate with no Home and no live unit under the caller's owner lease."""
     filesystem = LocalFleetHomeV2Filesystem()
@@ -1540,9 +1541,15 @@ def _available_managed_runner_slot(
         home = root.agent_start_home_path_for_mcs(pair).rsplit("/", 1)[-1]
         if not filesystem._lstat_absent(home_parent, home):
             continue
-        if worker_service_unit_snapshot(root.agent_unit_name_for_mcs(pair)) in (
-            ("", "", "retired"), ("", "", "not-found"),
-        ):
+        unit = root.agent_unit_name_for_mcs(pair)
+        try:
+            idle = worker_service_unit_snapshot(unit) in (("", "", "retired"), ("", "", "not-found"))
+        except BoundedProcessError:
+            if not allow_masked:
+                raise
+            from the_hive.fleet_home_broker_successor_v2 import _idle_masked_teamlead_unit
+            idle = _idle_masked_teamlead_unit(unit, deadline_ns)
+        if idle:
             return pair
     return None
 
@@ -1607,7 +1614,7 @@ def plan_worker_project_once(
             require_broker()
             pair = _available_managed_runner_slot(
                 query.worker_id, authority.home_parent, deadline_ns=deadline_ns,
-                excluded=frozenset(slot.mcs_pair for _, slot in authority.teamlead_slots),
+                excluded=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
             )
             if pair is None:
                 root._fail("root_worker_project_plan_slot_unavailable")
@@ -1748,7 +1755,7 @@ def _plan_teamlead_pool_enrollment(
     )
     slot = confirmed_masked_slot
     if slot is None:
-        slot = _available_managed_runner_slot(principal_id, home_parent, deadline_ns=deadline_ns)
+        slot = _available_managed_runner_slot(principal_id, home_parent, deadline_ns=deadline_ns, allow_masked=True)
     if slot is None:
         root._fail("root_teamlead_pool_slot_unavailable")
     slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)
@@ -1757,6 +1764,7 @@ def _plan_teamlead_pool_enrollment(
     evidence = {
         "account_id": account_id, "profile_id": profile_id, "principal_id": principal_id,
         "mcs_pair": slot_binding.mcs_pair, "model": model, "reasoning": reasoning,
+        "backend_account_sha256": sha256(qualification.expected_backend_account_id.encode("ascii")).hexdigest(),
         "boot_id": root._read_pid1_unit_boot_id(pid1_root),
         "release_sha256": sha256(encode_control_release_v2(release)).hexdigest(),
         "registry_generation": snapshot.generation, "registry_sha256": sha256(current).hexdigest(),
@@ -1787,45 +1795,75 @@ def _teamlead_runner_binding(
     )
 
 
-def _encode_teamlead_home_owner(
-    account_id: str, slot: ManagedTeamleadSlot, auth: _StagedV1CanaryAuth,
-) -> bytes:
+def _encode_teamlead_home_owner(enrollment: ManagedTeamleadEnrollment, home: root.DirectoryIdentity) -> bytes:
     return json.dumps(
-        {"account_id": account_id, "slot": asdict(slot), "auth": asdict(auth)},
+        {"enrollment": asdict(enrollment), "home": asdict(home)},
         sort_keys=True, separators=(",", ":"), ensure_ascii=False,
     ).encode("utf-8")
 
 
-def _read_teamlead_home_auth(
-    parent: int, name: str, account_id: str, slot: ManagedTeamleadSlot,
-    profile: ProfileCredentialBinding, account_sha256: str,
+def _refresh_teamlead_home_auth(
+    parent: int, name: str, enrollment: ManagedTeamleadEnrollment,
+    profile: ProfileCredentialBinding, payload: bytes, verify: Callable[[], None],
 ) -> _StagedV1CanaryAuth:
+    from the_hive.fleet_home_broker_successor_v2 import _stage_v1_auth, _v1_auth_file_pin
+
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    try:
-        with _open_at(parent, name, flags) as home:
-            owner = os.getxattr(home, _TEAMLEAD_HOME_OWNER_XATTR)
-            fields = json.loads(owner.decode("utf-8"))["auth"]
-            auth = _StagedV1CanaryAuth(
-                ProfileCredentialBinding(**fields["profile"]), root.DirectoryIdentity(**fields["home"]),
-                fields["mcs_pair"], fields["auth_sha256"], fields["account_sha256"],
-            )
-            pin = LocalFleetHomeV2Filesystem.parent_identity(home)
+    pair = enrollment.slot.mcs_pair
+    digest = sha256(payload).hexdigest()
+    filesystem = LocalFleetHomeV2Filesystem()
+    with _open_at(parent, name, flags) as home:
+        pin = filesystem.parent_identity(home)
+        identity = root.DirectoryIdentity(pin.device, pin.inode, pin.mode)
+        marker = _encode_teamlead_home_owner(enrollment, identity)
+
+        def require_home() -> None:
+            verify()
             if (
-                owner != _encode_teamlead_home_owner(account_id, slot, auth)
-                or auth.profile != profile or auth.mcs_pair != slot.mcs_pair or auth.account_sha256 != account_sha256
-                or not root._valid_v1_auth_digests(auth.auth_sha256, auth.account_sha256)
-                or auth.home != root.DirectoryIdentity(pin.device, pin.inode, pin.mode)
-                or (pin.uid, pin.gid, pin.mode) != (
+                (pin.uid, pin.gid, pin.mode) != (
                     _STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID, stat.S_IFDIR | 0o700,
                 )
+                or not filesystem._same_object(filesystem.parent_identity(home), pin)
+                or not filesystem._same_object(filesystem.identity_at(parent, name), pin)
+                or os.getxattr(home, _TEAMLEAD_HOME_OWNER_XATTR) != marker
                 or os.getxattr(home, "security.selinux").rstrip(b"\0")
-                != f"system_u:object_r:the_hive_agent_home_t:s0:{slot.mcs_pair}".encode("ascii")
+                != f"system_u:object_r:the_hive_agent_home_t:s0:{pair}".encode("ascii")
             ):
                 root._fail("root_teamlead_home_scope_unverified")
-            _check_v2_staged_auth_file(home, auth.auth_sha256, slot.mcs_pair, owner=(pin.uid, pin.gid))
-            return auth
-    except (OSError, KeyError, TypeError, ValueError, RecursionError):
-        root._fail("root_teamlead_home_scope_unverified")
+
+        require_home()
+        target = "auth.json"
+        current = None
+        try:
+            _v1_auth_file_pin(home, target, digest, pair)
+        except FileNotFoundError:
+            pass
+        except _InstallStageError:
+            current = _v1_auth_file_pin(home, target, None, pair)
+        else:
+            return _StagedV1CanaryAuth(profile, identity, pair, digest, enrollment.backend_account_sha256)
+
+        staged_name = ".the-hive-teamlead-auth-" + token_hex(16)
+        staged = _stage_v1_auth(home, staged_name, payload, digest, pair)
+        try:
+            require_home()
+            if _v1_auth_file_pin(home, staged_name, digest, pair) != staged:
+                root._fail("root_teamlead_home_scope_unverified")
+            if current is None:
+                filesystem.rename_noreplace_at(home, staged_name, target)
+            else:
+                if _v1_auth_file_pin(home, target, None, pair) != current:
+                    root._fail("root_teamlead_home_scope_unverified")
+                os.replace(staged_name, target, src_dir_fd=home, dst_dir_fd=home)
+            os.fsync(home)
+            if _v1_auth_file_pin(home, target, digest, pair) != staged:
+                root._fail("root_teamlead_home_scope_unverified")
+        finally:
+            with suppress(FileNotFoundError):
+                candidate = os.stat(staged_name, dir_fd=home, follow_symlinks=False)
+                if (candidate.st_dev, candidate.st_ino) == staged:
+                    os.unlink(staged_name, dir_fd=home)
+    return _StagedV1CanaryAuth(profile, identity, pair, digest, enrollment.backend_account_sha256)
 
 
 def prepare_teamlead_runner_once(
@@ -1838,11 +1876,10 @@ def prepare_teamlead_runner_once(
     request = order.request
     with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
         scope, registry = authority.regular_scope, authority.registry
-        enrolled = next(((account, slot) for account, slot in authority.teamlead_slots
-                         if slot.principal_id == request.agent_id), None)
-        if scope is None or enrolled is None or enrolled[0] != request.account_id:
+        enrolled = next((entry for entry in authority.teamlead_slots if entry.slot.principal_id == request.agent_id), None)
+        if scope is None or enrolled is None or enrolled.account_id != request.account_id:
             root._fail("root_teamlead_runner_order_unverified")
-        account_id, slot = enrolled
+        account_id, slot = enrolled.account_id, enrolled.slot
         unit = root.agent_unit_name_for_mcs(slot.mcs_pair)
 
         def verify() -> None:
@@ -1859,7 +1896,6 @@ def prepare_teamlead_runner_once(
                 snapshot, request, ProfileBinding(slot.profile_id, principal.credential_binding_id),
                 allow_sol_revision=True,
             )
-            profile = ProfileCredentialBinding(slot.profile_id, principal.credential_binding_id)
             verify()
             uid, gid = authority.operator_owner
             operator = pwd.getpwuid(uid)
@@ -1869,28 +1905,33 @@ def prepare_teamlead_runner_once(
                 usage_account = _usage_account_for_profile(usage, slot.profile_id, uid)
                 record = _queen_usage_account(usage, usage_account, uid)
                 backend = record["backend_account_id"]
+                if sha256(backend.encode("ascii")).hexdigest() != enrolled.backend_account_sha256:
+                    root._fail("root_teamlead_home_scope_unverified")
                 qualified = _OpenAIProfileQualificationInput(
                     account_id, slot.profile_id, backend, False,
                     access_verifier=_worker_openai_access_verifier(authority.pid1_root),
                 )
-                if credentials._qualify_openai_profile_batch((qualified,)) != ((account_id, profile),):
+                ((qualified_account, profile),) = credentials._qualify_openai_profile_batch((qualified,))
+                if qualified_account != account_id or profile.profile_id != slot.profile_id:
                     root._fail("root_teamlead_home_scope_unverified")
 
                 def materialize(fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
                     return credentials._materialize_worker_auth(qualified, profile, fd, home, mcs_pair=slot.mcs_pair)
 
                 def seal(fd: int, _boot: str, auth: _StagedV1CanaryAuth) -> None:
-                    os.setxattr(fd, _TEAMLEAD_HOME_OWNER_XATTR, _encode_teamlead_home_owner(account_id, slot, auth))
+                    os.setxattr(fd, _TEAMLEAD_HOME_OWNER_XATTR, _encode_teamlead_home_owner(enrolled, auth.home))
 
                 name = root.agent_start_home_path_for_mcs(slot.mcs_pair).rsplit("/", 1)[-1]
                 if LocalFleetHomeV2Filesystem()._lstat_absent(authority.home_parent, name):
-                    _publish_managed_home(
+                    _, _, auth = _publish_managed_home(
                         authority.home_parent, slot.mcs_pair, stage_auth=materialize, seal_home=seal,
                         lease_publication=nullcontext, require_current=verify,
                     )
-                auth = _read_teamlead_home_auth(
-                    authority.home_parent, name, account_id, slot, profile, sha256(backend.encode("ascii")).hexdigest(),
-                )
+                else:
+                    with credentials._lock:
+                        credentials._require_open()
+                        payload = credentials._managed_access_only_auth(qualified, profile.binding_id)
+                    auth = _refresh_teamlead_home_auth(authority.home_parent, name, enrolled, profile, payload, verify)
             binding = _teamlead_runner_binding(order, slot, auth, scope)
             verify()
             overlay = _publish_managed_runner_overlay(

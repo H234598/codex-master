@@ -45,6 +45,7 @@ from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
     _OpenAIProfileQualificationInput,
     _StagedV1CanaryAuth,
+    _binding_id as _validate_credential_binding_id,
     _validate_openai_profile_batch,
 )
 from the_hive.fleet_agent_launch_service_v2 import (
@@ -171,6 +172,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartExecutablePin,
     BindingExpectation,
     DirectoryIdentity,
+    ManagedTeamleadEnrollment,
     ManagedTeamleadSlot,
     MAX_CHPB_DEVICE,
     MAX_CHPB_GENERATION,
@@ -3839,6 +3841,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         allow_sol_revision: bool = False,
         teamlead_slot: ManagedTeamleadSlot | None = None,
         teamlead_auth: _StagedV1CanaryAuth | None = None,
+        teamlead_enrollment: ManagedTeamleadEnrollment | None = None,
     ) -> None:
         if type(registry) is not RootFleetV2RegistryStore:
             _fail("root_agent_start_selection_invalid")
@@ -3856,8 +3859,11 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             _fail("root_agent_start_selection_invalid")
         if teamlead_auth is not None and (
             teamlead_slot is None or type(teamlead_auth) is not _StagedV1CanaryAuth
+            or type(teamlead_enrollment) is not ManagedTeamleadEnrollment
+            or teamlead_enrollment.slot != teamlead_slot or teamlead_enrollment.account_id != selection.account_id
             or teamlead_auth.home != binding.home or teamlead_auth.mcs_pair != teamlead_slot.mcs_pair
-            or teamlead_auth.profile != ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id)
+            or teamlead_auth.profile.profile_id != profile.profile_id
+            or teamlead_auth.account_sha256 != teamlead_enrollment.backend_account_sha256
         ):
             _fail("root_agent_start_selection_invalid")
         self._registry = registry
@@ -8622,8 +8628,9 @@ def _start_managed_v1_pool_attempt(
         or prepared.release is not service._release
         or view.release is not prepared.release
         or not source.allows_openai_relay(prepared.logical_principal_id, worker_permissions)
-        or staged.profile != ProfileCredentialBinding(
-            source._profile.profile_id, source._profile.credential_binding_id,
+        or (
+            staged.profile != ProfileCredentialBinding(source._profile.profile_id, source._profile.credential_binding_id)
+            and (teamlead_slot is None or source._teamlead_auth is not staged)
         )
         or staged.home != prepared.home
         or staged.mcs_pair != prepared.identity.mcs_pair
@@ -9725,13 +9732,14 @@ def _lease_regular_gateway_recovery(
 @contextmanager
 def _lease_prepared_teamlead_runner(
     root_fd: int, release: ControlReleaseSpecV2, preparation: RegularV1Preparation,
-    registry: RootFleetV2RegistryStore, plan: DynamicTeamleadPlan, slot: ManagedTeamleadSlot,
+    registry: RootFleetV2RegistryStore, plan: DynamicTeamleadPlan, enrollment: ManagedTeamleadEnrollment,
     host: FleetRootRuntimeHost, runner: RootHostParticipantBinding, *, deadline_ns: int,
 ) -> Iterator[_RootRegistryAgentStartSource]:
     from the_hive.fleet_v1_boot_owner import (
         _TeamleadRunnerOrder, _encode_teamlead_runner_prepared, _teamlead_runner_binding,
     )
 
+    slot = enrollment.slot
     order = _TeamleadRunnerOrder(release, plan.request)
     encoded = order.encode()
     with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
@@ -9746,11 +9754,13 @@ def _lease_prepared_teamlead_runner(
             ProfileCredentialBinding(**raw_auth["profile"]), _validate_directory_identity(DirectoryIdentity(**raw_auth["home"])),
             raw_auth["mcs_pair"], raw_auth["auth_sha256"], raw_auth["account_sha256"],
         )
+        _validate_credential_binding_id(auth.profile.binding_id)
         view = _decode_privileged_pid1_unit_view(fields["view"])
         if (
             _encode_teamlead_runner_prepared(encoded, slot, auth, view) != raw
             or (view.boot_id, view.release_sha256) != (preparation.boot_id, preparation.release_sha256)
             or auth.mcs_pair != slot.mcs_pair
+            or auth.account_sha256 != enrollment.backend_account_sha256
             or not _valid_v1_auth_digests(auth.auth_sha256, auth.account_sha256)
             or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(view.profile.drop_ins))
         ):
@@ -9764,6 +9774,7 @@ def _lease_prepared_teamlead_runner(
         yield _RootRegistryAgentStartSource(
             registry, plan.request, plan.profile_binding, binding, home_fd, parent,
             runner_view=attestation, allow_sol_revision=True, teamlead_slot=slot, teamlead_auth=auth,
+            teamlead_enrollment=enrollment,
         )
 
 
@@ -9836,16 +9847,16 @@ def _serve_installed_regular_v1(
         def reserve(selected: DynamicTeamleadPlan, _repository: str, deadline_ns: int):
             _pid1_now(deadline_ns)
             if not _matches_prepared_v1_pool_scope(selected, preparation.principal_id, profile):
-                slot = next((
-                    slot for account, slot in preparation.teamlead_slots
-                    if (account, slot.principal_id, slot.profile_id)
+                enrollment = next((
+                    entry for entry in preparation.teamlead_slots
+                    if (entry.account_id, entry.slot.principal_id, entry.slot.profile_id)
                     == (selected.request.account_id, selected.request.agent_id, selected.profile_binding.profile_id)
                 ), None)
-                if slot is None:
+                if enrollment is None:
                     yield None
                 else:
                     with _lease_prepared_teamlead_runner(
-                        root_fd, release, preparation, registry, selected, slot, service._host, runner,
+                        root_fd, release, preparation, registry, selected, enrollment, service._host, runner,
                         deadline_ns=deadline_ns,
                     ) as source:
                         yield source

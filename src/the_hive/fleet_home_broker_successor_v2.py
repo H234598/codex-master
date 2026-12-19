@@ -296,6 +296,7 @@ def _publish_prepared_teamlead_enrollment(
         "account_id": evidence["account_id"],
         "profile_id": evidence["profile_id"],
         "mcs_pair": evidence["mcs_pair"],
+        "backend_account_sha256": evidence["backend_account_sha256"],
         "plan_sha256": sha256(host._encoded(evidence)).hexdigest(),
     }
 
@@ -313,7 +314,8 @@ def _publish_prepared_teamlead_enrollment(
     if (
         selected_sha256 != evidence["selected_base_sha256"]
         or route["mcs_pair"] == authority["v1_stage"]["mcs_pair"]
-        or any(any(item[field] == route[field] for field in ("account_id", "profile_id", "mcs_pair"))
+        or route["backend_account_sha256"] == authority["v1_stage"]["account_sha256"]
+        or any(any(item[field] == route[field] for field in ("account_id", "profile_id", "mcs_pair", "backend_account_sha256"))
                for item in routes.values())
     ):
         raise stage._InstallStageError(error)
@@ -368,6 +370,19 @@ def _publish_prepared_teamlead_enrollment(
         raise stage._InstallStageError(error)
     _write(journal, stage._POOL_SELECTION_RECEIPT, committed)
     return committed
+
+
+def _idle_masked_teamlead_unit(unit: str, deadline_ns: int) -> bool:
+    properties = host._systemctl(
+        deadline_ns, "show", "--property=LoadState,ActiveState,SubState,MainPID,ControlGroup,InvocationID,Job",
+        "--", unit,
+    )
+    fields = properties.decode("ascii").splitlines()
+    states = dict(field.split("=", 1) for field in fields)
+    return len(fields) == 7 and states.pop("LoadState", None) in {"masked", "not-found"} and states == {
+        "ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlGroup": "",
+        "InvocationID": "", "Job": "",
+    }
 
 
 def apply_prepared_teamlead_enrollment(
@@ -442,16 +457,7 @@ def apply_prepared_teamlead_enrollment(
             )
             slot = ManagedTeamleadSlot(evidence["principal_id"], evidence["profile_id"], evidence["mcs_pair"])
             unit = agent_unit_name_for_mcs(slot.mcs_pair)
-            properties = host._systemctl(
-                deadline_ns, "show", "--property=LoadState,ActiveState,SubState,MainPID,ControlGroup,InvocationID,Job",
-                "--", unit,
-            )
-            fields = properties.decode("ascii").splitlines()
-            states = dict(field.split("=", 1) for field in fields)
-            if len(fields) != 7 or states.pop("LoadState", None) not in {"masked", "not-found"} or states != {
-                "ActiveState": "inactive", "SubState": "dead", "MainPID": "0", "ControlGroup": "",
-                "InvocationID": "", "Job": "",
-            }:
+            if not _idle_masked_teamlead_unit(unit, deadline_ns):
                 raise stage._InstallStageError(error)
             with host._lease_parent(root, agent_start_home_path_for_mcs(slot.mcs_pair), _OWNER) as (home_parent, name):
                 _require_worker_home_parent(home_parent)
@@ -478,7 +484,7 @@ def apply_prepared_teamlead_enrollment(
         _publish_prepared_teamlead_enrollment(root, journal, prepared, verify=verify)
 
 
-def _v1_auth_file_pin(home: int, name: str, digest: str, mcs_pair: str) -> tuple[int, int]:
+def _v1_auth_file_pin(home: int, name: str, digest: str | None, mcs_pair: str) -> tuple[int, int]:
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
     with stage._open_at(home, name, flags) as fd:
         before = os.fstat(fd)
@@ -494,7 +500,7 @@ def _v1_auth_file_pin(home: int, name: str, digest: str, mcs_pair: str) -> tuple
         named = os.stat(name, dir_fd=home, follow_symlinks=False)
         if (
             len(raw) != before.st_size
-            or sha256(raw).hexdigest() != digest
+            or (digest is not None and sha256(raw).hexdigest() != digest)
             or stage._host_file_stamp(before) != stage._host_file_stamp(os.fstat(fd))
             or stage._host_file_stamp(before) != stage._host_file_stamp(named)
         ):
