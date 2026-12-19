@@ -36,6 +36,7 @@ from the_hive.queen_role import (
 )
 from the_hive.queen_runtime import (
     DEFAULT_QUEEN_HOME_ROOT,
+    QUEEN_PROFILE_QUOTA_UNAVAILABLE,
     QueenRuntimeError,
     QueenRuntimeHome,
     QueenRuntimeHomeManager,
@@ -563,9 +564,29 @@ import sys
 from pathlib import Path
 root, generation, manifest, *selection = sys.argv[1:]
 sys.path.insert(0, str(Path(root) / 'generations' / generation / 'src'))
-from the_hive.server import _queen_operator_scope
-print(json.dumps(_queen_operator_scope(Path(root), generation, manifest, *selection)))
+from the_hive.queen_runtime import QUEEN_PROFILE_QUOTA_UNAVAILABLE
+from the_hive.server import AgentError, _queen_operator_scope
+try:
+    scope = _queen_operator_scope(Path(root), generation, manifest, *selection)
+except AgentError as error:
+    if str(error) != QUEEN_PROFILE_QUOTA_UNAVAILABLE:
+        raise
+    print(QUEEN_PROFILE_QUOTA_UNAVAILABLE)
+    raise SystemExit(2)
+print(json.dumps(scope))
 """
+
+
+def _read_operator_scope_result(result: subprocess.CompletedProcess[bytes]) -> dict[str, Any]:
+    quota_unavailable = (QUEEN_PROFILE_QUOTA_UNAVAILABLE + "\n").encode("ascii")
+    if result.returncode == 2 and result.stdout == quota_unavailable:
+        raise QueenRuntimeError(QUEEN_PROFILE_QUOTA_UNAVAILABLE)
+    if result.returncode or len(result.stdout) > 4096:
+        raise QueenRuntimeError("queen_current_principal_unconfirmed")
+    scope = json.loads(result.stdout)
+    if type(scope) is not dict:
+        raise QueenRuntimeError("queen_current_principal_unconfirmed")
+    return scope
 
 
 def _read_operator_home(
@@ -808,11 +829,7 @@ def launch_registered_queen(
             timeout=180,
             check=False,
         )
-        if result.returncode or len(result.stdout) > 4096:
-            raise QueenRuntimeError("queen_current_principal_unconfirmed")
-        scope = json.loads(result.stdout)
-        if type(scope) is not dict:
-            raise QueenRuntimeError("queen_current_principal_unconfirmed")
+        scope = _read_operator_scope_result(result)
         chosen_profile = scope.get("profile_id")
         if (
             not _valid_operator_profile(chosen_profile)
