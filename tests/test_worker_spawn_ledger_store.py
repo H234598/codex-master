@@ -409,8 +409,18 @@ def test_teamlead_auth_refresh_replaces_only_the_pinned_home_access(tmp_path, mo
             assert auth.auth_sha256 == sha256(payload).hexdigest()
             assert auth.account_sha256 == enrollment.backend_account_sha256
             assert new_inode != old_inode and target.read_bytes() == payload
+            directory_syncs = []
+            sync = os.fsync
+
+            def observe_sync(fd):
+                if os.path.samestat(os.fstat(fd), observed):
+                    directory_syncs.append(fd)
+                sync(fd)
+
+            monkeypatch.setattr(os, "fsync", observe_sync)
             assert owner._refresh_teamlead_home_auth(parent, home.name, enrollment, profile, payload, verify) == auth
             assert target.stat().st_ino == new_inode
+            assert len(directory_syncs) == 1
         else:
             expected = root.RootSystemBusError if mode == "foreign_owner" else OSError
             with pytest.raises(expected):

@@ -1846,6 +1846,7 @@ def _refresh_teamlead_home_auth(
         except _InstallStageError:
             current = _v1_auth_file_pin(home, target, None, pair)
         else:
+            os.fsync(home)
             return _StagedV1CanaryAuth(profile, identity, pair, digest, enrollment.backend_account_sha256)
 
         staged_name = ".the-hive-teamlead-auth-" + token_hex(16)

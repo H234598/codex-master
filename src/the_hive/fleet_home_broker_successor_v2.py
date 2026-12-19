@@ -23,6 +23,7 @@ from the_hive.codex_usage_credential_authority import (
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     ReleasePayloadSourceV2,
+    WORKER_OPENAI_AGENT_OVERLAY,
     _CANARY_SYSTEMD_MODES,
     _WORKER_SYSTEMD_MODES,
     encode_control_release_v2,
@@ -191,6 +192,62 @@ def _advance_asset(
     )
 
 
+def _advance_teamlead_overlays(
+    root: int, journal: int, record: dict, old_tree: stage._StageTree, new_tree: stage._StageTree,
+    verify: Callable[[], None],
+) -> None:
+    routes = record["pool"]["scope"]["authority"].get("teamlead_enrollments", {})
+    if not routes:
+        return
+    from the_hive.fleet_root_system_bus import _worker_openai_drop_in_path
+
+    *directory, filename = WORKER_OPENAI_AGENT_OVERLAY.split("/")
+    old_member, new_member = old_tree[tuple(directory)][filename], new_tree[tuple(directory)][filename]
+    if type(old_member) is not ReleasePayloadSourceV2 or type(new_member) is not ReleasePayloadSourceV2:
+        raise stage._InstallStageError("host_successor_layout_changed")
+    if old_member == new_member:
+        return
+    context = b"system_u:object_r:systemd_unit_file_t:s0"
+    targets = sorted(_worker_openai_drop_in_path(agent_unit_name_for_mcs(route["mcs_pair"])) for route in routes.values())
+    originals = record.get("teamlead_overlay_previous")
+    if originals is None:
+        if record["committed"]:
+            raise stage._InstallStageError(_ERROR)
+        originals = {}
+        for target in targets:
+            old = stage._ControlReleaseHostAsset(target, old_member, context)
+            try:
+                pin = stage._read_host_asset_pin(root, old, _OWNER)
+            except FileNotFoundError:
+                continue
+            with host._lease_parent(root, target, _OWNER) as (parent, name):
+                if stage._identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != pin.identity:
+                    raise stage._InstallStageError(_ERROR)
+                originals[target] = {"file": list(pin.identity), "parent": list(stage._identity(os.fstat(parent)))}
+        verify()
+        record["teamlead_overlay_previous"] = originals
+        _write(journal, _RECEIPT, record)
+    if type(originals) is not dict or originals.keys() - set(targets):
+        raise stage._InstallStageError(_ERROR)
+    for target, old_pin in originals.items():
+        old = stage._ControlReleaseHostAsset(target, old_member, context)
+        new = replace(old, member=new_member)
+
+        def remember(pin: dict, target: str = target) -> None:
+            record["replacements"][target] = pin
+            _write(journal, _RECEIPT, record)
+
+        _advance_journaled_asset(
+            root, old, new, owned=old_pin, pending=record["replacements"].get(target),
+            transaction_id=record["incoming"], committed=record["committed"],
+            verify=verify, record_replacement=remember,
+        )
+
+
+def _journaled_asset_staging_name(transaction_id: str, target: str) -> str:
+    return ".the-hive-v2-" + sha256((transaction_id + target).encode()).hexdigest()[:32]
+
+
 def _advance_journaled_asset(
     root: int, old: stage._ControlReleaseHostAsset | None, new: stage._ControlReleaseHostAsset, *,
     owned: dict | None, pending: dict | None, transaction_id: str, committed: bool,
@@ -213,7 +270,7 @@ def _advance_journaled_asset(
     if committed:
         raise stage._InstallStageError(_ERROR)
     original = _original_journaled_asset(root, old, new.target, owned)
-    temporary = ".the-hive-v2-" + sha256((transaction_id + new.target).encode()).hexdigest()[:32]
+    temporary = _journaled_asset_staging_name(transaction_id, new.target)
     staged_asset = replace(new, target=f"{directory_path}/{temporary}")
     (prepared,) = stage._install_host_asset_projection(root, (staged_asset,), _OWNER)
     with host._lease_parent(root, new.target, _OWNER) as (parent, _):
@@ -477,9 +534,35 @@ def apply_prepared_teamlead_enrollment(
             return ledger.member.data
 
         verify()
-        current = _registry_asset(root).member.data
+        registry = _registry_asset(root)
+        current = registry.member.data
         current_sha = sha256(current).hexdigest()
-        if current_sha == evidence["registry_sha256"] and selected_sha == evidence["selected_base_sha256"]:
+        pending = pool.get("pending_teamlead_enrollment")
+        if pending is not None and current_sha == evidence["registry_sha256"]:
+            pin = stage._read_host_asset_pin(root, registry, _OWNER)
+            parent = authority["state_source"]["objects"][0]
+            _, replacement = _pending_teamlead_registry_swap(
+                pending, pin, parent, plan_sha, current_sha, evidence["candidate_registry_sha256"],
+            )
+            temporary = _journaled_asset_staging_name(plan_sha, registry.target)
+            if replacement["temporary"] != temporary or selected_sha != evidence["selected_base_sha256"]:
+                raise stage._InstallStageError(error)
+            staged = _read_pool_state_asset(root, temporary, max_bytes=MAX_DOCUMENT_BYTES)
+            if staged is None:
+                raise stage._InstallStageError(error)
+            staged_pin = stage._read_host_asset_pin(root, staged, _OWNER)
+            if (
+                list(staged_pin.identity) != replacement["file"]
+                or staged_pin.sha256 != evidence["candidate_registry_sha256"]
+                or not _idle_masked_teamlead_unit(agent_unit_name_for_mcs(evidence["mcs_pair"]), deadline_ns)
+            ):
+                raise stage._InstallStageError(error)
+            base = selection._regular_pool_base_bytes(
+                staged.member.data, evidence["candidate_base_sha256"], read_legacy, read_worker_ledger,
+                selected_registry_generation=evidence["registry_generation"] + 1,
+            )
+            prepared = _PlannedTeamleadPoolEnrollment(evidence, staged.member.data, base)
+        elif current_sha == evidence["registry_sha256"] and selected_sha == evidence["selected_base_sha256"]:
             base = selection._regular_pool_base_bytes(
                 current, selected_sha, read_legacy, read_worker_ledger,
                 selected_registry_generation=legacy.selected_registry_generation,
@@ -551,6 +634,12 @@ def _stage_v1_auth(
                 raise stage._InstallStageError("host_v1_auth_renewal_unverified")
             filesystem.rename_noreplace_at(home, scratch, name)
             os.fsync(home)
+        except BaseException:
+            with suppress(FileNotFoundError):
+                if stage._identity(os.stat(name, dir_fd=home, follow_symlinks=False)) == identity:
+                    os.unlink(name, dir_fd=home)
+                    os.fsync(home)
+            raise
         finally:
             with suppress(FileNotFoundError):
                 if stage._identity(os.stat(scratch, dir_fd=home, follow_symlinks=False)) == identity:
@@ -988,6 +1077,7 @@ def apply_prepared_control_release_successor(
             pin = _advance_asset(root, journal, record, previous_assets.get(after.target), after, verify)
             if pin is not None:
                 owned[after.target] = pin
+        _advance_teamlead_overlays(root, journal, record, old_tree, incoming_tree, verify)
         if not record["committed"]:
             _reconcile_retained_labels(
                 root, install, incoming, incoming_tree, record["retained"]["nodes"], verify, rollback=False,

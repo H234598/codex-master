@@ -187,6 +187,11 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
                 selection._require_selected_v1_stage(
                     root_fd, journal_fd, owner, release, boot, None, scope["authority"]["v1_stage"],
                 )
+            if interrupt == "before_registry":
+                def expired_plan(*_args, **_kwargs):
+                    pytest.fail("the journaled replacement must survive credential rotation")
+
+                monkeypatch.setattr(fleet_v1_boot_owner, "_plan_teamlead_pool_enrollment", expired_plan)
             if interrupt == "foreign_inode":
                 foreign = root / "foreign"
                 foreign.write_bytes(after_registry)
@@ -345,6 +350,83 @@ def test_v1_auth_staging_write_error_leaves_no_credential_file(tmp_path, monkeyp
         assert not list(tmp_path.iterdir())
     finally:
         os.close(home)
+
+
+def test_v1_auth_staging_sync_error_after_rename_removes_only_staged_file(tmp_path, monkeypatch):
+    monkeypatch.setattr(successor, "_V1_BACKING_OWNER", (os.geteuid(), os.getegid()))
+    monkeypatch.setattr(os, "setxattr", lambda *_args: None)
+    monkeypatch.setattr(successor, "_has_v1_gpt1_auth_context", lambda *_args: True)
+    sync = os.fsync
+    tracked = tmp_path / "auth"
+    original = tmp_path / "auth.json"
+    original.write_bytes(b"prior access")
+    payload = b"private synthetic access"
+
+    def fail_after_rename(fd):
+        if os.path.samestat(os.fstat(fd), tmp_path.stat()) and tracked.exists():
+            raise OSError("test interrupted directory sync")
+        sync(fd)
+
+    monkeypatch.setattr(os, "fsync", fail_after_rename)
+    with ExitFds(tmp_path, tmp_path) as (home, _):
+        with pytest.raises(OSError, match="test interrupted directory sync"):
+            successor._stage_v1_auth(home, tracked.name, payload, sha256(payload).hexdigest(), "c1,c9")
+    assert tuple(tmp_path.iterdir()) == (original,)
+    assert original.read_bytes() == b"prior access"
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_successor_replaces_only_the_existing_signed_teamlead_overlay(tmp_path, monkeypatch, interrupt):
+    from the_hive.fleet_root_system_bus import _worker_openai_drop_in_path
+
+    stage = successor.stage
+    who = os.geteuid(), os.getegid()
+    monkeypatch.setattr(successor, "_OWNER", who)
+    read_pin, project = stage._read_host_asset_pin, stage._install_host_asset_projection
+    monkeypatch.setattr(stage, "_read_host_asset_pin", lambda fd, asset, owner:
+                        read_pin(fd, replace(asset, selinux_context=None), owner))
+    monkeypatch.setattr(stage, "_install_host_asset_projection", lambda fd, assets, owner:
+                        project(fd, tuple(replace(a, selinux_context=None) for a in assets), owner))
+    pair, unused = "c311,c634", "c315,c634"
+    target = tmp_path / _worker_openai_drop_in_path(successor.agent_unit_name_for_mcs(pair)).lstrip("/")
+    missing = tmp_path / _worker_openai_drop_in_path(successor.agent_unit_name_for_mcs(unused)).lstrip("/")
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b"signed old overlay")
+    target.chmod(0o644)
+    previous_inode = target.stat().st_ino
+    path = successor.WORKER_OPENAI_AGENT_OVERLAY
+    filename = path.rsplit("/", 1)[1]
+    directory = tuple(path.split("/")[:-1])
+    old_tree = {directory: {filename: successor.ReleasePayloadSourceV2(path, 0o644, target.read_bytes())}}
+    new_tree = {directory: {filename: successor.ReleasePayloadSourceV2(path, 0o644, b"signed new overlay")}}
+    record = {
+        "incoming": "e" * 64, "replacements": {}, "committed": False,
+        "pool": {"scope": {"authority": {
+            "teamlead_enrollments": {"first": {"mcs_pair": pair}, "second": {"mcs_pair": unused}},
+        }}},
+    }
+    journal = tmp_path / "journal"
+    journal.mkdir(mode=0o700)
+    write = successor._write
+    if interrupt:
+        def stop_after_receipt(fd, name, value):
+            write(fd, name, value)
+            if value["replacements"]:
+                raise InterruptedError("before overlay rename")
+
+        monkeypatch.setattr(successor, "_write", stop_after_receipt)
+    with ExitFds(tmp_path, journal) as (root, receipt):
+        if interrupt:
+            with pytest.raises(InterruptedError, match="before overlay rename"):
+                successor._advance_teamlead_overlays(root, receipt, record, old_tree, new_tree, lambda: None)
+            assert target.stat().st_ino == previous_inode
+            monkeypatch.setattr(successor, "_write", write)
+            record = successor._read(receipt, successor._RECEIPT)
+        successor._advance_teamlead_overlays(root, receipt, record, old_tree, new_tree, lambda: None)
+        assert target.read_bytes() == b"signed new overlay" and target.stat().st_ino != previous_inode
+        assert not missing.parent.exists()
+        record["committed"] = True
+        successor._advance_teamlead_overlays(root, receipt, record, old_tree, new_tree, lambda: None)
 
 
 @pytest.mark.parametrize("scenario", ["regular", "bootstrap", "foreign_account", "missing_renewal"])
