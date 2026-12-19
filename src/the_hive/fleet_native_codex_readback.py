@@ -948,7 +948,10 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
 
     if type(thread) is not NativeCodexManagedThread or not thread.teamlead_worker_orders or type(order) is not TeamleadWorkerOrder:
         _readback_error()
-    task = "Übernimm dieses zugewiesene WorkPackage. Nutze submit_worker_order mit diesen Feldern: "
+    task = (
+        "Übernimm dieses zugewiesene WorkPackage. "
+        "Rufe das direkte Werkzeug mcp__the_hive_worker_order.submit_worker_order mit diesen Feldern auf: "
+    )
     task += order.encode().decode("utf-8")
     return _submit_managed_turn(
         channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled,

@@ -656,7 +656,8 @@ def _prepare_agent_start_launch(
                     "-c",
                     'cli_auth_credentials_store="file"',
                     "-c",
-                    "features.code_mode=false",
+                    'features.code_mode={enabled=false,'
+                    'direct_only_tool_namespaces=["functions","mcp__the_hive_worker_order"]}',
                     "-c",
                     "features.code_mode_only=false",
                     "app-server",
