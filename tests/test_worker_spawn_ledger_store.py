@@ -90,6 +90,70 @@ def _next(state, **changes):
     )
 
 
+@pytest.mark.parametrize("drift", (None, "already_enabled", "credential_profile", "slot_unavailable"))
+def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, monkeypatch, drift):
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import queen_launch
+    from the_hive.dynamic_teamlead_a3_registry import _decode_pool_snapshot
+    from the_hive.fleet_v1_boot_owner import ProfileCredentialBinding, root
+    from the_hive.fleet_registry import FleetSnapshotV2
+
+    owner = fleet_v1_boot_owner
+    account = FleetAccountV2(
+        "native-b", "B", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION, SecretState.CONFIGURED,
+        LimitState.UNKNOWN, drift == "already_enabled", None, None, None,
+    )
+    initial = _decode_pool_snapshot(_canonical_bytes(FleetSnapshotV2(2, 20, (account,), (), ())))
+    raw = _canonical_bytes(initial)
+    path = state_root / "registry.json"
+    _write_private(path, raw)
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    authority = SimpleNamespace(
+        registry=registry, operator_owner=(1000, 1000), pid1_root=7, home_parent=8,
+        read_selected_pool_base=lambda observed: raw if observed == raw else pytest.fail("unexpected registry"),
+    )
+    monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
+    monkeypatch.setattr(owner, "_worker_openai_access_verifier", lambda fd: fd)
+    monkeypatch.setattr(root, "_read_pid1_unit_boot_id", lambda fd: "01234567-89ab-cdef-0123-456789abcdef")
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda usage, profile, uid: profile)
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {"backend_account_id": "backend-id"})
+
+    def qualify(request):
+        assert len(request) == 1
+        assert (request[0].fleet_account_ref, request[0].profile_id) == ("native-b", "BW_Work")
+        assert request[0].access_verifier == 7
+        profile = "Other" if drift == "credential_profile" else "BW_Work"
+        return (("native-b", ProfileCredentialBinding(profile, "hmac-sha256:" + "a" * 64)),)
+
+    credentials = SimpleNamespace(_qualify_openai_profile_batch=qualify)
+    monkeypatch.setattr(owner, "_lease_worker_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(owner, "_available_managed_runner_slot",
+                        lambda *a, **k: None if drift == "slot_unavailable" else "c311,c634")
+    kwargs = dict(
+        account_id="native-b", profile_id="BW_Work", principal_id="tl-" + "a" * 32,
+        model="gpt-6.2-sol", reasoning="low", deadline_ns=monotonic_ns() + 1_000_000_000,
+    )
+    pin = _identity(path)
+    if drift is None:
+        plan = owner.plan_installed_teamlead_enrollment(SPEC, **kwargs)
+        assert plan["mcs_pair"] == "c311,c634"
+        assert plan["registry_generation"] == 20
+        assert plan["selected_base_sha256"] == plan["registry_sha256"] == sha256(raw).hexdigest()
+        assert plan["candidate_registry_sha256"] != plan["candidate_base_sha256"]
+        assert set(plan) == {
+            "release_sha256", "boot_id", "account_id", "profile_id", "principal_id", "model",
+            "reasoning", "mcs_pair", "registry_generation", "registry_sha256", "selected_base_sha256",
+            "candidate_registry_sha256", "candidate_base_sha256",
+        }
+    else:
+        error = "root_teamlead_pool_slot_unavailable" if drift == "slot_unavailable" else "root_teamlead_pool_scope_unverified"
+        with pytest.raises(root.RootSystemBusError, match=error):
+            owner.plan_installed_teamlead_enrollment(SPEC, **kwargs)
+    assert _identity(path) == pin
+    assert path.read_bytes() == raw
+
+
 def _mock_worker_observer(monkeypatch, owner, *, uid, gid, home):
     account = SimpleNamespace(pw_name="operator", pw_gid=gid, pw_dir=str(home))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda actual_uid: account if actual_uid == uid else None)

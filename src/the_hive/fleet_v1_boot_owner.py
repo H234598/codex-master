@@ -22,7 +22,8 @@ from dbus import DBusException
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
 from the_hive.dynamic_teamlead import (
-    ProfileBinding, _eligible_account, _valid_profile_id, registered_worker_account_profiles,
+    DynamicTeamleadRequest, ProfileBinding, _eligible_account, _valid_profile_id,
+    prepare_dynamic_teamlead, registered_worker_account_profiles,
 )
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
@@ -69,6 +70,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_host_asset_pin,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
+from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
@@ -81,8 +83,11 @@ from the_hive.fleet_home_broker_selection_v2 import (
     require_worker_project_start,
 )
 from the_hive.fleet_registry import (
-    MAX_DOCUMENT_BYTES, FleetDynamicWorkerPrincipalV2, FleetSnapshot, FleetSnapshotV2,
+    MAX_DOCUMENT_BYTES, AuthKind, FleetDynamicWorkerPrincipalV2, FleetRuntimePrincipalV2,
+    FleetSnapshot, FleetSnapshotV2, LimitState, Provider, RunnerKind, SecretState,
+    plan_runtime_principal_upsert,
 )
+from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     _unit_is_quiescent,
@@ -1143,6 +1148,7 @@ class _InstalledWorkerProjectAuthority:
     inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState]
     operator_owner: tuple[int, int]
     gpt1_auth: _StagedV1CanaryAuth | None = None
+    read_selected_pool_base: Callable[[bytes], bytes] | None = None
 
 
 @contextmanager
@@ -1208,6 +1214,12 @@ def _lease_installed_worker_project_authority(
                 registry, registry._read_bytes(), selected_sha, verify_legacy_source,
                 error_code="root_worker_unit_scope_unverified",
             )
+
+        def read_selected_pool_base(raw: bytes) -> bytes:
+            return _regular_pool_base_bytes(
+                raw, selected_sha, verify_legacy_source,
+                lambda: registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+            )
         installed = held.enter_context(process._lease(
             root._openat2, pid1_root, "usr/lib/the-hive-home-broker", root._DIRECTORY_FLAGS,
         ))
@@ -1232,6 +1244,7 @@ def _lease_installed_worker_project_authority(
         inspect_unit = held.enter_context(_lease_worker_unit_inspection(deadline_ns))
         yield _InstalledWorkerProjectAuthority(
             pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit, legacy.owner, auth,
+            read_selected_pool_base,
         )
 
 
@@ -1594,6 +1607,92 @@ def _lease_codex_usage_credentials(
         )
         held.callback(credentials.close)
         yield usage, credentials
+
+
+def plan_installed_teamlead_enrollment(
+    release: ControlReleaseSpecV2, *, account_id: str, profile_id: str, principal_id: str,
+    model: str, reasoning: str, deadline_ns: int,
+) -> dict[str, str | int]:
+    """Qualify the pool delta without publishing Registry, Home or unit state."""
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    _valid_profile_id(profile_id)
+    with _lease_installed_worker_project_authority(release, deadline_ns=deadline_ns) as authority:
+        registry = authority.registry
+        read_base = authority.read_selected_pool_base
+        if read_base is None:
+            root._fail("root_teamlead_pool_scope_unverified")
+        with registry._lease_current_snapshot() as snapshot:
+            current = registry._read_bytes()
+            base = root._decode_pool_snapshot(read_base(current))
+            account = next((row for row in snapshot.accounts if row.account_id == account_id), None)
+            if (
+                account is None or account not in base.accounts
+                or account.provider is not Provider.OPENAI_CHATGPT
+                or account.auth_kind is not AuthKind.CHATGPT_SESSION
+                or account.secret_state is not SecretState.CONFIGURED
+                or account.enabled or account.credential_binding_id is not None
+                or any(row.account_id == account_id or row.principal_id == principal_id
+                       or (type(row) is FleetRuntimePrincipalV2 and row.profile_id == profile_id)
+                       for row in snapshot.runtime_principals)
+            ):
+                root._fail("root_teamlead_pool_scope_unverified")
+
+            operator_uid, operator_gid = authority.operator_owner
+            operator = pwd.getpwuid(operator_uid)
+            if operator.pw_gid != operator_gid:
+                root._fail("root_teamlead_pool_scope_unverified")
+            with _lease_worker_credentials(authority, Path(operator.pw_dir), operator_uid, operator_gid) as (
+                usage, credentials,
+            ):
+                usage_account = _usage_account_for_profile(usage, profile_id, operator_uid)
+                record = _queen_usage_account(usage, usage_account, operator_uid)
+                qualification = _OpenAIProfileQualificationInput(
+                    account_id, profile_id, record["backend_account_id"], False,
+                    access_verifier=_worker_openai_access_verifier(authority.pid1_root),
+                )
+                ((selected_account, credential),) = credentials._qualify_openai_profile_batch((qualification,))
+            if (
+                (selected_account, credential.profile_id) != (account_id, profile_id)
+                or any(row.credential_binding_id == credential.binding_id for row in snapshot.accounts)
+            ):
+                root._fail("root_teamlead_pool_scope_unverified")
+
+            enrolled = FleetRuntimePrincipalV2(
+                principal_id, account_id, profile_id, credential.binding_id, "teamleiterin", "persistent",
+                account.provider, RunnerKind.CODEX_CLI, model, reasoning, True,
+            )
+            updated_account = replace(account, credential_binding_id=credential.binding_id, enabled=True,
+                                      limit_state=LimitState.READY)
+            candidate = plan_runtime_principal_upsert(
+                replace(snapshot, accounts=tuple(updated_account if row == account else row for row in snapshot.accounts)),
+                enrolled, expected_generation=snapshot.generation,
+            )
+            prepare_dynamic_teamlead(
+                candidate,
+                DynamicTeamleadRequest(principal_id, account_id, candidate.generation, model, reasoning),
+                ProfileBinding(profile_id, credential.binding_id),
+            )
+            next_base = replace(
+                base, accounts=candidate.accounts,
+                runtime_principals=tuple(
+                    row for row in candidate.runtime_principals if type(row) is not FleetDynamicWorkerPrincipalV2
+                ),
+            )
+            slot = _available_managed_runner_slot(principal_id, authority.home_parent, deadline_ns=deadline_ns)
+            if slot is None:
+                root._fail("root_teamlead_pool_slot_unavailable")
+            slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)
+            return {
+                "account_id": account_id, "profile_id": profile_id, "principal_id": principal_id,
+                "mcs_pair": slot_binding.mcs_pair, "model": model, "reasoning": reasoning,
+                "boot_id": root._read_pid1_unit_boot_id(authority.pid1_root),
+                "release_sha256": sha256(encode_control_release_v2(release)).hexdigest(),
+                "registry_generation": snapshot.generation, "registry_sha256": sha256(current).hexdigest(),
+                "selected_base_sha256": sha256(_canonical_bytes(base)).hexdigest(),
+                "candidate_registry_sha256": sha256(registry._encode_pool_update(candidate, snapshot.generation)).hexdigest(),
+                "candidate_base_sha256": sha256(_canonical_bytes(next_base)).hexdigest(),
+            }
 
 
 def _require_gpt1_backend(
