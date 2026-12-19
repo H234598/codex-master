@@ -4815,7 +4815,7 @@ def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidenc
 @pytest.mark.parametrize("model_id", ["gpt-6-sol", "gpt-6.12-sol"])
 @pytest.mark.parametrize("failure", [
     None, "already_attested", "attested_newer_sol", "newer_sol_account_mismatch",
-    "drift", "model_denied", "quota_expired", "probe_rejected_with_alternative",
+    "drift", "model_denied", "quota_expired", "probe_rejected_with_alternative", "alternative_expires_during_probe",
     "probe_unpublished", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
     "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe", "record_conflict", "record_conflict_runner_busy", "revoked_before_adoption",
@@ -4829,7 +4829,8 @@ def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidenc
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
 ):
-    probe_rejected = failure == "probe_rejected_with_alternative"
+    alternative_expires = failure == "alternative_expires_during_probe"
+    probe_rejected = failure == "probe_rejected_with_alternative" or alternative_expires
     record_conflict = failure in {"record_conflict", "record_conflict_runner_busy"}
     retains_reservation = failure in {
         "start_outcome_unknown", "start_none_runner_busy", "record_conflict_runner_busy",
@@ -4846,10 +4847,11 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         first, account_id="second-account", principal_id="tl-" + "a" * 32,
         profile_id="GPT2", credential_binding_id="hmac-sha256:" + "b" * 64,
     )
-    unavailable = replace(
+    third = replace(
         first, account_id="unknown-account", principal_id="tl-" + "c" * 32,
         profile_id="GPT3", credential_binding_id="hmac-sha256:" + "c" * 64,
     )
+    fallback_principal = third if alternative_expires else better
     snapshot = replace(
         snapshot,
         accounts=(
@@ -4859,11 +4861,11 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                 credential_binding_id=better.credential_binding_id,
             ),
             replace(
-                snapshot.accounts[0], account_id=unavailable.account_id,
-                credential_binding_id=unavailable.credential_binding_id,
+                snapshot.accounts[0], account_id=third.account_id,
+                credential_binding_id=third.credential_binding_id,
             ),
         ),
-        runtime_principals=(first, better, unavailable),
+        runtime_principals=(first, better, third),
     )
     root = tmp_path / "pool-state"
     root.mkdir(mode=0o700)
@@ -4897,7 +4899,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             for name, weekly, expired in (
                 ("GPT1", 90.0 if probe_rejected else 40.0, False),
                 ("GPT2", 80.0, False),
-                ("GPT3", 99.0, True),
+                ("GPT3", 70.0 if alternative_expires else 99.0, not alternative_expires),
             )
         ),
         "partial", now, now,
@@ -4911,6 +4913,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         ModelInvocabilityProjectionV1(
             "complete", "fixture", (
                 ModelInvocabilityV1("GPT2", better.model, "codex_cli", True, True, True, True),
+                ModelInvocabilityV1("GPT3", third.model, "codex_cli", True, True, True, True),
             ),
         ),
     )
@@ -5074,7 +5077,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert accepted is proof and host.snapshot().active_leases_or_reservations == 1
         assert activity.host_generation == host.snapshot().host_generation
         assert host.snapshot().active_principals_or_agents == 1
-        assert source._selection.agent_id == (better if probe_rejected else first).principal_id
+        assert source._selection.agent_id == (fallback_principal if probe_rejected else first).principal_id
         assert source._selection.model == selected_model
         if upgraded:
             def read_bound_selection():
@@ -5152,6 +5155,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             system_bus._fail("root_review_project_input_invalid")
 
     def request_model(challenge):
+        nonlocal usage
         assert challenge == system_bus.RegularModelChallenge(
             proof.request_id, selected_model, "a" * 64, verify_only=upgraded or resuming,
         )
@@ -5160,6 +5164,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         if deliver_review:
             assert failure == "review_demand_proof" and review_input_checks == [thread_id]
         probes.append(challenge.request_id)
+        if alternative_expires:
+            before, expiring, after = usage.accounts
+            expired = replace(expiring.current_quota, expires_at=now - timedelta(minutes=1))
+            usage = replace(usage, accounts=(before, replace(expiring, current_quota=expired), after))
         if probe_rejected:
             return False
         if challenge.verify_only:
@@ -5173,7 +5181,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     def idle_runner(source, checked_host, *, deadline_ns):
         assert checked_host is host
         assert source._selection.agent_id in (
-            {first.principal_id, better.principal_id} if probe_rejected else {first.principal_id}
+            {first.principal_id, fallback_principal.principal_id} if probe_rejected else {first.principal_id}
         )
         assert deadline_ns > monotonic_ns()
         runner_checks.append(bool(probes))
@@ -5253,9 +5261,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
                 call()
         else:
-            assert call() is (failure in {
+            assert call() is (probe_rejected or failure in {
                 None, "already_attested", "attested_newer_sol",
-                "resume", "resume_upgraded", "resume_missing_evidence", "probe_rejected_with_alternative",
+                "resume", "resume_upgraded", "resume_missing_evidence",
             })
             if failure in {"already_attested", "start_none_runner_busy"}:
                 assert host.snapshot().active_principals_or_agents == int(failure == "already_attested")
@@ -5273,10 +5281,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             review_boot_id=review_boot_id, verify_review_input=verify_review_input if deliver_review else None,
         )
     if probe_rejected:
-        assert attempts == ended == ["GPT1", "GPT2"]
+        assert attempts == ended == ["GPT1", fallback_principal.profile_id]
         assert probes == [proof.request_id]
-        assert started == ["GPT2"]
-        assert json.loads(thread_binding.read_bytes())["principal_id"] == better.principal_id
+        assert started == [fallback_principal.profile_id]
+        assert json.loads(thread_binding.read_bytes())["principal_id"] == fallback_principal.principal_id
         assert host.snapshot().active_leases_or_reservations == 0
         assert host.snapshot().active_principals_or_agents == 0
         return

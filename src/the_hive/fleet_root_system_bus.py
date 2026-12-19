@@ -7504,8 +7504,11 @@ class HomeBrokerControlService(dbus.service.Object):
                 rank, prefer_latest_sol=resume is None and review is None, resume_model=resume_model,
             )
             initial, _ = rank_request()
-            for index, plan in enumerate(initial):
+            model_challenge_rejected = False
+            for plan in initial:
                 if review is not None and review.agent_id != plan.request.agent_id:
+                    continue
+                if model_challenge_rejected and plan not in rank_request()[0]:
                     continue
                 account_id = plan.request.account_id
                 account_reservation = sessions.claim(account_id)
@@ -7537,6 +7540,8 @@ class HomeBrokerControlService(dbus.service.Object):
                             )
                         plans, evidenced = rank_request(plan)
                         if plan not in plans:
+                            if model_challenge_rejected:
+                                continue
                             _fail("root_agent_start_selection_invalid")
                         require_current()
                         verify_revision = plan.request.model != plan.principal.model
@@ -7559,9 +7564,8 @@ class HomeBrokerControlService(dbus.service.Object):
                                 proof.request_id, plan.request.model, model_account_sha256,
                                 verify_only=verify_revision,
                             )):
-                                if review is None and any(
-                                    alternative in plans for alternative in initial[index + 1:]
-                                ):
+                                if review is None:
+                                    model_challenge_rejected = True
                                     continue
                                 _fail("root_agent_start_selection_invalid")
                             _, evidenced = rank_request(plan)
@@ -7692,6 +7696,8 @@ class HomeBrokerControlService(dbus.service.Object):
                         if activity is not None:
                             self._host.end_lease_or_reservation(activity)
                         sessions.release(account_id, account_reservation)
+            if model_challenge_rejected:
+                _fail("root_agent_start_selection_invalid")
             return False
 
         self.run_regular_starts(
