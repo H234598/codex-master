@@ -66,6 +66,7 @@ from the_hive.hive.repositories import (
     RepositoryBinding,
     RepositoryRegistry,
     _check_vault_protection_metadata,
+    _hold_mount_observation,
 )
 from the_hive.hive_policy import CommonPolicyError, _host_instructions_binding
 from the_hive.hive.source_input import HiveRuntimeError, _SourceInput
@@ -1221,24 +1222,26 @@ class HiveRuntime:
             accesses = {}
             locations = {}
             bindings = {}
-            for repo_id in expected:
-                binding = registry.get(repo_id)
-                if binding.common_git_identity is None:
-                    raise HiveRuntimeError("lifecycle_project_binding_unavailable")
-                access = stack.enter_context(
-                    registry.storage_access(
-                        repo_id,
-                        common_git_identity=binding.common_git_identity.key,
-                        expected_generation=generation,
+            # Finish this mount observation before the caller can change state.
+            with _hold_mount_observation():
+                for repo_id in expected:
+                    binding = registry.get(repo_id)
+                    if binding.common_git_identity is None:
+                        raise HiveRuntimeError("lifecycle_project_binding_unavailable")
+                    access = stack.enter_context(
+                        registry.storage_access(
+                            repo_id,
+                            common_git_identity=binding.common_git_identity.key,
+                            expected_generation=generation,
+                        )
                     )
-                )
-                location = access.location("repo")
-                if location.relative_parts:
-                    raise HiveRuntimeError("lifecycle_project_binding_unavailable")
-                location.dir_fd
-                accesses[repo_id] = access
-                locations[repo_id] = location
-                bindings[repo_id] = binding
+                    location = access.location("repo")
+                    if location.relative_parts:
+                        raise HiveRuntimeError("lifecycle_project_binding_unavailable")
+                    location.dir_fd
+                    accesses[repo_id] = access
+                    locations[repo_id] = location
+                    bindings[repo_id] = binding
             self.config.revalidate_digest()
             if registry.storage_generation != generation:
                 raise HiveRuntimeError("lifecycle_project_generation_changed")
@@ -1248,8 +1251,9 @@ class HiveRuntime:
                 registry._bindings[repo_id] != bindings[repo_id] for repo_id in expected
             ):
                 raise HiveRuntimeError("lifecycle_project_set_changed")
-            for repo_id in expected:
-                locations[repo_id].revalidate()
+            with _hold_mount_observation():
+                for repo_id in expected:
+                    locations[repo_id].revalidate()
             self.config.revalidate_digest()
             if registry.storage_generation != generation:
                 raise HiveRuntimeError("lifecycle_project_generation_changed")
@@ -1548,11 +1552,11 @@ def _build_repositories(
                 vault_metadata=config.vault_metadata,
                 config_generation=config.digest,
             )
-            for binding in bindings:
-                if binding.project_container is not None:
-                    # Check the full mapping before Hive state is materialized.
-                    # Subsequent resolutions repeat the same fresh path checks.
-                    registry.resolve_storage_path(binding.repo_id, "repo")
+            with _hold_mount_observation():
+                for binding in bindings:
+                    if binding.project_container is not None:
+                        # Check each mapping before Hive state is materialized.
+                        registry.resolve_storage_path(binding.repo_id, "repo")
             return registry
         except (OSError, TypeError, ValueError) as exc:
             if registry is not None:
