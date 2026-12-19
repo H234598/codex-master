@@ -2915,6 +2915,8 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
     principal = "tl-" + "7" * 32
     dispatched = []
     done = Event()
+    accepted_at = monotonic_ns()
+    send_result = root.send_worker_order_result
 
     @contextmanager
     def endpoint(seen_path, *, gid, witness, socket_type):
@@ -2932,10 +2934,15 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
 
     def dispatch(request, deadline):
         assert request.owner is sessions and request.order == order
-        assert request.runtime_teamlead_id == principal and deadline > monotonic_ns()
+        assert request.runtime_teamlead_id == principal
+        assert deadline == accepted_at + 880 * 10**9
         verify_origin(principal, request.peer, request.pidfd)
         dispatched.append(request.pidfd)
         return {"status": "started", "reason": "dynamic_worker_started"}
+
+    def reply(connection, pidfd, status, *, deadline_ns):
+        assert deadline_ns == accepted_at + 890 * 10**9
+        send_result(connection, pidfd, status, deadline_ns=deadline_ns)
 
     monkeypatch.setattr(root, "WORKER_ORDER_SOCKET", path)
     monkeypatch.setattr(ingress, "WORKER_ORDER_SOCKET", path)
@@ -2944,6 +2951,8 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
     monkeypatch.setattr(os, "fstat", lambda fd: pinned if fd == parent else real_fstat(fd))
     monkeypatch.setattr(ingress, "_require_worker_order_broker", lambda _: None)
     monkeypatch.setattr(root._NativePid1ProcessOperations, "selinux_enforcing", lambda _: True)
+    monkeypatch.setattr(root, "monotonic_ns", lambda: accepted_at)
+    monkeypatch.setattr(root, "send_worker_order_result", reply)
     monkeypatch.setattr(sessions, "_identify_worker_order_teamlead", lambda *_args: principal)
     monkeypatch.setattr(sessions, "require_teamlead_origin", verify_origin)
     context = root.GLib.MainContext.default()

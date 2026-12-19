@@ -1011,15 +1011,16 @@ def serve_child() -> int:
         channel.settimeout(max(0, int(deadline) - monotonic_ns()) / 1e9)
         with _worker_project_runtime() as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
-            lease = request.resolve(lifecycle, request.principal_id)
-            with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
-                body = _encode_lease(lease)
-                if len(body) > _LEASE_BYTES or channel.sendmsg(
-                    [body], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", descriptor))],
-                ) != len(body):
-                    raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
-                if channel.recv(1):
-                    raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
+            with lifecycle.hold_owner_inputs():
+                lease = request.resolve(lifecycle, request.principal_id)
+                with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
+                    body = _encode_lease(lease)
+                    if len(body) > _LEASE_BYTES or channel.sendmsg(
+                        [body], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", descriptor))],
+                    ) != len(body):
+                        raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
+                    if channel.recv(1):
+                        raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
     return 0
 
 

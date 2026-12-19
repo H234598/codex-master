@@ -306,6 +306,7 @@ from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
 )
 from the_hive.fleet_worker_order_ingress import (
+    WORKER_ORDER_BUDGET_NS, WORKER_ORDER_REPLY_RESERVE_SECONDS,
     WORKER_ORDER_REQUEST_ID, WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
@@ -7220,6 +7221,7 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("root_worker_requester_unverified")
         cancelled = Event()
         pending: Future | None = None
+        reply_reserve_ns = WORKER_ORDER_REPLY_RESERVE_SECONDS * 10**9
 
         def handle(connection: socket.socket, deadline: int) -> None:
             with connection:
@@ -7227,7 +7229,7 @@ class HomeBrokerControlService(dbus.service.Object):
                     with sessions.lease_worker_order(connection, None, deadline_ns=deadline) as request:
                         if cancelled.is_set():
                             return
-                        outcome = dispatch(request, deadline)
+                        outcome = dispatch(request, deadline - reply_reserve_ns)
                         send_worker_order_result(connection, request.pidfd, outcome["status"], deadline_ns=deadline)
                 except Exception as error:
                     _report_control2_failure(error)
@@ -7247,7 +7249,8 @@ class HomeBrokerControlService(dbus.service.Object):
                 connection.close()
                 return True
             connection.setblocking(False)
-            pending = worker.submit(handle, connection, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+            deadline = monotonic_ns() + WORKER_ORDER_BUDGET_NS - reply_reserve_ns
+            pending = worker.submit(handle, connection, deadline)
             return True
 
         with (
