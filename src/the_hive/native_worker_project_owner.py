@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import resource
 import socket
 import stat
 import select
@@ -49,6 +50,7 @@ from the_hive.worktree_lifecycle import (
 
 
 _LEASE_BYTES = 16_384
+_WORKER_PROJECT_OPEN_FILES = 4096
 _OPERATOR_IMAGE_ROOT = Path("/run/the-hive")
 _CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -635,9 +637,23 @@ def _cancel_worker_worktree_plan(
         lifecycle.abort_unstarted_worker_plan(lease, owner_pidfd=broker_pidfd, now=now)
 
 
+def _worker_project_runtime() -> "HiveRuntime":
+    from the_hive.server import build_current_hive_runtime
+
+    # Lifecycle holds every registered project's checked descriptors together.
+    # A nested project check needs room to open its own fresh set as well.
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    target = _WORKER_PROJECT_OPEN_FILES
+    if hard != resource.RLIM_INFINITY:
+        target = min(target, hard)
+    if soft != resource.RLIM_INFINITY and soft < target:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    return build_current_hive_runtime(repository_roots=None, materialize_principals=False)
+
+
 def serve_project_plan_child() -> int:
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
-    from the_hive.server import STATE_ROOT, build_current_hive_runtime
+    from the_hive.server import STATE_ROOT
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 7:
         raise WorkerProjectHandoffError("worker_project_owner_unverified")
@@ -652,7 +668,7 @@ def serve_project_plan_child() -> int:
         ):
             raise WorkerProjectHandoffError("worker_project_owner_unverified")
         request = WorkerProjectReservationQuery.decode(sys.stdin.buffer.read(8193))
-        with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+        with _worker_project_runtime() as runtime:
             scope_store = HeadlessWriteScopeStore(
                 STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories,
             )
@@ -718,8 +734,6 @@ def plan_operator_worker_project(
 
 
 def serve_project_bind_child() -> int:
-    from the_hive.server import build_current_hive_runtime
-
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 6:
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
     channel_fd, owner_fd, worker_fd, group_fd, workspace_fd = map(int, sys.argv[1:])
@@ -734,7 +748,7 @@ def serve_project_bind_child() -> int:
             raise WorkerProjectHandoffError("worker_project_runtime_unverified")
         observed = WorkerRuntimeUse.decode(sys.stdin.buffer.read(8193))
         request = observed.project
-        with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+        with _worker_project_runtime() as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
             lease = lifecycle.active_use_for_assignment(request.assignment_id, lease_id=request.lease_id,
                                                         principal_id=request.principal_id)
@@ -873,7 +887,7 @@ def _finalize_worker_write_scope(store: "HeadlessWriteScopeStore", lease: UseLea
 def serve_project_return_child() -> int:
     from the_hive.fleet_worker_project_permissions import finish_worker_project_use
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
-    from the_hive.server import STATE_ROOT, build_current_hive_runtime
+    from the_hive.server import STATE_ROOT
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 4:
         raise WorkerProjectHandoffError("worker_project_return_unverified")
@@ -896,7 +910,7 @@ def serve_project_return_child() -> int:
             send_worker_permission_bytes(channel, supervisor_pidfd, raw, deadline_ns=deadline)
             return _receive_peer_packet(channel, credentials, supervisor_pidfd, deadline, limit=2) == b"OK"
 
-        with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+        with _worker_project_runtime() as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
             repositories = [
                 row for row in runtime.repositories._bindings.values()
@@ -987,8 +1001,6 @@ def return_operator_worker_project(
 
 def serve_child() -> int:
     """Run as the registered Lifecycle owner and keep the read transaction held."""
-    from the_hive.server import build_current_hive_runtime
-
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 5:
         raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
     channel_fd, owner_fd, request_hex, deadline = sys.argv[1:]
@@ -1000,7 +1012,7 @@ def serve_child() -> int:
         if _CREDENTIALS.unpack(credentials)[1:] != (0, 0):
             raise WorkerProjectHandoffError("native_worker_project_lease_unverified")
         channel.settimeout(max(0, int(deadline) - monotonic_ns()) / 1e9)
-        with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+        with _worker_project_runtime() as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
             lease = request.resolve(lifecycle, request.principal_id)
             with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
