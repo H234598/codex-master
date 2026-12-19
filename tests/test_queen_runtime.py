@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tomllib
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -1254,14 +1255,49 @@ def test_queen_pool_prefers_the_highest_remaining_qualified_quota():
     assert server._queen_pool_route(evidence, "first", "gpt-6.2-sol", "low", now) == base
     with pytest.raises(server.AgentError, match="queen_starter_profile_scope_denied"):
         server._queen_pool_route(evidence, "blocked", "gpt-6.2-sol", "low", now)
-    with pytest.raises(server.AgentError, match="queen_starter_profile_selection_required"):
+    with pytest.raises(server.AgentError, match="queen_starter_profile_quota_unavailable"):
         server._queen_pool_route(evidence, "expired", "gpt-6.2-sol", "low", now)
+    with pytest.raises(server.AgentError, match="queen_starter_profile_selection_required"):
+        server._queen_pool_route(evidence, "missing", "gpt-6.2-sol", "low", now)
+    exhausted = replace(evidence, accounts=(account(base, 0, 1),))
+    with pytest.raises(server.AgentError, match="queen_starter_profile_quota_unavailable"):
+        server._queen_pool_route(exhausted, "first", "gpt-6.2-sol", "low", now)
     unattested = replace(evidence, model_invocability=ModelInvocabilityProjectionV1(
         "unattested", "fixture", (),
     ))
     with pytest.raises(server.AgentError, match="queen_starter_profile_selection_required"):
         server._queen_pool_route(unattested, "", "gpt-6.2-sol", "low", now)
     assert server._queen_pool_route(unattested, "first", "gpt-6.2-sol", "low", now) == base
+
+
+def test_queen_operator_scope_preserves_the_public_quota_failure(
+    monkeypatch, capsys, tmp_path,
+):
+    code = "queen_starter_profile_quota_unavailable"
+    monkeypatch.setattr(
+        sys, "argv", ["operator-scope", str(tmp_path), "generation", "manifest"],
+    )
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+
+    def reject_quota(*_args):
+        raise server.AgentError(code)
+
+    monkeypatch.setattr(server, "_queen_operator_scope", reject_quota)
+    with pytest.raises(SystemExit) as failure:
+        exec(queen_launch._OPERATOR_SCOPE, {})
+    output = capsys.readouterr()
+    assert failure.value.code == 2 and output.err == ""
+    result = subprocess.CompletedProcess(
+        "operator-scope", failure.value.code, output.out.encode(),
+    )
+    with pytest.raises(QueenRuntimeError, match=code):
+        queen_launch._read_operator_scope_result(result)
+
+    unrelated = subprocess.CompletedProcess("operator-scope", 2, b"private exception detail\n")
+    with pytest.raises(QueenRuntimeError, match="^queen_current_principal_unconfirmed$"):
+        queen_launch._read_operator_scope_result(unrelated)
+    success = subprocess.CompletedProcess("operator-scope", 0, b'{"profile_id":"GPT1"}')
+    assert queen_launch._read_operator_scope_result(success) == {"profile_id": "GPT1"}
 
 
 def test_queen_resume_refuses_a_live_codex_holding_a_transcript_alias(
