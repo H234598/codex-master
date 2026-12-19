@@ -2263,7 +2263,7 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
         os.close(descriptor)
 
 
-@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit", "owner_pidfd"))
+@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit", "owner_pidfd", "boot"))
 def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatch, drift):
     from dataclasses import asdict
     from the_hive import fleet_root_system_bus as root
@@ -2275,9 +2275,12 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     overlay_path = root._worker_openai_drop_in_path(unit_name)
     overlay = root._ControlReleaseHostAssetPin(overlay_path, (7, 9), 0o644, "c" * 64)
     vendor = root._ControlReleaseHostAssetPin(root._FEDORA_SERVICE_DROP_IN, (7, 8), 0o644, "d" * 64)
-    regular = SimpleNamespace(inputs={"files": [asdict(vendor)]}, release_sha256="e" * 64)
     binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair=pair), release=SPEC)
     home = SimpleNamespace(boot_id="01234567-89ab-cdef-0123-456789abcdef")
+    regular = SimpleNamespace(
+        inputs={"files": [asdict(vendor)]}, release_sha256="e" * 64,
+        boot_id="12345678-9abc-def0-1234-56789abcdef0" if drift == "boot" else home.boot_id,
+    )
     receipt = worker_spawn_ledger.WorkerPermissionReceipt("f" * 64, 300)
     lease, registry = object(), object()
     events = []
@@ -2334,7 +2337,12 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_unit_scope_unverified"):
             fleet_v1_boot_owner.prepare_installed_worker_start(*args, **options)
-        assert events == (["owner", "drop-in", "manager"] if drift == "active_unit" else ["owner", "drop-in", "manager", "view"])
+        expected_events = ["owner", "drop-in"]
+        if drift != "boot":
+            expected_events.append("manager")
+        if drift == "drop_in_inode":
+            expected_events.append("view")
+        assert events == expected_events
 
 
 def test_durable_store_runs_b5_and_confirmed_quarantine_with_exact_tickets(state_root):

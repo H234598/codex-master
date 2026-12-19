@@ -1073,19 +1073,7 @@ def _publish_installed_worker_slot_overlay(
     parent = os.fstat(parent_fd)
     parent_identity = root.DirectoryIdentity(parent.st_dev, parent.st_ino, parent.st_mode)
     root._require_root_prepared_home(parent_fd, parent_identity, binding)
-    pair = binding.identity.mcs_pair
-    unit = root.agent_unit_name_for_mcs(pair)
-    members = verify_systemd_units_payload(binding.release, systemd_archive, include_worker_overlay=True)
-    member = next((item for item in members if item.relative_path == WORKER_OPENAI_AGENT_OVERLAY), None)
-    if member is None:
-        root._fail("root_worker_unit_scope_unverified")
-    with ZipFile(BytesIO(systemd_archive), allowZip64=False) as archive:
-        contents = archive.read(member.relative_path)
-    asset = _ControlReleaseHostAsset(
-        root._worker_openai_drop_in_path(unit),
-        ReleasePayloadSourceV2(member.relative_path, member.mode, contents),
-        b"system_u:object_r:systemd_unit_file_t:s0",
-    )
+    unit = root.agent_unit_name_for_mcs(binding.identity.mcs_pair)
     with registry._lease_current_snapshot() as snapshot:
         worker = require_worker_project_start(
             snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
@@ -1096,28 +1084,53 @@ def _publish_installed_worker_slot_overlay(
             or binding.codex_selection != root.AgentStartCodexSelection(worker.model, worker.reasoning)
             or home.ticket_id != worker.ticket_id
             or home.fence_epoch.value != worker.ticket_fence_epoch
-            or worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
         ):
             root._fail("root_worker_unit_scope_unverified")
-        root._pid1_now(deadline_ns)
-        with _lease_parent(pid1_root, f"/etc/systemd/system/{unit}.d", (0, 0)) as (directory, name):
-            try:
-                os.mkdir(name, 0o755, dir_fd=directory)
-            except FileExistsError:
-                pass
-            (pin,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
-            os.fsync(directory)
-        reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
-        if reload_needed == b"yes\n":
-            _systemctl(deadline_ns, "daemon-reload")
-            reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
-        if (
-            reload_needed != b"no\n"
-            or worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
-            or _read_host_asset_pin(pid1_root, asset, (0, 0)) != pin
-        ):
-            root._fail("root_worker_unit_scope_unverified")
+        pin = _publish_managed_runner_overlay(
+            pid1_root, binding.release, unit, systemd_archive, deadline_ns=deadline_ns,
+        )
     return pin, scope
+
+
+def _publish_managed_runner_overlay(
+    pid1_root: int, release: ControlReleaseSpecV2, unit: str, systemd_archive: bytes, *,
+    deadline_ns: int,
+) -> _ControlReleaseHostAssetPin:
+    """Project the signed OpenAI drop-in while the caller holds its role reservation."""
+    root._pid1_now(deadline_ns)
+    inactive = (("", "", "retired"), ("", "", "not-found"))
+    if worker_service_unit_snapshot(unit) not in inactive:
+        root._fail("root_worker_unit_scope_unverified")
+    members = verify_systemd_units_payload(release, systemd_archive, include_worker_overlay=True)
+    member = next((item for item in members if item.relative_path == WORKER_OPENAI_AGENT_OVERLAY), None)
+    if member is None:
+        root._fail("root_worker_unit_scope_unverified")
+    with ZipFile(BytesIO(systemd_archive), allowZip64=False) as archive:
+        contents = archive.read(member.relative_path)
+    asset = _ControlReleaseHostAsset(
+        root._worker_openai_drop_in_path(unit),
+        ReleasePayloadSourceV2(member.relative_path, member.mode, contents),
+        b"system_u:object_r:systemd_unit_file_t:s0",
+    )
+    root._pid1_now(deadline_ns)
+    with _lease_parent(pid1_root, f"/etc/systemd/system/{unit}.d", (0, 0)) as (directory, name):
+        try:
+            os.mkdir(name, 0o755, dir_fd=directory)
+        except FileExistsError:
+            pass
+        (pin,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
+        os.fsync(directory)
+    reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
+    if reload_needed == b"yes\n":
+        _systemctl(deadline_ns, "daemon-reload")
+        reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
+    if (
+        reload_needed != b"no\n"
+        or worker_service_unit_snapshot(unit) not in inactive
+        or _read_host_asset_pin(pid1_root, asset, (0, 0)) != pin
+    ):
+        root._fail("root_worker_unit_scope_unverified")
+    return pin
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1816,6 +1829,24 @@ def prepare_installed_worker_start(
         pid1_root, parent_fd, registry, binding, home, permissions, systemd_archive,
         deadline_ns=deadline_ns,
     )
+    if regular.boot_id != home.boot_id:
+        root._fail("root_worker_unit_scope_unverified")
+    view = _attest_managed_runner_view(
+        pid1_root, inspect_unit, binding, overlay, regular, systemd_archive, deadline_ns=deadline_ns,
+    )
+    project = _publish_worker_project_views(
+        runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
+        require_owner=require_owner,
+    )
+    return view, project
+
+
+def _attest_managed_runner_view(
+    pid1_root: int, inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState],
+    binding: PendingStartBinding, overlay: _ControlReleaseHostAssetPin,
+    regular: RegularV1Preparation, systemd_archive: bytes, *, deadline_ns: int,
+) -> root._PrivilegedPid1UnitView:
+    """Check PID1 loaded the exact overlay and current release template for the slot."""
     installed = root._installed_v1_file_pins(regular.inputs)
     vendor = installed.get(root._FEDORA_SERVICE_DROP_IN)
     drop_ins = (overlay,) if vendor is None else (vendor, overlay)
@@ -1840,13 +1871,9 @@ def prepare_installed_worker_start(
         observed_drop_in_paths=unit.drop_ins,
         deadline_ns=deadline_ns,
     )
-    if view.boot_id != home.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
+    if view.boot_id != regular.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
         root._fail("root_worker_unit_scope_unverified")
-    project = _publish_worker_project_views(
-        runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
-        require_owner=require_owner,
-    )
-    return view, project
+    return view
 
 
 def remote_worker_home_port(
