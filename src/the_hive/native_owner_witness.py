@@ -18,6 +18,7 @@ from threading import Lock
 from typing import TYPE_CHECKING
 import time
 
+from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS
 from the_hive.native_original import NativeBindingError
 
 if TYPE_CHECKING:
@@ -30,7 +31,7 @@ _CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(4 * _FD_BYT
 _DEADLINE_SECONDS = 5.0
 WORKER_PUBLICATION_BYTES = 1024 * 1024
 WORKER_PUBLICATION_REPLY_BYTES = 4096
-WORKER_PUBLICATION_SECONDS = 45
+WORKER_PUBLICATION_SECONDS = _REGULAR_REQUEST_BUDGET_NS // 10**9
 _WORKER_PUBLICATION_CHUNK = 64 * 1024
 
 
