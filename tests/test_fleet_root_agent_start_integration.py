@@ -654,7 +654,7 @@ def test_install_owner_prepares_regular_scope_without_a_queen_session(monkeypatc
     def qualify(**options):
         assert options["queen_mcp_peer"] is None
         assert options["owner"] is owner and options["activation_id"] == binding.activation_id
-        return binding, inputs
+        return binding, inputs, ()
 
     monkeypatch.setattr(boot_owner, "_qualify_installed_v1", qualify)
     approved = boot_owner.prepare_installed_v1_regular(
@@ -702,7 +702,10 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
     def selected(root_fd, release, actual_boot, registry_sha, stage, *, publish):
         assert (root_fd, release, actual_boot, registry_sha, publish) == (3, scope.release_sha256, boot, scope.registry_sha256, True)
         assert stage["mcs_pair"] == identity.mcs_pair and stage["home"][1] == 15
-        legacy = SimpleNamespace(admission_lock_identity=(1, 24) if drift == "admission" else admission[:2], owner=admission[2:])
+        legacy = SimpleNamespace(
+            admission_lock_identity=(1, 24) if drift == "admission" else admission[:2],
+            owner=admission[2:], selected_registry_generation=None, teamlead_slots=(),
+        )
         yield lambda: observed.append("legacy verified"), legacy, 5, registry_sha
 
     def mount(runtime_fd, source, expected):
@@ -1053,6 +1056,8 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         legacy = SimpleNamespace(
             admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
             owner=(1000, 1000),
+            selected_registry_generation=None,
+            teamlead_slots=(),
         )
         yield verify_legacy_source, legacy, 19, binding.registry_sha256
 
@@ -1675,6 +1680,7 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
     source._profile = profile_binding(
         profile_id="GPT1_API" if drift == "profile" else "GPT1"
     )
+    source._teamlead_slot = None
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
     attempt._source = source
     attempt._activation_binding = None if drift == "approval" else approval
@@ -1749,6 +1755,7 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
     attempt._source._profile = profile_binding(
         profile_id="GPT1_API" if drift == "profile" else "GPT2" if worker else "GPT1",
     )
+    attempt._source._teamlead_slot = None
     permissions = system_bus.WorkerPermissionReceipt("a" * 64, 413) if worker_project is not None else None
     if worker and permissions is not None:
         from test_dynamic_worker_coordinator import _build_harness
@@ -3094,7 +3101,8 @@ def test_pid1_worker_family_end_requires_a_stable_inactive_unit_without_processe
 @pytest.mark.parametrize(
     "role",
     (
-        "teamlead", "worker", "worker_stale_auth", "worker_queen_proof",
+        "teamlead", "scoped_teamlead", "scoped_teamlead_without_overlay",
+        "worker", "worker_stale_auth", "worker_queen_proof",
         "worker_wrong_peer", "worker_without_overlay", "worker_grant_changed",
     ),
 )
@@ -3106,7 +3114,9 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     broker = SimpleNamespace(_host=host, _release=SPEC)
     runner = RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
     overlay = system_bus._worker_openai_drop_in_path(UNIT)
-    drop_ins = () if role in {"teamlead", "worker_without_overlay"} else (SimpleNamespace(path=overlay),)
+    scoped_teamlead = role.startswith("scoped_teamlead")
+    is_worker = role.startswith("worker")
+    drop_ins = () if role in {"teamlead", "worker_without_overlay", "scoped_teamlead_without_overlay"} else (SimpleNamespace(path=overlay),)
     profile_view = SimpleNamespace(
         unit_name=UNIT, fragment=SimpleNamespace(path="/fixture/worker.service"), drop_ins=drop_ins,
     )
@@ -3122,7 +3132,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         home, MCS, "b" * 64, "c" * 64,
     )
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
-    principal = ("tl-" if role == "teamlead" else "dw-") + "1" * 32
+    principal = ("dw-" if is_worker else "tl-") + "1" * 32
     identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
     source._binding = PendingStartBinding(
         SPEC, GENERATION, principal, identity, home, "e" * 64, 65534, 65534, _EXECUTABLE,
@@ -3130,11 +3140,19 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     )
     source._runner_view = view
     source._profile = system_bus.ProfileBinding(profile_id, staging.profile.binding_id)
+    source._teamlead_slot = None
+    if scoped_teamlead:
+        source = system_bus._RootRegistryAgentStartSource(
+            object.__new__(system_bus.RootFleetV2RegistryStore),
+            system_bus.DynamicTeamleadRequest(principal, "native-b", GENERATION, "gpt-6.2-sol", "low"),
+            source._profile, source._binding, 7, home, runner_view=view,
+            teamlead_slot=system_bus.ManagedTeamleadSlot(principal, profile_id, MCS),
+        )
     descriptor = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 2)
     proof = QueenStartAuthorization("d" * 32, "queen", "repository", descriptor, monotonic_ns())
     worker_permissions = None
     worker_project = None
-    if role != "teamlead":
+    if is_worker:
         from test_dynamic_worker_coordinator import _build_harness
 
         harness = _build_harness(principal_id=principal)
@@ -3174,6 +3192,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         19, deadline, managed=True,
         worker_principal_id=principal if worker_project is not None else None,
         worker_mcs_pair=MCS if worker_project is not None else None,
+        teamlead_slot=source._teamlead_slot,
     )
     legacy_asset = "/usr/lib/systemd/system/the-hive-v1-openai-relay.service"
     worker_assets = system_bus._WORKER_OPENAI_RELAY_PATHS
@@ -3181,7 +3200,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         system_bus._ControlReleaseHostAssetPin(path, (7, index), 0o644, "e" * 64)
         for index, path in enumerate(sorted(worker_assets | {legacy_asset}), 1)
     )
-    expected_assets = {legacy_asset} if worker_project is None else worker_assets
+    expected_assets = worker_assets if is_worker or scoped_teamlead else {legacy_asset}
     verified_assets = set()
 
     def verify_unit(root_fd, spec):
@@ -3250,6 +3269,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         assert options["managed"] and options["deadline_ns"] == deadline
         assert options.get("worker_mcs_pair") == relay_binding.worker_mcs_pair
         assert options.get("worker_principal_id") == relay_binding.worker_principal_id
+        assert options.get("teamlead_slot") == relay_binding.teamlead_slot
         events.append("relay open")
         if role == "worker_grant_changed":
             # Simulate the reserved Worker row disappearing after the first
@@ -3317,6 +3337,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         "worker_queen_proof": "root_worker_project_start_unverified",
         "worker_wrong_peer": "root_worker_project_start_unverified",
         "worker_without_overlay": "pid1_worker_openai_overlay_unverified",
+        "scoped_teamlead_without_overlay": "pid1_worker_openai_overlay_unverified",
     }
     if role in denial_reasons:
         with pytest.raises(system_bus.RootSystemBusError, match=denial_reasons[role]):
@@ -4076,16 +4097,25 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
     ]
 
 
-def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
+@pytest.mark.parametrize("role", ("v1", "scoped_teamlead", "wrong_profile"))
+def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, role):
     unit = "the-hive-home-broker.service"
     invocation = "a" * 32
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    slot = (
+        None if role == "v1" else system_bus.ManagedTeamleadSlot("tl-" + "7" * 32, "BW_Work", "c1,c9")
+    )
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._teamlead_slot = slot
+    source._profile = profile_binding(profile_id="GPT1" if role == "wrong_profile" or slot is None else slot.profile_id)
+    attempt._source = source
     relay = system_bus.OpenAICanaryRelayBinding(
         "b" * 32,
         "00000000-0000-0000-0000-000000000001",
         "c" * 64,
         17,
         monotonic_ns() + 10**9,
+        managed=slot is not None, teamlead_slot=slot,
     )
     attempt._deadline_ns = relay.deadline_ns
     own = SimpleNamespace(
@@ -4131,6 +4161,7 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
         assert (prepared.broker_pidfd_device, prepared.broker_pidfd_inode) == (11, 19)
         assert prepared.activation_id == relay.activation_id
         assert prepared.executable is executable
+        assert prepared.teamlead_slot == slot
         observed.append("credential")
         yield
         observed.append("removed")
@@ -4145,11 +4176,18 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
         identity=SimpleNamespace(mcs_pair="c1,c9"), executable=executable
     )
     stdio = system_bus._RootV1StdioHandoff(
-        DirectoryIdentity(1, 2, 0o40750), 17, "v1", relay, 0o755
+        DirectoryIdentity(1, 2, 0o40750), 17,
+        "v1" if slot is None else slot.principal_id, relay, 0o755,
     )
     monkeypatch.setenv("INVOCATION_ID", invocation)
     monkeypatch.setattr(system_bus, "pidfs_identity", lambda fd: (11, 19))
     monkeypatch.setattr(system_bus, "lease_v1_agent_launcher_credential", credential)
+    if role == "wrong_profile":
+        with pytest.raises(system_bus.RootSystemBusError, match="root_agent_openai_scope_invalid"):
+            with attempt._lease_launcher_stdio(binding, stdio, relay, listener()):
+                pytest.fail("the mismatched profile must not publish credentials")
+        assert observed == []
+        return
     with attempt._lease_launcher_stdio(binding, stdio, relay, listener()) as channel:
         assert channel == "listener"
     assert observed == ["credential", "removed"]
@@ -4737,6 +4775,41 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
         plan = replace(plan, request=replace(request, model="gpt-6-astra"))
     eligible = system_bus._matches_prepared_v1_pool_scope(plan, principal.principal_id, profile)
     assert eligible is (drift is None)
+
+
+@pytest.mark.parametrize("profile_id", ("BW_Work", "work-cli"))
+def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidence(profile_id):
+    snapshot = registry_snapshot()
+    principal = replace(snapshot.runtime_principals[0], profile_id=profile_id, model="gpt-6.2-sol", reasoning="low")
+    meter = "BW_Work"
+    aliases = {} if profile_id == meter else {profile_id: meter}
+    snapshot = replace(snapshot, runtime_principals=(principal,))
+    now = datetime.now(UTC)
+    evidence = UsageEvidenceV2(
+        (AccountUsageEvidenceV2(
+            meter, (), (), (),
+            CurrentQuotaV2(now - timedelta(minutes=1), now + timedelta(minutes=5), 80.0),
+        ),),
+        "partial", now, now,
+        (PoolAuthorityV2(
+            meter, meter, "openai", ("persistent",), ("sol",),
+            True, True, True, "low", "xhigh",
+        ),),
+        ModelInvocabilityProjectionV1(
+            "complete", "fixture", (
+                ModelInvocabilityV1(meter, "gpt-6.3-sol", "codex_cli", True, True, True, True),
+                ModelInvocabilityV1("GPT1", "gpt-6.4-sol", "codex_cli", True, True, True, True),
+            ),
+        ),
+    )
+    rank = system_bus.rank_registered_teamleads
+    options = dict(now=now, allow_gpt1_sol_probe=False, usage_account_aliases=aliases)
+    (plan,) = rank(snapshot, evidence, prefer_latest_sol=True, **options)
+    assert plan.request.model == "gpt-6.3-sol"
+    assert plan.request.reasoning == "low"
+    assert plan.profile_binding.metered_account_id == meter
+    assert rank(snapshot, evidence, resume_model=(principal.principal_id, "gpt-6.3-sol"), **options) == (plan,)
+    assert rank(snapshot, evidence, resume_model=(principal.principal_id, "gpt-6.4-sol"), **options) == ()
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6-sol", "gpt-6.12-sol"])

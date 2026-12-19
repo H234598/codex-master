@@ -22,7 +22,8 @@ from dbus import DBusException
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
 from the_hive.dynamic_teamlead import (
-    ProfileBinding, _eligible_account, _valid_profile_id, registered_worker_account_profiles,
+    DynamicTeamleadRequest, ProfileBinding, _eligible_account, _valid_profile_id,
+    prepare_dynamic_teamlead, registered_worker_account_profiles,
 )
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
@@ -69,6 +70,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_host_asset_pin,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
+from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
@@ -81,8 +83,11 @@ from the_hive.fleet_home_broker_selection_v2 import (
     require_worker_project_start,
 )
 from the_hive.fleet_registry import (
-    MAX_DOCUMENT_BYTES, FleetDynamicWorkerPrincipalV2, FleetSnapshot, FleetSnapshotV2,
+    MAX_DOCUMENT_BYTES, AuthKind, FleetDynamicWorkerPrincipalV2, FleetRuntimePrincipalV2,
+    FleetSnapshot, FleetSnapshotV2, LimitState, Provider, RunnerKind, SecretState,
+    plan_runtime_principal_upsert,
 )
+from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     _unit_is_quiescent,
@@ -122,7 +127,7 @@ from the_hive.fleet_worker_project_handoff import (
 from the_hive.fleet_worker_assignment_handoff import WorkerProjectReservationQuery
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import AllocationDenied, RuntimeAccountAllocator, _lease_binding_reference_to_document
-from the_hive.runtime_process import worker_service_unit_snapshot
+from the_hive.runtime_process import BoundedProcessError, worker_service_unit_snapshot
 from the_hive.worker_spawn_ledger import (
     teamlead_assignment_request_id,
     CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureOriginV1, WorkerPermissionReceipt,
@@ -135,6 +140,7 @@ from the_hive.native_worker_project_owner import WorkerProjectReturn
 
 _WORKER_HOME_PARENT = "/var/lib/private"
 _WORKER_HOME_OWNER_XATTR = "trusted.the_hive_worker_owner"
+_TEAMLEAD_HOME_OWNER_XATTR = "trusted.the_hive_teamlead_owner"
 
 
 def _worker_home_credential_rejection(order: bytes) -> bytes:
@@ -210,12 +216,14 @@ def _regular_pool_snapshot(
     read_legacy: Callable[[], FleetSnapshot],
     *,
     error_code: str,
+    selected_registry_generation: int | None = None,
 ) -> FleetSnapshotV2:
     """Keep the original pool authority and admit only journaled Worker rows."""
     try:
         _regular_pool_base_bytes(
             raw, selected_sha256, read_legacy,
             lambda: registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+            selected_registry_generation=selected_registry_generation,
         )
         return root._decode_pool_snapshot(raw)
     except (OSError, ValueError, RecursionError, _InstallStageError):
@@ -291,7 +299,7 @@ def prepare_installed_v1_boot(
     ):
         root._fail("control2_boot_activation_invalid")
     require_gateway_socket_peer(queen_mcp_peer)
-    binding, inputs = _qualify_installed_v1(
+    binding, inputs, _slots = _qualify_installed_v1(
         host=host, owner=owner, expected_manifest_sha256=expected_manifest_sha256,
         activation_id=activation_id, pending=pending, home_parent=home_parent,
         profile=profile, staged_auth=staged_auth, queen_mcp_peer=queen_mcp_peer,
@@ -321,7 +329,7 @@ def prepare_installed_v1_regular(
     deadline_ns: int,
 ) -> bytes:
     """Prepare the selected Home and installed release for later live Queen requests."""
-    binding, inputs = _qualify_installed_v1(
+    binding, inputs, slots = _qualify_installed_v1(
         host=host, owner=owner, expected_manifest_sha256=expected_manifest_sha256,
         activation_id=preparation_id, pending=pending, home_parent=home_parent,
         profile=profile, staged_auth=staged_auth, queen_mcp_peer=None,
@@ -330,7 +338,7 @@ def prepare_installed_v1_regular(
     root._installed_preparation_participants(inputs, fields=root._V1_REGULAR_FIELDS)
     return RegularV1Preparation(
         preparation_id, binding.boot_id, expected_manifest_sha256, binding.principal_id,
-        binding.registry_sha256, inputs,
+        binding.registry_sha256, inputs, slots,
     ).encode()
 
 
@@ -348,7 +356,7 @@ def _qualify_installed_v1(
     broker_group: int,
     vendor_drop_in: _ControlReleaseHostAsset | None,
     deadline_ns: int,
-) -> tuple[journal._V1ActivationBinding, dict]:
+) -> tuple[journal._V1ActivationBinding, dict, tuple[ManagedTeamleadEnrollment, ...]]:
     if (
         (os.geteuid(), os.getegid()) != (0, 0)
         or type(host) is not root.FleetRootRuntimeHost
@@ -460,6 +468,7 @@ def _qualify_installed_v1(
                     _regular_pool_snapshot(
                         registry, raw_registry, selected_sha256, read_legacy,
                         error_code="control2_regular_preparation_invalid",
+                        selected_registry_generation=legacy.selected_registry_generation,
                     )
         if queen_mcp_peer is not None:
             if root.pidfs_identity(peer) != (queen_mcp_peer.pidfs_device, queen_mcp_peer.pidfs_inode):
@@ -606,7 +615,7 @@ def _qualify_installed_v1(
         if queen_mcp_peer is not None:
             root._require_control2_pidfd(peer, queen_mcp_peer.pid)
         root._pid1_now(deadline_ns)
-        return binding, inputs
+        return binding, inputs, () if queen_mcp_peer is not None else legacy.teamlead_slots
 
 
 def publish_installed_v1_regular(
@@ -676,12 +685,14 @@ def publish_installed_v1_regular(
             scope.boot_id != root._read_pid1_unit_boot_id(pid1_root)
             or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
             or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
+            or scope.teamlead_slots != legacy.teamlead_slots
         ):
             root._fail("control2_regular_preparation_invalid")
         root._prepare_selected_v1_plan(
             _regular_pool_snapshot(
                 registry, raw_registry, scope.registry_sha256, verify_legacy_source,
                 error_code="control2_regular_preparation_invalid",
+                selected_registry_generation=legacy.selected_registry_generation,
             ),
             scope.principal_id,
             ProfileBinding(profile.profile_id, profile.binding_id),
@@ -796,6 +807,33 @@ class _CommittedWorkerHome:
             return result
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
             raise root.RootSystemBusError("root_worker_home_scope_unverified") from exc
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _TeamleadRunnerOrder:
+    release: ControlReleaseSpecV2
+    request: DynamicTeamleadRequest
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "release": encode_control_release_v2(self.release).decode("utf-8"),
+            "request": asdict(self.request),
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "_TeamleadRunnerOrder":
+        try:
+            fields = json.loads(raw.decode("utf-8"))
+            manifest = fields["release"].encode("utf-8")
+            order = cls(
+                decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]),
+                DynamicTeamleadRequest(**fields["request"]),
+            )
+            if order.encode() == raw:
+                return order
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            pass
+        root._fail("root_teamlead_runner_order_unverified")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1073,19 +1111,6 @@ def _publish_installed_worker_slot_overlay(
     parent = os.fstat(parent_fd)
     parent_identity = root.DirectoryIdentity(parent.st_dev, parent.st_ino, parent.st_mode)
     root._require_root_prepared_home(parent_fd, parent_identity, binding)
-    pair = binding.identity.mcs_pair
-    unit = root.agent_unit_name_for_mcs(pair)
-    members = verify_systemd_units_payload(binding.release, systemd_archive, include_worker_overlay=True)
-    member = next((item for item in members if item.relative_path == WORKER_OPENAI_AGENT_OVERLAY), None)
-    if member is None:
-        root._fail("root_worker_unit_scope_unverified")
-    with ZipFile(BytesIO(systemd_archive), allowZip64=False) as archive:
-        contents = archive.read(member.relative_path)
-    asset = _ControlReleaseHostAsset(
-        root._worker_openai_drop_in_path(unit),
-        ReleasePayloadSourceV2(member.relative_path, member.mode, contents),
-        b"system_u:object_r:systemd_unit_file_t:s0",
-    )
     with registry._lease_current_snapshot() as snapshot:
         worker = require_worker_project_start(
             snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
@@ -1096,28 +1121,54 @@ def _publish_installed_worker_slot_overlay(
             or binding.codex_selection != root.AgentStartCodexSelection(worker.model, worker.reasoning)
             or home.ticket_id != worker.ticket_id
             or home.fence_epoch.value != worker.ticket_fence_epoch
-            or worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
         ):
             root._fail("root_worker_unit_scope_unverified")
-        root._pid1_now(deadline_ns)
-        with _lease_parent(pid1_root, f"/etc/systemd/system/{unit}.d", (0, 0)) as (directory, name):
-            try:
-                os.mkdir(name, 0o755, dir_fd=directory)
-            except FileExistsError:
-                pass
-            (pin,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
-            os.fsync(directory)
-        reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
-        if reload_needed == b"yes\n":
-            _systemctl(deadline_ns, "daemon-reload")
-            reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
-        if (
-            reload_needed != b"no\n"
-            or worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
-            or _read_host_asset_pin(pid1_root, asset, (0, 0)) != pin
-        ):
-            root._fail("root_worker_unit_scope_unverified")
+        pin = _publish_managed_runner_overlay(
+            pid1_root, binding.release, binding.identity.mcs_pair, systemd_archive, deadline_ns=deadline_ns,
+        )
     return pin, scope
+
+
+def _publish_managed_runner_overlay(
+    pid1_root: int, release: ControlReleaseSpecV2, mcs_pair: str, systemd_archive: bytes, *,
+    deadline_ns: int,
+) -> _ControlReleaseHostAssetPin:
+    """Project the signed OpenAI drop-in while the caller holds its role reservation."""
+    root._pid1_now(deadline_ns)
+    unit = root.agent_unit_name_for_mcs(mcs_pair)
+    inactive = (("", "", "retired"), ("", "", "not-found"))
+    if worker_service_unit_snapshot(unit) not in inactive:
+        root._fail("root_worker_unit_scope_unverified")
+    members = verify_systemd_units_payload(release, systemd_archive, include_worker_overlay=True)
+    member = next((item for item in members if item.relative_path == WORKER_OPENAI_AGENT_OVERLAY), None)
+    if member is None:
+        root._fail("root_worker_unit_scope_unverified")
+    with ZipFile(BytesIO(systemd_archive), allowZip64=False) as archive:
+        contents = archive.read(member.relative_path)
+    asset = _ControlReleaseHostAsset(
+        root._worker_openai_drop_in_path(unit),
+        ReleasePayloadSourceV2(member.relative_path, member.mode, contents),
+        b"system_u:object_r:systemd_unit_file_t:s0",
+    )
+    root._pid1_now(deadline_ns)
+    with _lease_parent(pid1_root, f"/etc/systemd/system/{unit}.d", (0, 0)) as (directory, name):
+        try:
+            os.mkdir(name, 0o755, dir_fd=directory)
+        except FileExistsError:
+            pass
+        (pin,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
+        os.fsync(directory)
+    reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
+    if reload_needed == b"yes\n":
+        _systemctl(deadline_ns, "daemon-reload")
+        reload_needed = _systemctl(deadline_ns, "show", "--value", "--property=NeedDaemonReload", "--", unit)
+    if (
+        reload_needed != b"no\n"
+        or worker_service_unit_snapshot(unit) not in inactive
+        or _read_host_asset_pin(pid1_root, asset, (0, 0)) != pin
+    ):
+        root._fail("root_worker_unit_scope_unverified")
+    return pin
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -1130,6 +1181,9 @@ class _InstalledWorkerProjectAuthority:
     inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState]
     operator_owner: tuple[int, int]
     gpt1_auth: _StagedV1CanaryAuth | None = None
+    read_selected_pool_base: Callable[[bytes], bytes] | None = None
+    teamlead_slots: tuple[ManagedTeamleadEnrollment, ...] = ()
+    regular_scope: RegularV1Preparation | None = None
 
 
 @contextmanager
@@ -1188,12 +1242,23 @@ def _lease_installed_worker_project_authority(
             pid1_root, release_sha, boot, scope.registry_sha256, _v1_stage_scope(auth, profile, identity.mcs_pair),
             shared_admission=True,
         ))
-        if legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner:
+        if (
+            legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
+            or scope.teamlead_slots != legacy.teamlead_slots
+        ):
             root._fail("root_worker_unit_scope_unverified")
         with registry._lease_current_snapshot():
             _regular_pool_snapshot(
                 registry, registry._read_bytes(), selected_sha, verify_legacy_source,
                 error_code="root_worker_unit_scope_unverified",
+                selected_registry_generation=legacy.selected_registry_generation,
+            )
+
+        def read_selected_pool_base(raw: bytes) -> bytes:
+            return _regular_pool_base_bytes(
+                raw, selected_sha, verify_legacy_source,
+                lambda: registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+                selected_registry_generation=legacy.selected_registry_generation,
             )
         installed = held.enter_context(process._lease(
             root._openat2, pid1_root, "usr/lib/the-hive-home-broker", root._DIRECTORY_FLAGS,
@@ -1219,6 +1284,7 @@ def _lease_installed_worker_project_authority(
         inspect_unit = held.enter_context(_lease_worker_unit_inspection(deadline_ns))
         yield _InstalledWorkerProjectAuthority(
             pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit, legacy.owner, auth,
+            read_selected_pool_base, legacy.teamlead_slots, scope,
         )
 
 
@@ -1454,6 +1520,40 @@ class _WorkerProjectPlanOrder:
             raise root.RootSystemBusError("root_worker_project_plan_unverified") from error
 
 
+def _available_managed_runner_slot(
+    principal_id: str, home_parent: int, *, deadline_ns: int, excluded: frozenset[str] = frozenset(),
+    allow_masked: bool = False,
+) -> str | None:
+    """Find a candidate with no Home and no live unit under the caller's owner lease."""
+    filesystem = LocalFleetHomeV2Filesystem()
+    for attempt in range(32):
+        root._pid1_now(deadline_ns)
+        candidate = sha256(f"{principal_id}:{attempt}".encode("ascii")).digest()
+        low, high = sorted((
+            int.from_bytes(candidate[:2], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
+            int.from_bytes(candidate[2:4], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
+        ))
+        if low == high:
+            continue
+        pair = f"c{low},c{high}"
+        if pair in excluded:
+            continue
+        home = root.agent_start_home_path_for_mcs(pair).rsplit("/", 1)[-1]
+        if not filesystem._lstat_absent(home_parent, home):
+            continue
+        unit = root.agent_unit_name_for_mcs(pair)
+        try:
+            idle = worker_service_unit_snapshot(unit) in (("", "", "retired"), ("", "", "not-found"))
+        except BoundedProcessError:
+            if not allow_masked:
+                raise
+            from the_hive.fleet_home_broker_successor_v2 import _idle_masked_teamlead_unit
+            idle = _idle_masked_teamlead_unit(unit, deadline_ns)
+        if idle:
+            return pair
+    return None
+
+
 def plan_worker_project_once(
     raw: bytes, *,
     plan: Callable[[bytes, tuple[int, int, str]], bytes],
@@ -1512,25 +1612,11 @@ def plan_worker_project_once(
             ):
                 root._fail("root_worker_project_plan_unverified")
             require_broker()
-            filesystem = LocalFleetHomeV2Filesystem()
-            for attempt in range(32):
-                root._pid1_now(deadline_ns)
-                candidate = sha256(f"{query.worker_id}:{attempt}".encode("ascii")).digest()
-                low, high = sorted((
-                    int.from_bytes(candidate[:2], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
-                    int.from_bytes(candidate[2:4], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
-                ))
-                if low == high:
-                    continue
-                pair = f"c{low},c{high}"
-                home = root.agent_start_home_path_for_mcs(pair).rsplit("/", 1)[-1]
-                if not filesystem._lstat_absent(authority.home_parent, home):
-                    continue
-                if worker_service_unit_snapshot(root.agent_unit_name_for_mcs(pair)) in (
-                    ("", "", "retired"), ("", "", "not-found"),
-                ):
-                    break
-            else:
+            pair = _available_managed_runner_slot(
+                query.worker_id, authority.home_parent, deadline_ns=deadline_ns,
+                excluded=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
+            )
+            if pair is None:
                 root._fail("root_worker_project_plan_slot_unavailable")
             require_broker()
             response = plan(query.encode(), (broker_group, order.fence, pair))
@@ -1571,6 +1657,309 @@ def _lease_codex_usage_credentials(
         )
         held.callback(credentials.close)
         yield usage, credentials
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _PlannedTeamleadPoolEnrollment:
+    evidence: dict[str, str | int]
+    registry: bytes
+    base: bytes
+
+
+def plan_installed_teamlead_enrollment(
+    release: ControlReleaseSpecV2, *, account_id: str, profile_id: str, principal_id: str,
+    model: str, reasoning: str, deadline_ns: int,
+) -> dict[str, str | int]:
+    """Qualify the pool delta without publishing Registry, Home or unit state."""
+    with _lease_installed_worker_project_authority(release, deadline_ns=deadline_ns) as authority:
+        registry = authority.registry
+        read_base = authority.read_selected_pool_base
+        if read_base is None:
+            root._fail("root_teamlead_pool_scope_unverified")
+        with registry._lease_current_snapshot() as snapshot:
+            current = registry._read_bytes()
+            return _plan_teamlead_pool_enrollment(
+                authority.pid1_root, authority.home_parent, authority.operator_owner,
+                release, snapshot, current, read_base(current), account_id=account_id,
+                profile_id=profile_id, principal_id=principal_id, model=model, reasoning=reasoning,
+                excluded_slots=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
+                deadline_ns=deadline_ns,
+            ).evidence
+
+
+def _plan_teamlead_pool_enrollment(
+    pid1_root: int, home_parent: int, operator_owner: tuple[int, int], release: ControlReleaseSpecV2,
+    snapshot: FleetSnapshotV2, current: bytes, selected_base: bytes, *,
+    account_id: str, profile_id: str, principal_id: str, model: str, reasoning: str, deadline_ns: int,
+    confirmed_masked_slot: str | None = None,
+    excluded_slots: frozenset[str] = frozenset(),
+) -> _PlannedTeamleadPoolEnrollment:
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    _valid_profile_id(profile_id)
+    base = root._decode_pool_snapshot(selected_base)
+    account = next((row for row in snapshot.accounts if row.account_id == account_id), None)
+    if (
+        account is None or account not in base.accounts
+        or account.provider is not Provider.OPENAI_CHATGPT
+        or account.auth_kind is not AuthKind.CHATGPT_SESSION
+        or account.secret_state is not SecretState.CONFIGURED
+        or account.enabled or account.credential_binding_id is not None
+        or any(
+            row.principal_id == principal_id
+            or (type(row) is FleetRuntimePrincipalV2
+                and (row.account_id == account_id or row.profile_id == profile_id))
+            for row in snapshot.runtime_principals
+        )
+    ):
+        root._fail("root_teamlead_pool_scope_unverified")
+
+    operator_uid, operator_gid = operator_owner
+    operator = pwd.getpwuid(operator_uid)
+    if operator.pw_gid != operator_gid:
+        root._fail("root_teamlead_pool_scope_unverified")
+    with _lease_codex_usage_credentials(pid1_root, Path(operator.pw_dir), operator_uid, operator_gid) as (
+        usage, credentials,
+    ):
+        usage_account = _usage_account_for_profile(usage, profile_id, operator_uid)
+        record = _queen_usage_account(usage, usage_account, operator_uid)
+        qualification = _OpenAIProfileQualificationInput(
+            account_id, profile_id, record["backend_account_id"], False,
+            access_verifier=_worker_openai_access_verifier(pid1_root),
+        )
+        ((selected_account, credential),) = credentials._qualify_openai_profile_batch((qualification,))
+    if (
+        (selected_account, credential.profile_id) != (account_id, profile_id)
+        or any(row.credential_binding_id == credential.binding_id for row in snapshot.accounts)
+    ):
+        root._fail("root_teamlead_pool_scope_unverified")
+
+    enrolled = FleetRuntimePrincipalV2(
+        principal_id, account_id, profile_id, credential.binding_id, "teamleiterin", "persistent",
+        account.provider, RunnerKind.CODEX_CLI, model, reasoning, True,
+    )
+    updated_account = replace(account, credential_binding_id=credential.binding_id, enabled=True,
+                              limit_state=LimitState.READY)
+    candidate = plan_runtime_principal_upsert(
+        replace(snapshot, accounts=tuple(updated_account if row == account else row for row in snapshot.accounts)),
+        enrolled, expected_generation=snapshot.generation,
+    )
+    prepare_dynamic_teamlead(
+        candidate,
+        DynamicTeamleadRequest(principal_id, account_id, candidate.generation, model, reasoning),
+        ProfileBinding(profile_id, credential.binding_id),
+    )
+    next_base = replace(
+        base, generation=candidate.generation, accounts=candidate.accounts,
+        runtime_principals=tuple(
+            row for row in candidate.runtime_principals if type(row) is not FleetDynamicWorkerPrincipalV2
+        ),
+    )
+    slot = confirmed_masked_slot
+    if slot is None:
+        slot = _available_managed_runner_slot(
+            principal_id, home_parent, deadline_ns=deadline_ns, allow_masked=True, excluded=excluded_slots,
+        )
+    if slot is None:
+        root._fail("root_teamlead_pool_slot_unavailable")
+    slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)
+    candidate_bytes = root.RootFleetV2RegistryStore._encode_pool_update(candidate, snapshot.generation)
+    next_base_bytes = _canonical_bytes(next_base)
+    evidence = {
+        "account_id": account_id, "profile_id": profile_id, "principal_id": principal_id,
+        "mcs_pair": slot_binding.mcs_pair, "model": model, "reasoning": reasoning,
+        "backend_account_sha256": sha256(qualification.expected_backend_account_id.encode("ascii")).hexdigest(),
+        "usage_account_id": usage_account,
+        "boot_id": root._read_pid1_unit_boot_id(pid1_root),
+        "release_sha256": sha256(encode_control_release_v2(release)).hexdigest(),
+        "registry_generation": snapshot.generation, "registry_sha256": sha256(current).hexdigest(),
+        "selected_base_sha256": sha256(_canonical_bytes(base)).hexdigest(),
+        "candidate_registry_sha256": sha256(candidate_bytes).hexdigest(),
+        "candidate_base_sha256": sha256(next_base_bytes).hexdigest(),
+    }
+    return _PlannedTeamleadPoolEnrollment(evidence, candidate_bytes, next_base_bytes)
+
+
+def _teamlead_runner_binding(
+    order: _TeamleadRunnerOrder, slot: ManagedTeamleadSlot, auth: _StagedV1CanaryAuth,
+    regular: RegularV1Preparation,
+) -> PendingStartBinding:
+    request = order.request
+    inputs = regular.inputs
+    projection = sha256(json.dumps(asdict(slot), sort_keys=True).encode("ascii")).hexdigest()
+    identity = replace(
+        root.BrokerIdentity(**inputs["identity"]), agent_id=slot.principal_id, mcs_pair=slot.mcs_pair,
+        slot_snapshot=slot.principal_id, projection_digest=projection,
+        fencing_epoch=request.registry_generation,
+    )
+    return PendingStartBinding(
+        order.release, request.registry_generation, slot.principal_id, identity, auth.home, projection,
+        _STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID,
+        root.AgentStartExecutablePin(inputs["executable_path"], identity.executable_fingerprint),
+        root.AgentStartCodexSelection(request.model, request.reasoning),
+    )
+
+
+def _encode_teamlead_home_owner(enrollment: ManagedTeamleadEnrollment, home: root.DirectoryIdentity) -> bytes:
+    return json.dumps(
+        {"enrollment": asdict(enrollment), "home": asdict(home)},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _refresh_teamlead_home_auth(
+    parent: int, name: str, enrollment: ManagedTeamleadEnrollment,
+    profile: ProfileCredentialBinding, payload: bytes, verify: Callable[[], None],
+) -> _StagedV1CanaryAuth:
+    from the_hive.fleet_home_broker_successor_v2 import _stage_v1_auth, _v1_auth_file_pin
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    pair = enrollment.slot.mcs_pair
+    digest = sha256(payload).hexdigest()
+    filesystem = LocalFleetHomeV2Filesystem()
+    with _open_at(parent, name, flags) as home:
+        pin = filesystem.parent_identity(home)
+        identity = root.DirectoryIdentity(pin.device, pin.inode, pin.mode)
+        marker = _encode_teamlead_home_owner(enrollment, identity)
+
+        def require_home() -> None:
+            verify()
+            if (
+                (pin.uid, pin.gid, pin.mode) != (
+                    _STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID, stat.S_IFDIR | 0o700,
+                )
+                or not filesystem._same_object(filesystem.parent_identity(home), pin)
+                or not filesystem._same_object(filesystem.identity_at(parent, name), pin)
+                or os.getxattr(home, _TEAMLEAD_HOME_OWNER_XATTR) != marker
+                or os.getxattr(home, "security.selinux").rstrip(b"\0")
+                != f"system_u:object_r:the_hive_agent_home_t:s0:{pair}".encode("ascii")
+            ):
+                root._fail("root_teamlead_home_scope_unverified")
+
+        require_home()
+        target = "auth.json"
+        current = None
+        try:
+            _v1_auth_file_pin(home, target, digest, pair)
+        except FileNotFoundError:
+            pass
+        except _InstallStageError:
+            current = _v1_auth_file_pin(home, target, None, pair)
+        else:
+            os.fsync(home)
+            return _StagedV1CanaryAuth(profile, identity, pair, digest, enrollment.backend_account_sha256)
+
+        staged_name = ".the-hive-teamlead-auth-" + token_hex(16)
+        staged = _stage_v1_auth(home, staged_name, payload, digest, pair)
+        try:
+            require_home()
+            if _v1_auth_file_pin(home, staged_name, digest, pair) != staged:
+                root._fail("root_teamlead_home_scope_unverified")
+            if current is None:
+                filesystem.rename_noreplace_at(home, staged_name, target)
+            else:
+                if _v1_auth_file_pin(home, target, None, pair) != current:
+                    root._fail("root_teamlead_home_scope_unverified")
+                os.replace(staged_name, target, src_dir_fd=home, dst_dir_fd=home)
+            os.fsync(home)
+            if _v1_auth_file_pin(home, target, digest, pair) != staged:
+                root._fail("root_teamlead_home_scope_unverified")
+        finally:
+            with suppress(FileNotFoundError):
+                candidate = os.stat(staged_name, dir_fd=home, follow_symlinks=False)
+                if (candidate.st_dev, candidate.st_ino) == staged:
+                    os.unlink(staged_name, dir_fd=home)
+    return _StagedV1CanaryAuth(profile, identity, pair, digest, enrollment.backend_account_sha256)
+
+
+def prepare_teamlead_runner_once(
+    raw: bytes, *, require_broker: Callable[[], None], deadline_ns: int,
+) -> bytes:
+    """Prepare a registered Teamleader slot for the authenticated regular broker."""
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    order = _TeamleadRunnerOrder.decode(raw)
+    request = order.request
+    with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
+        scope, registry = authority.regular_scope, authority.registry
+        enrolled = next((entry for entry in authority.teamlead_slots if entry.slot.principal_id == request.agent_id), None)
+        if scope is None or enrolled is None or enrolled.account_id != request.account_id:
+            root._fail("root_teamlead_runner_order_unverified")
+        account_id, slot = enrolled.account_id, enrolled.slot
+        unit = root.agent_unit_name_for_mcs(slot.mcs_pair)
+
+        def verify() -> None:
+            root._pid1_now(deadline_ns)
+            require_broker()
+            if worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found")):
+                root._fail("root_teamlead_runner_not_idle")
+
+        with registry._lease_current_snapshot() as snapshot:
+            principal = next((row for row in snapshot.runtime_principals if row.principal_id == slot.principal_id), None)
+            if type(principal) is not FleetRuntimePrincipalV2 or principal.profile_id != slot.profile_id:
+                root._fail("root_teamlead_runner_order_unverified")
+            prepare_dynamic_teamlead(
+                snapshot, request, ProfileBinding(slot.profile_id, principal.credential_binding_id),
+                allow_sol_revision=True,
+            )
+            verify()
+            uid, gid = authority.operator_owner
+            operator = pwd.getpwuid(uid)
+            if operator.pw_gid != gid:
+                root._fail("root_teamlead_home_scope_unverified")
+            with _lease_worker_credentials(authority, Path(operator.pw_dir), uid, gid) as (usage, credentials):
+                usage_account = _usage_account_for_profile(usage, slot.profile_id, uid)
+                if usage_account != enrolled.usage_account_id:
+                    root._fail("root_teamlead_home_scope_unverified")
+                record = _queen_usage_account(usage, usage_account, uid)
+                backend = record["backend_account_id"]
+                if sha256(backend.encode("ascii")).hexdigest() != enrolled.backend_account_sha256:
+                    root._fail("root_teamlead_home_scope_unverified")
+                qualified = _OpenAIProfileQualificationInput(
+                    account_id, slot.profile_id, backend, False,
+                    access_verifier=_worker_openai_access_verifier(authority.pid1_root),
+                )
+                ((qualified_account, profile),) = credentials._qualify_openai_profile_batch((qualified,))
+                if qualified_account != account_id or profile.profile_id != slot.profile_id:
+                    root._fail("root_teamlead_home_scope_unverified")
+
+                def materialize(fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
+                    return credentials._materialize_worker_auth(qualified, profile, fd, home, mcs_pair=slot.mcs_pair)
+
+                def seal(fd: int, _boot: str, auth: _StagedV1CanaryAuth) -> None:
+                    os.setxattr(fd, _TEAMLEAD_HOME_OWNER_XATTR, _encode_teamlead_home_owner(enrolled, auth.home))
+
+                name = root.agent_start_home_path_for_mcs(slot.mcs_pair).rsplit("/", 1)[-1]
+                if LocalFleetHomeV2Filesystem()._lstat_absent(authority.home_parent, name):
+                    _, _, auth = _publish_managed_home(
+                        authority.home_parent, slot.mcs_pair, stage_auth=materialize, seal_home=seal,
+                        lease_publication=nullcontext, require_current=verify,
+                    )
+                else:
+                    with credentials._lock:
+                        credentials._require_open()
+                        payload = credentials._managed_access_only_auth(qualified, profile.binding_id)
+                    auth = _refresh_teamlead_home_auth(authority.home_parent, name, enrolled, profile, payload, verify)
+            binding = _teamlead_runner_binding(order, slot, auth, scope)
+            verify()
+            overlay = _publish_managed_runner_overlay(
+                authority.pid1_root, order.release, slot.mcs_pair, authority.systemd_archive, deadline_ns=deadline_ns,
+            )
+            view = _attest_managed_runner_view(
+                authority.pid1_root, authority.inspect_unit, binding, overlay, scope,
+                authority.systemd_archive, deadline_ns=deadline_ns,
+            )
+            verify()
+            return _encode_teamlead_runner_prepared(raw, slot, auth, view)
+
+
+def _encode_teamlead_runner_prepared(
+    request: bytes, slot: ManagedTeamleadSlot, auth: _StagedV1CanaryAuth, view: root._PrivilegedPid1UnitView,
+) -> bytes:
+    return json.dumps(
+        {"request_sha256": sha256(request).hexdigest(), "slot": asdict(slot), "auth": asdict(auth), "view": asdict(view)},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
 
 
 def _require_gpt1_backend(
@@ -1806,11 +2195,32 @@ def prepare_installed_worker_start(
         pid1_root, parent_fd, registry, binding, home, permissions, systemd_archive,
         deadline_ns=deadline_ns,
     )
+    if regular.boot_id != home.boot_id:
+        root._fail("root_worker_unit_scope_unverified")
+    view = _attest_managed_runner_view(
+        pid1_root, inspect_unit, binding, overlay, regular, systemd_archive, deadline_ns=deadline_ns,
+    )
+    project = _publish_worker_project_views(
+        runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
+        require_owner=require_owner,
+    )
+    return view, project
+
+
+def _attest_managed_runner_view(
+    pid1_root: int, inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState],
+    binding: PendingStartBinding, overlay: _ControlReleaseHostAssetPin,
+    regular: RegularV1Preparation, systemd_archive: bytes, *, deadline_ns: int,
+) -> root._PrivilegedPid1UnitView:
+    """Check PID1 loaded the exact overlay and current release template for the slot."""
+    unit_name = root.agent_unit_name_for_mcs(binding.identity.mcs_pair)
+    if overlay.target != root._worker_openai_drop_in_path(unit_name):
+        root._fail("root_worker_unit_scope_unverified")
     installed = root._installed_v1_file_pins(regular.inputs)
     vendor = installed.get(root._FEDORA_SERVICE_DROP_IN)
     drop_ins = (overlay,) if vendor is None else (vendor, overlay)
     unit = OpenAICanaryInstalledUnit(
-        root.agent_unit_name_for_mcs(binding.identity.mcs_pair),
+        unit_name,
         root._PRODUCT_UNIT_DIRECTORY + binding.release.agent_unit_template,
         tuple(pin.target for pin in drop_ins),
     )
@@ -1830,13 +2240,9 @@ def prepare_installed_worker_start(
         observed_drop_in_paths=unit.drop_ins,
         deadline_ns=deadline_ns,
     )
-    if view.boot_id != home.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
+    if view.boot_id != regular.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
         root._fail("root_worker_unit_scope_unverified")
-    project = _publish_worker_project_views(
-        runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
-        require_owner=require_owner,
-    )
-    return view, project
+    return view
 
 
 def remote_worker_home_port(
@@ -2054,6 +2460,25 @@ def _publish_worker_home(
     _require_worker_home_parent(parent_fd)
     if type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.PROJECTED:
         root._fail("root_worker_home_scope_unverified")
+
+    def seal_worker(home_fd: int, boot: str, auth: _StagedV1CanaryAuth) -> None:
+        os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
+
+    boot, original, auth = _publish_managed_home(
+        parent_fd, mcs_pair, stage_auth=stage_auth, seal_home=seal_worker,
+        lease_publication=lease_publication, require_current=require_current,
+    )
+    return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot, original, auth)
+
+
+def _publish_managed_home(
+    parent_fd: int, mcs_pair: str,
+    *, stage_auth: Callable[[int, root.DirectoryIdentity], _StagedV1CanaryAuth],
+    seal_home: Callable[[int, str, _StagedV1CanaryAuth], None],
+    lease_publication: Callable[[], AbstractContextManager[None]],
+    require_current: Callable[[], None],
+) -> tuple[str, _FilesystemIdentity, _StagedV1CanaryAuth]:
+    """Stage an isolated Home, then publish it under its role owner's current lease."""
     target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
     require_current()
     filesystem = LocalFleetHomeV2Filesystem()
@@ -2085,7 +2510,7 @@ def _publish_worker_home(
         ) as instructions:
             os.setxattr(instructions, "security.selinux", label + b"\0")
             os.fsync(instructions)
-        os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
+        seal_home(home_fd, boot, auth)
         filesystem.fsync_directory(home_fd)
         with lease_publication():
             require_current()
@@ -2094,7 +2519,7 @@ def _publish_worker_home(
             filesystem.fsync_directory(parent_fd)
             if not filesystem._same_object(filesystem.identity_at(parent_fd, target), original):
                 root._fail("root_worker_home_scope_unverified")
-        return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot, original, auth)
+        return boot, original, auth
     finally:
         os.close(home_fd)
         if not published and original is not None:
@@ -2360,6 +2785,7 @@ def publish_installed_v1_review(
             _regular_pool_snapshot(
                 registry, raw_registry, scope.registry_sha256, verify_legacy_source,
                 error_code="root_review_assignment_unavailable",
+                selected_registry_generation=legacy.selected_registry_generation,
             )
             verify_legacy_source()
 

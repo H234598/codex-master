@@ -90,6 +90,350 @@ def _next(state, **changes):
     )
 
 
+def test_only_teamlead_installation_planning_can_offer_a_verified_masked_slot(tmp_path, monkeypatch):
+    from the_hive import fleet_home_broker_successor_v2 as successor
+
+    owner = fleet_v1_boot_owner
+    principal = "tl-c33484349b0b4a0f86ad653fd5b9ec08"
+
+    def observe(unit):
+        assert unit == owner.root.agent_unit_name_for_mcs("c311,c634")
+        raise owner.BoundedProcessError("unit is masked")
+
+    def show(_deadline, command, _properties, separator, unit):
+        assert (command, separator, unit) == ("show", "--", owner.root.agent_unit_name_for_mcs("c311,c634"))
+        return b"LoadState=masked\nActiveState=inactive\nSubState=dead\nMainPID=0\nControlGroup=\nInvocationID=\nJob=\n"
+
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", observe)
+    monkeypatch.setattr(successor.host, "_systemctl", show)
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = monotonic_ns() + 1_000_000_000
+        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline, allow_masked=True) == "c311,c634"
+        with pytest.raises(owner.BoundedProcessError, match="unit is masked"):
+            owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline)
+    finally:
+        os.close(parent)
+
+
+def test_teamlead_planning_skips_an_enrolled_slot_without_a_home(tmp_path, monkeypatch):
+    owner = fleet_v1_boot_owner
+    principal = "tl-00000000000000000000000000000333"
+    expected_collision = "c199,c460"
+    checked = []
+
+    def observe(unit):
+        checked.append(unit)
+        return "", "", "retired"
+
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", observe)
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = monotonic_ns() + 1_000_000_000
+        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline) == expected_collision
+        checked.clear()
+        alternative = owner._available_managed_runner_slot(
+            principal, parent, deadline_ns=deadline, excluded=frozenset({expected_collision}),
+        )
+        assert alternative and alternative != expected_collision
+        assert checked == [owner.root.agent_unit_name_for_mcs(alternative)]
+    finally:
+        os.close(parent)
+
+
+@pytest.mark.parametrize("drift", (None, "already_enabled", "credential_profile", "slot_unavailable"))
+def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, monkeypatch, drift):
+    from test_dynamic_worker_coordinator import _coordinate_success
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import queen_launch
+    from the_hive.dynamic_teamlead_a3_registry import _decode_pool_snapshot
+    from the_hive.fleet_v1_boot_owner import ProfileCredentialBinding, root
+    from the_hive.fleet_registry import FleetSnapshotV2
+
+    owner = fleet_v1_boot_owner
+    account = FleetAccountV2(
+        "native-b", "B", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION, SecretState.CONFIGURED,
+        LimitState.UNKNOWN, drift == "already_enabled", None, None, None,
+    )
+    worker_harness = _build_harness()
+    _coordinate_success(worker_harness)
+    workers = worker_harness.registry.snapshot.runtime_principals
+    initial = _decode_pool_snapshot(_canonical_bytes(FleetSnapshotV2(2, 20, (account,), (), workers)))
+    raw = _canonical_bytes(initial)
+    base = _canonical_bytes(replace(initial, generation=19, runtime_principals=()))
+    path = state_root / "registry.json"
+    _write_private(path, raw)
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    authority = SimpleNamespace(
+        registry=registry, operator_owner=(1000, 1000), pid1_root=7, home_parent=8,
+        read_selected_pool_base=lambda observed: base if observed == raw else pytest.fail("unexpected registry"),
+        teamlead_slots=(),
+    )
+    monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
+    monkeypatch.setattr(owner, "_worker_openai_access_verifier", lambda fd: fd)
+    monkeypatch.setattr(root, "_read_pid1_unit_boot_id", lambda fd: "01234567-89ab-cdef-0123-456789abcdef")
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda usage, profile, uid: profile)
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {"backend_account_id": "backend-id"})
+
+    def qualify(request):
+        assert len(request) == 1
+        assert (request[0].fleet_account_ref, request[0].profile_id) == ("native-b", "BW_Work")
+        assert request[0].access_verifier == 7
+        profile = "Other" if drift == "credential_profile" else "BW_Work"
+        return (("native-b", ProfileCredentialBinding(profile, "hmac-sha256:" + "a" * 64)),)
+
+    credentials = SimpleNamespace(_qualify_openai_profile_batch=qualify)
+    monkeypatch.setattr(owner, "_lease_codex_usage_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(owner, "_available_managed_runner_slot",
+                        lambda *a, **k: None if drift == "slot_unavailable" else "c311,c634")
+    kwargs = dict(
+        account_id="native-b", profile_id="BW_Work", principal_id="tl-" + "a" * 32,
+        model="gpt-6.2-sol", reasoning="low", deadline_ns=monotonic_ns() + 1_000_000_000,
+    )
+    pin = _identity(path)
+    if drift is None:
+        plan = owner.plan_installed_teamlead_enrollment(SPEC, **kwargs)
+        assert plan["mcs_pair"] == "c311,c634"
+        assert plan["registry_generation"] == 20
+        assert plan["selected_base_sha256"] == sha256(base).hexdigest()
+        assert plan["registry_sha256"] == sha256(raw).hexdigest()
+        assert plan["candidate_registry_sha256"] != plan["candidate_base_sha256"]
+        assert set(plan) == {
+            "release_sha256", "boot_id", "account_id", "profile_id", "principal_id", "model",
+            "reasoning", "mcs_pair", "registry_generation", "registry_sha256", "selected_base_sha256",
+            "candidate_registry_sha256", "candidate_base_sha256", "backend_account_sha256", "usage_account_id",
+        }
+    else:
+        error = "root_teamlead_pool_slot_unavailable" if drift == "slot_unavailable" else "root_teamlead_pool_scope_unverified"
+        with pytest.raises(root.RootSystemBusError, match=error):
+            owner.plan_installed_teamlead_enrollment(SPEC, **kwargs)
+    assert _identity(path) == pin
+    assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("drift", (
+    None, "latest", "renewed", "unenrolled", "different_slot", "different_backend", "different_qualified_profile", "changed_usage_alias",
+))
+def test_regular_pool_prepares_the_enrolled_teamlead_slot(state_root, monkeypatch, drift):
+    from dataclasses import asdict
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import queen_launch
+    from the_hive.dynamic_teamlead import DynamicTeamleadRequest, ProfileBinding, prepare_dynamic_teamlead
+    from the_hive.fleet_control_release_v2 import encode_control_release_v2
+    from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
+    from the_hive.fleet_registry import FleetRuntimePrincipalV2, FleetSnapshotV2, RunnerKind
+    from the_hive.fleet_v1_boot_preparation import RegularV1Preparation
+
+    owner = fleet_v1_boot_owner
+    root = owner.root
+    principal_id = "tl-" + "c" * 32
+    profile = owner.ProfileCredentialBinding("BW_Work", "hmac-sha256:" + "f" * 64)
+    slot = ManagedTeamleadSlot(principal_id, profile.profile_id, "c311,c634")
+    backend_sha = sha256(b"backend-id").hexdigest()
+    account = FleetAccountV2(
+        "native-b", "B", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION, SecretState.CONFIGURED,
+        LimitState.READY, True, None, None, None, credential_binding_id=profile.binding_id,
+    )
+    principal = FleetRuntimePrincipalV2(
+        principal_id, account.account_id, profile.profile_id, profile.binding_id, "teamleiterin", "persistent",
+        account.provider, RunnerKind.CODEX_CLI, "gpt-6.2-sol", "low", True,
+    )
+    enrollment = ManagedTeamleadEnrollment(account.account_id, slot, backend_sha, "metered-work")
+    snapshot = FleetSnapshotV2(2, 20, (account,), (), (principal,))
+    raw_registry = _canonical_bytes(snapshot)
+    registry_path = state_root / "registry.json"
+    _write_private(registry_path, raw_registry)
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    digest = sha256(encode_control_release_v2(SPEC)).hexdigest()
+    preparation = RegularV1Preparation(
+        "a" * 32, "01234567-89ab-cdef-0123-456789abcdef", digest, "tl-" + "a" * 32, "b" * 64,
+        {
+            "identity": asdict(root.BrokerIdentity("tl-" + "a" * 32, 1, "c1,c9", "GPT1", 1, "c" * 64, "d" * 64, 0)),
+            "executable_path": "/usr/libexec/hive-agent",
+            "home_parent": asdict(root.DirectoryIdentity(7, 40, stat.S_IFDIR | 0o700)),
+        },
+        (enrollment,),
+    )
+    assert RegularV1Preparation.decode(preparation.encode()) == preparation
+    current_profile = replace(profile, binding_id="hmac-sha256:" + "a" * 64) if drift == "renewed" else profile
+    auth = owner._StagedV1CanaryAuth(
+        current_profile, root.DirectoryIdentity(7, 41, stat.S_IFDIR | 0o700), slot.mcs_pair,
+        "e" * 64, backend_sha,
+    )
+    unit = root.agent_unit_name_for_mcs(slot.mcs_pair)
+    overlay_path = root._worker_openai_drop_in_path(unit)
+    profile_view = root._Pid1UnitFileProfile(
+        unit, next(role.sha256 for role in SPEC.payloads if role.role == "systemd_units"),
+        root._Pid1UnitFileSpec(root._PRODUCT_UNIT_DIRECTORY + SPEC.agent_unit_template, 0o644, "c" * 64, "release"),
+        (root._Pid1UnitFileSpec(overlay_path, 0o644, "d" * 64, "host"),),
+    )
+    view = root._PrivilegedPid1UnitView(preparation.boot_id, digest, profile_view, ((7, 51), (7, 52)))
+    authority = owner._InstalledWorkerProjectAuthority(
+        1, 2, 3, registry, b"release", None, (1000, 1000),
+        teamlead_slots=() if drift == "unenrolled" else preparation.teamlead_slots, regular_scope=preparation,
+    )
+    monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda *a:
+                        "another-meter" if drift == "changed_usage_alias" else enrollment.usage_account_id)
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {
+        "backend_account_id": "different-backend" if drift == "different_backend" else "backend-id",
+    })
+    monkeypatch.setattr(owner, "_worker_openai_access_verifier", lambda fd: fd)
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", lambda unit: ("", "", "retired"))
+    issued = []
+    credentials = SimpleNamespace(
+        _qualify_openai_profile_batch=lambda _: ((
+            account.account_id, replace(profile, profile_id="Other_Profile")
+            if drift == "different_qualified_profile" else current_profile,
+        ),),
+        _lock=nullcontext(), _require_open=lambda: None,
+        _managed_access_only_auth=lambda entry, binding: b"current access payload",
+    )
+    monkeypatch.setattr(owner, "_lease_worker_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(owner.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *a: "home" not in issued)
+    def publish_home(*_args, **_kwargs):
+        issued.append("home")
+        return preparation.boot_id, None, auth
+
+    def refresh_home(_parent, _name, scope, profile, payload, verify):
+        verify()
+        assert (scope, profile, payload) == (enrollment, current_profile, b"current access payload")
+        issued.append("checked access")
+        return auth
+
+    monkeypatch.setattr(owner, "_publish_managed_home", publish_home)
+    monkeypatch.setattr(owner, "_refresh_teamlead_home_auth", refresh_home)
+    monkeypatch.setattr(owner, "_publish_managed_runner_overlay", lambda *a, **k: issued.append("overlay"))
+    monkeypatch.setattr(owner, "_attest_managed_runner_view", lambda *a, **k: view)
+    monkeypatch.setattr(root, "_pid1_runner_binding", lambda *a: (1, 2))
+    monkeypatch.setattr(root, "_lease_installed_v1_home_parent", lambda *a: nullcontext(17))
+    monkeypatch.setattr(root, "_lease_worker_project_receiver", lambda **k: nullcontext(("connection", 18)))
+    response = []
+
+    def send(connection, owner_pidfd, frame, raw, *, deadline_ns):
+        assert (connection, owner_pidfd, frame) == ("connection", 18, root.TEAMLEAD_RUNNER_PREPARE_FRAME)
+        reply = owner.prepare_teamlead_runner_once(raw, require_broker=lambda: None, deadline_ns=deadline_ns)
+        if drift == "different_slot":
+            reply = reply.replace(b"c311,c634", b"c311,c635")
+        response.append(reply)
+
+    monkeypatch.setattr(root, "send_worker_owner_request", send)
+    monkeypatch.setattr(root, "receive_worker_project_prepared", lambda *a, **k: response.pop())
+    model = "gpt-6.3-sol" if drift == "latest" else principal.model
+    request = DynamicTeamleadRequest(principal_id, account.account_id, snapshot.generation, model, "low")
+    plan = prepare_dynamic_teamlead(
+        snapshot, request, ProfileBinding(profile.profile_id, profile.binding_id, enrollment.usage_account_id),
+        allow_sol_revision=True,
+    )
+
+    def reserve():
+        return root._lease_prepared_teamlead_runner(
+            1, SPEC, preparation, registry, plan, enrollment, None, None, deadline_ns=monotonic_ns() + 5_000_000_000,
+        )
+
+    if drift in (None, "latest", "renewed"):
+        with reserve() as source:
+            assert source._teamlead_slot == slot
+            assert source._teamlead_auth == auth
+            assert source._profile.metered_account_id == "metered-work"
+            assert source._runner_view.profile == profile_view
+            assert source._binding.home == auth.home
+            assert source._binding.codex_selection.model == model
+        with reserve() as source:
+            assert source._binding.home == auth.home
+        assert issued == ["home", "overlay", "checked access", "overlay"]
+    else:
+        with pytest.raises(root.RootSystemBusError):
+            with reserve():
+                pytest.fail("unverified Teamleader reached the broker")
+        assert issued == (["home", "overlay"] if drift == "different_slot" else [])
+    assert registry_path.read_bytes() == raw_registry
+
+
+@pytest.mark.parametrize("mode", ("renew", "interrupted", "foreign_owner", "symlink"))
+def test_teamlead_auth_refresh_replaces_only_the_pinned_home_access(tmp_path, monkeypatch, mode):
+    from the_hive import fleet_home_broker_successor_v2 as successor
+    from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
+
+    owner = fleet_v1_boot_owner
+    root = owner.root
+    backing = os.geteuid()
+    if backing != os.getegid():
+        pytest.skip("fixture needs matching user and group")
+    monkeypatch.setattr(owner, "_STATE_DIRECTORY_BACKING_ID", backing)
+    monkeypatch.setattr(successor, "_V1_BACKING_OWNER", (backing, backing))
+    slot = ManagedTeamleadSlot("tl-" + "c" * 32, "BW_Work", "c311,c634")
+    enrollment = ManagedTeamleadEnrollment("native-b", slot, "e" * 64, "BW_Work")
+    profile = owner.ProfileCredentialBinding(slot.profile_id, "hmac-sha256:" + "f" * 64)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    target = home / "auth.json"
+    previous, payload = b"previous access-only fixture", b"renewed access-only fixture"
+    foreign = tmp_path / "foreign"
+    if mode == "symlink":
+        foreign.write_bytes(previous)
+        target.symlink_to(foreign)
+    else:
+        target.write_bytes(previous)
+        target.chmod(0o400)
+    observed = home.stat()
+    identity = root.DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode)
+
+    def getxattr(fd, name):
+        if name == owner._TEAMLEAD_HOME_OWNER_XATTR:
+            return b"foreign owner" if mode == "foreign_owner" else owner._encode_teamlead_home_owner(enrollment, identity)
+        assert name == "security.selinux"
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            return f"system_u:object_r:the_hive_agent_home_t:s0:{slot.mcs_pair}".encode("ascii")
+        return successor._v1_gpt1_auth_context(slot.mcs_pair)
+
+    monkeypatch.setattr(os, "getxattr", getxattr)
+    monkeypatch.setattr(os, "setxattr", lambda *a: None)
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    checks = []
+
+    def verify():
+        checks.append(True)
+        if mode == "interrupted" and len(checks) == 2:
+            raise InterruptedError("before credential replacement")
+
+    try:
+        old_inode = target.lstat().st_ino
+        if mode == "renew":
+            auth = owner._refresh_teamlead_home_auth(parent, home.name, enrollment, profile, payload, verify)
+            new_inode = target.stat().st_ino
+            assert auth.home == identity
+            assert auth.profile == profile
+            assert auth.auth_sha256 == sha256(payload).hexdigest()
+            assert auth.account_sha256 == enrollment.backend_account_sha256
+            assert new_inode != old_inode and target.read_bytes() == payload
+            directory_syncs = []
+            sync = os.fsync
+
+            def observe_sync(fd):
+                if os.path.samestat(os.fstat(fd), observed):
+                    directory_syncs.append(fd)
+                sync(fd)
+
+            monkeypatch.setattr(os, "fsync", observe_sync)
+            assert owner._refresh_teamlead_home_auth(parent, home.name, enrollment, profile, payload, verify) == auth
+            assert target.stat().st_ino == new_inode
+            assert len(directory_syncs) == 1
+        else:
+            expected = root.RootSystemBusError if mode == "foreign_owner" else OSError
+            with pytest.raises(expected):
+                owner._refresh_teamlead_home_auth(parent, home.name, enrollment, profile, payload, verify)
+            assert target.lstat().st_ino == old_inode
+            assert target.read_bytes() == previous
+            if mode == "symlink":
+                assert target.is_symlink() and foreign.read_bytes() == previous
+        assert tuple(home.iterdir()) == (target,)
+    finally:
+        os.close(parent)
+
+
 def _mock_worker_observer(monkeypatch, owner, *, uid, gid, home):
     account = SimpleNamespace(pw_name="operator", pw_gid=gid, pw_dir=str(home))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda actual_uid: account if actual_uid == uid else None)
@@ -1441,6 +1785,7 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
         },
         registry_sha256="b" * 64,
         principal_id="v1",
+        teamlead_slots=(),
     )
     expected_release = sha256(root.encode_control_release_v2(SPEC)).hexdigest()
     reads = []
@@ -1480,7 +1825,10 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
         }
         held_selection.append(True)
         try:
-            legacy = SimpleNamespace(admission_lock_identity=(7, 42), owner=(1000, 1000))
+            legacy = SimpleNamespace(
+                admission_lock_identity=(7, 42), owner=(1000, 1000),
+                selected_registry_generation=None, teamlead_slots=(),
+            )
             yield lambda: None, legacy, None, digest
         finally:
             held_selection.pop()
@@ -1497,7 +1845,8 @@ def test_worker_preparation_reopens_the_current_installed_authority(state_root, 
     def inspect_unit(_unit, _deadline):
         pytest.fail("opening the installed authority must not change units")
 
-    def verify_pool(_registry, raw, selected, _legacy, *, error_code):
+    def verify_pool(_registry, raw, selected, _legacy, *, error_code, selected_registry_generation):
+        assert selected_registry_generation is None
         assert raw == registry_bytes and selected == installed.registry_sha256
         assert error_code == "root_worker_unit_scope_unverified" and held_selection == [True]
 
@@ -2263,7 +2612,7 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
         os.close(descriptor)
 
 
-@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit", "owner_pidfd"))
+@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit", "owner_pidfd", "boot", "other_slot"))
 def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatch, drift):
     from dataclasses import asdict
     from the_hive import fleet_root_system_bus as root
@@ -2275,9 +2624,12 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     overlay_path = root._worker_openai_drop_in_path(unit_name)
     overlay = root._ControlReleaseHostAssetPin(overlay_path, (7, 9), 0o644, "c" * 64)
     vendor = root._ControlReleaseHostAssetPin(root._FEDORA_SERVICE_DROP_IN, (7, 8), 0o644, "d" * 64)
-    regular = SimpleNamespace(inputs={"files": [asdict(vendor)]}, release_sha256="e" * 64)
     binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair=pair), release=SPEC)
     home = SimpleNamespace(boot_id="01234567-89ab-cdef-0123-456789abcdef")
+    regular = SimpleNamespace(
+        inputs={"files": [asdict(vendor)]}, release_sha256="e" * 64,
+        boot_id="12345678-9abc-def0-1234-56789abcdef0" if drift == "boot" else home.boot_id,
+    )
     receipt = worker_spawn_ledger.WorkerPermissionReceipt("f" * 64, 300)
     lease, registry = object(), object()
     events = []
@@ -2289,6 +2641,9 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     def publish_overlay(*args, **kwargs):
         assert args == (7, 8, registry, binding, home, receipt, b"archive")
         events.append("drop-in")
+        if drift == "other_slot":
+            other_path = root._worker_openai_drop_in_path(root.agent_unit_name_for_mcs("c2,c9"))
+            return replace(overlay, target=other_path), regular
         return overlay, regular
 
     def unit_state(service, deadline):
@@ -2334,7 +2689,12 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_unit_scope_unverified"):
             fleet_v1_boot_owner.prepare_installed_worker_start(*args, **options)
-        assert events == (["owner", "drop-in", "manager"] if drift == "active_unit" else ["owner", "drop-in", "manager", "view"])
+        expected_events = ["owner", "drop-in"]
+        if drift in {"active_unit", "drop_in_inode"}:
+            expected_events.append("manager")
+        if drift == "drop_in_inode":
+            expected_events.append("view")
+        assert events == expected_events
 
 
 def test_durable_store_runs_b5_and_confirmed_quarantine_with_exact_tickets(state_root):
@@ -2834,6 +3194,18 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
 
         assert verify_regular_pool(reserved) == reserved
         ledger = _store(state_root).read()
+        enrolled_base = _canonical_bytes(replace(original, generation=reserved.generation))
+        enrolled_digest = sha256(enrolled_base).hexdigest()
+        assert fleet_v1_boot_owner._regular_pool_base_bytes(
+            _canonical_bytes(reserved), enrolled_digest,
+            lambda: FleetSnapshot(1, original.generation - 1, (), ()),
+            lambda: _encode_state(ledger), selected_registry_generation=reserved.generation,
+        ) == enrolled_base
+        assert fleet_v1_boot_owner._regular_pool_base_bytes(
+            enrolled_base, enrolled_digest, lambda: pytest.fail("no Legacy rebind needed for exact bytes"),
+            lambda: pytest.fail("empty Registry has no live Worker intents"),
+            selected_registry_generation=reserved.generation,
+        ) == enrolled_base
         (reserved_ticket,) = ledger.tickets
         stale_lease = _lease_binding_reference_from_document("sha256:" + "b" * 64)
         assert stale_lease != worker.lease_binding_reference

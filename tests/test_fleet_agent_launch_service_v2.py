@@ -14,7 +14,9 @@ import pytest
 
 from the_hive import fleet_agent_launch_service_v2 as launcher
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
-from the_hive.fleet_home_broker_protocol import AgentStartExecutablePin, DirectoryIdentity
+from the_hive.fleet_home_broker_protocol import (
+    AgentStartExecutablePin, DirectoryIdentity, ManagedTeamleadSlot,
+)
 
 from test_fleet_control_release_v2 import SPEC
 
@@ -57,6 +59,22 @@ def test_launcher_preparation_closes_unapproved_scope(prepared, changes):
     ).encode("ascii")
     with pytest.raises(launcher.LauncherError, match="preparation invalid"):
         launcher.decode_agent_launcher_preparation(altered)
+
+
+def test_teamlead_launcher_binds_the_same_principal_profile_and_slot(prepared):
+    slot = ManagedTeamleadSlot("tl-" + "8" * 32, "BW_Work", prepared.mcs_pair)
+    candidate = replace(prepared, teamlead_slot=slot)
+    raw = launcher.encode_agent_launcher_preparation(candidate)
+    assert json.loads(raw)["schema_version"] == 4
+    assert launcher.decode_agent_launcher_preparation(raw) == candidate
+
+    with pytest.raises(launcher.LauncherError, match="preparation invalid"):
+        launcher.encode_agent_launcher_preparation(replace(candidate, mcs_pair="c1,c10"))
+    with pytest.raises(launcher.LauncherError, match="preparation invalid"):
+        launcher.encode_agent_launcher_preparation(replace(
+            candidate, worker_view=DirectoryIdentity(7, 9, stat.S_IFDIR | 0o700),
+            worker_principal_id="dw-" + "7" * 32,
+        ))
 
 
 @pytest.mark.parametrize(

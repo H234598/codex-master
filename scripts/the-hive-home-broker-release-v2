@@ -169,6 +169,69 @@ def _publish_review(archives, release_sha256, path, expected_review_sha256):
                 raise ValueError from None
 
 
+def _plan_teamlead(manifest, archives, request):
+    from time import monotonic_ns
+
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with _lease_approved_runtime(archives):
+        from the_hive.fleet_control_release_v2 import decode_control_release_v2
+        from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
+        from the_hive.fleet_home_broker_install_stage_v2 import _open_at
+
+        with _open_at(None, "/", flags) as root, _lease_system_site_paths(root):
+            from the_hive.fleet_root_system_bus import RootSystemBusError
+            from the_hive.fleet_v1_boot_owner import plan_installed_teamlead_enrollment
+
+            account, profile, principal, model, reasoning = request
+            try:
+                return plan_installed_teamlead_enrollment(
+                    decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]),
+                    account_id=account, profile_id=profile, principal_id=principal, model=model,
+                    reasoning=reasoning, deadline_ns=monotonic_ns() + 30_000_000_000,
+                )
+            except RootSystemBusError:
+                raise ValueError from None
+
+
+def _enroll_teamlead(manifest, archives, plan_path, plan_sha256, canary_mcs_pair):
+    from time import monotonic_ns
+
+    if not os.path.isabs(plan_path) or not _SHA256.fullmatch(plan_sha256):
+        raise ValueError
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory, name = os.path.split(plan_path)
+    parent = os.open(directory, flags)
+    try:
+        raw = _read_artifact(parent, name, 16_384)
+    finally:
+        os.close(parent)
+    if sha256(raw).hexdigest() != plan_sha256:
+        raise ValueError
+    document = json.loads(raw)
+    if (
+        type(document) is not dict or document.get("status") != "broker_teamlead_planned"
+        or type(document.get("plan")) is not dict
+    ):
+        raise ValueError
+    with _lease_approved_runtime(archives):
+        from the_hive.fleet_control_release_v2 import decode_control_release_v2
+        from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
+        from the_hive.fleet_home_broker_install_stage_v2 import _open_at
+
+        with _open_at(None, "/", flags) as root, _lease_system_site_paths(root):
+            from the_hive.fleet_home_broker_successor_v2 import apply_prepared_teamlead_enrollment
+            from the_hive.fleet_root_system_bus import RootSystemBusError
+
+            try:
+                apply_prepared_teamlead_enrollment(
+                    decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]),
+                    canary_mcs_pair=canary_mcs_pair, evidence=document["plan"],
+                    deadline_ns=monotonic_ns() + 30_000_000_000,
+                )
+            except RootSystemBusError:
+                raise ValueError from None
+
+
 @contextmanager
 def _operator_receipt():
     """Reserve the original output for JSON and redirect diagnostics until exit."""
@@ -182,7 +245,10 @@ def main():
     parser = argparse.ArgumentParser(prog="the-hive-home-broker-release-v2")
     parser.add_argument(
         "phase",
-        choices=("prepare", "host-prerequisites", "host-install", "host-rollback", "host-successor", "publish-review"),
+        choices=(
+            "prepare", "host-prerequisites", "host-install", "host-rollback", "host-successor",
+            "publish-review", "host-plan-teamlead", "host-enroll-teamlead",
+        ),
     )
     parser.add_argument("--artifact-dir", required=True)
     parser.add_argument("--manifest-sha256", required=True)
@@ -191,9 +257,18 @@ def main():
     parser.add_argument("--canary-mcs-pair")
     parser.add_argument("--review-artifact-dir")
     parser.add_argument("--review-manifest-sha256")
+    parser.add_argument("--teamlead", nargs=5, metavar=("ACCOUNT", "PROFILE", "PRINCIPAL", "MODEL", "REASONING"))
+    parser.add_argument("--teamlead-plan")
+    parser.add_argument("--teamlead-plan-sha256")
     args = parser.parse_args()
-    if args.phase not in {"prepare", "publish-review"} and args.canary_mcs_pair is None:
+    if args.phase not in {"prepare", "publish-review", "host-plan-teamlead"} and args.canary_mcs_pair is None:
         parser.error("--canary-mcs-pair is required for host operations")
+    if (args.phase == "host-plan-teamlead") != (args.teamlead is not None):
+        parser.error("--teamlead is required only for host-plan-teamlead")
+    if any((value is not None) != (args.phase == "host-enroll-teamlead") for value in (
+        args.teamlead_plan, args.teamlead_plan_sha256,
+    )):
+        parser.error("--teamlead-plan and --teamlead-plan-sha256 are required only for host-enroll-teamlead")
     if (args.phase == "host-successor") != (args.previous_manifest_sha256 is not None):
         parser.error("--previous-manifest-sha256 is required only for host-successor")
     if args.renew_v1_gpt1 and args.phase != "host-successor":
@@ -236,6 +311,26 @@ def main():
             print(json.dumps({
                 "status": "broker_review_published", "assignment_id": assignment_id,
             }), file=receipt)
+            return 0
+    if args.phase == "host-plan-teamlead":
+        with _operator_receipt() as receipt:
+            try:
+                plan = _plan_teamlead(manifest, archives, args.teamlead)
+            except (OSError, ValueError, ImportError, RuntimeError, KeyError):
+                print(json.dumps({"status": "broker_teamlead_plan_unconfirmed"}), file=receipt)
+                return 1
+            print(json.dumps({"status": "broker_teamlead_planned", "plan": plan}), file=receipt)
+            return 0
+    if args.phase == "host-enroll-teamlead":
+        with _operator_receipt() as receipt:
+            try:
+                _enroll_teamlead(
+                    manifest, archives, args.teamlead_plan, args.teamlead_plan_sha256, args.canary_mcs_pair,
+                )
+            except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError):
+                print(json.dumps({"status": "broker_teamlead_enrollment_unconfirmed"}), file=receipt)
+                return 1
+            print(json.dumps({"status": "broker_teamlead_enrolled"}), file=receipt)
             return 0
 
     rollback = args.phase == "host-rollback"

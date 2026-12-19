@@ -72,6 +72,8 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 )
 from the_hive.fleet_home_broker_protocol import (
     DirectoryIdentity,
+    ManagedTeamleadEnrollment,
+    ManagedTeamleadSlot,
     agent_start_home_path_for_mcs,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
@@ -128,6 +130,8 @@ class LegacyFleetSourcePin:
     registry_sha256: str
     admission_directory_identity: tuple[int, int]
     admission_lock_identity: tuple[int, int]
+    selected_registry_generation: int | None = None
+    teamlead_slots: tuple[ManagedTeamleadEnrollment, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -708,12 +712,16 @@ def _selected_registry_sha256(scope: dict) -> str:
 def _regular_pool_base_bytes(
     raw: bytes, selected_sha256: str,
     read_legacy: Callable[[], FleetSnapshot], read_worker_ledger: Callable[[], bytes],
+    *, selected_registry_generation: int | None = None,
 ) -> bytes:
     """Reconstruct the committed selection only across confirmed Worker activity."""
     if sha256(raw).hexdigest() == selected_sha256:
+        if selected_registry_generation is not None and _decode_pool_snapshot(raw).generation != selected_registry_generation:
+            raise _InstallStageError(_V1_STAGE_ERROR)
         return raw
     snapshot = _decode_pool_snapshot(raw)
-    selected_generation = read_legacy().generation + 1
+    legacy_generation = read_legacy().generation + 1
+    selected_generation = legacy_generation if selected_registry_generation is None else selected_registry_generation
     workers = tuple(
         principal for principal in snapshot.runtime_principals
         if type(principal) is FleetDynamicWorkerPrincipalV2
@@ -727,7 +735,9 @@ def _regular_pool_base_bytes(
     )
     base = _canonical_bytes(selected)
     if (
-        snapshot.generation <= selected_generation
+        snapshot.generation < selected_generation
+        or (snapshot.generation == selected_generation and selected_registry_generation is None)
+        or selected_generation < legacy_generation
         or sha256(base).hexdigest() != selected_sha256
         or len({worker.ticket_id for worker in workers}) != len(workers)
     ):
@@ -819,6 +829,8 @@ def _require_selected_v1_stage(
     boot: str,
     registry_sha256: str | None,
     stage: dict,
+    *,
+    resume_enrollment_sha256: str | None = None,
 ) -> tuple[LegacyFleetSourcePin, str]:
     """Read the exact Legacy source selected with the protected canary stage."""
     try:
@@ -827,6 +839,13 @@ def _require_selected_v1_stage(
         marker = _recorded_pool_pointer(receipt)
         if receipt is None or marker is None:
             raise _InstallStageError(_V1_STAGE_ERROR)
+        if "pending_teamlead_enrollment" in receipt:
+            pending = receipt["pending_teamlead_enrollment"]
+            if (
+                type(pending) is not dict or type(resume_enrollment_sha256) is not str
+                or pending.get("plan_sha256") != resume_enrollment_sha256
+            ):
+                raise _InstallStageError(_V1_STAGE_ERROR)
         scope = receipt["scope"]
         authority = scope["authority"]
         selected_sha256 = _selected_registry_sha256(scope)
@@ -851,6 +870,8 @@ def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
         directory, mutation, registry_lock, registry = source_objects
         admission_dir, admission_lock = admission_objects
         legacy_uid, legacy_gid = authority["legacy_owner"]
+        selected_generation = authority.get("selected_registry_generation")
+        enrollments = authority.get("teamlead_enrollments", {})
         if (
             not all(_valid_identity(identity) for identity in (*source_objects, *admission_objects))
             or any(
@@ -858,6 +879,42 @@ def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
                 for value in (legacy_uid, legacy_gid)
             )
             or type(authority["legacy_path"]) is not str
+            or type(enrollments) is not dict
+            or bool(enrollments) != ("selected_registry_generation" in authority)
+            or (
+                "selected_registry_generation" in authority
+                and (type(selected_generation) is not int or selected_generation < 1
+                     or not authority.get("teamlead_enrollments"))
+            )
+        ):
+            raise _InstallStageError(_V1_STAGE_ERROR)
+        slots = []
+        for principal, route in sorted(enrollments.items()):
+            if (
+                type(route) is not dict
+                or set(route) != {
+                    "account_id", "profile_id", "mcs_pair", "plan_sha256", "backend_account_sha256", "usage_account_id",
+                }
+                or type(route["account_id"]) is not str or not route["account_id"]
+                or type(route["plan_sha256"]) is not str or re.fullmatch(r"[a-f0-9]{64}", route["plan_sha256"]) is None
+            ):
+                raise _InstallStageError(_V1_STAGE_ERROR)
+            slots.append(ManagedTeamleadEnrollment(
+                route["account_id"], ManagedTeamleadSlot(principal, route["profile_id"], route["mcs_pair"]),
+                route["backend_account_sha256"], route["usage_account_id"],
+            ))
+        if (
+            len({entry.account_id for entry in slots}) != len(slots)
+            or len({entry.slot.profile_id for entry in slots}) != len(slots)
+            or len({entry.slot.mcs_pair for entry in slots}) != len(slots)
+            or len({entry.backend_account_sha256 for entry in slots}) != len(slots)
+            or len({entry.usage_account_id for entry in slots}) != len(slots)
+            or any(
+                entry.slot.mcs_pair == authority["v1_stage"]["mcs_pair"]
+                or entry.backend_account_sha256 == authority["v1_stage"]["account_sha256"]
+                or entry.usage_account_id == "GPT1"
+                for entry in slots
+            )
         ):
             raise _InstallStageError(_V1_STAGE_ERROR)
         return LegacyFleetSourcePin(
@@ -870,6 +927,8 @@ def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
             registry_sha256=authority["legacy_bytes"],
             admission_directory_identity=tuple(admission_dir),
             admission_lock_identity=tuple(admission_lock),
+            selected_registry_generation=selected_generation,
+            teamlead_slots=tuple(slots),
         )
     except (KeyError, OSError, TypeError, ValueError):
         raise _InstallStageError(_V1_STAGE_ERROR) from None

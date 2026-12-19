@@ -30,7 +30,9 @@ from the_hive.fleet_agent_launch_service_v2 import (
 from the_hive.fleet_agent_stdio_v2 import _require_directory
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
 from the_hive.fleet_home_broker_install_stage_v2 import _ControlReleaseHostAssetPin
-from the_hive.fleet_home_broker_protocol import DirectoryIdentity, worker_openai_relay_unit_names
+from the_hive.fleet_home_broker_protocol import (
+    DirectoryIdentity, ManagedTeamleadSlot, worker_openai_relay_unit_names,
+)
 from the_hive.fleet_home_broker_system import DIRECTORY_PATH
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_openai_canary_proxy import CanaryProxyError
@@ -370,9 +372,10 @@ def lease_openai_canary_relay_credential(
     the source before the owner can start the agent. PID1 retains its read-only
     credential copy for that invocation.
     """
+    pair = binding.slot_mcs_pair
     return _lease_boot_credential(
-        _CREDENTIAL_SOURCE if binding.worker_mcs_pair is None else _worker_credential_source(
-            binding.worker_mcs_pair, _CREDENTIAL_SOURCE,
+        _CREDENTIAL_SOURCE if pair is None else _worker_credential_source(
+            pair, _CREDENTIAL_SOURCE,
         ),
         encode_openai_canary_relay_binding(binding),
         binding.activation_id,
@@ -387,10 +390,10 @@ def lease_v1_agent_launcher_credential(
     prepared: AgentLauncherPreparationV2, directory: DirectoryIdentity, group_id: int
 ) -> AbstractContextManager[None]:
     """Publish the v1 proof only while Root owns the initial systemd start."""
+    isolated_slot = prepared.worker_principal_id is not None or prepared.teamlead_slot is not None
     return _lease_boot_credential(
-        _AGENT_CREDENTIAL_SOURCE if prepared.worker_principal_id is None else _worker_credential_source(
-            prepared.mcs_pair, _AGENT_CREDENTIAL_SOURCE,
-        ),
+        _worker_credential_source(prepared.mcs_pair, _AGENT_CREDENTIAL_SOURCE)
+        if isolated_slot else _AGENT_CREDENTIAL_SOURCE,
         encode_agent_launcher_preparation(prepared),
         prepared.activation_id,
         prepared.deadline_ns,
@@ -719,11 +722,17 @@ def _lease_openai_relay(
     managed: bool = False,
     worker_principal_id: str | None = None,
     worker_mcs_pair: str | None = None,
+    teamlead_slot: ManagedTeamleadSlot | None = None,
 ) -> Iterator[OpenAICanaryRelayBinding]:
     """Lease the authenticated socket and credential for one Root launch."""
     if (worker_principal_id is None) != (worker_mcs_pair is None):
         raise CanaryProxyError("relay_boot_attempt_unverified")
-    _require_relay_scope(units, deadline_ns, worker_mcs_pair=worker_mcs_pair)
+    if teamlead_slot is not None and (
+        type(teamlead_slot) is not ManagedTeamleadSlot or not managed or worker_mcs_pair is not None
+    ):
+        raise CanaryProxyError("relay_boot_attempt_unverified")
+    pair = teamlead_slot.mcs_pair if teamlead_slot is not None else worker_mcs_pair
+    _require_relay_scope(units, deadline_ns, worker_mcs_pair=pair)
     if _BOOT_ID_PATH.read_text(encoding="ascii") != boot_id + "\n":
         raise CanaryProxyError("relay_boot_attempt_unverified")
     listener_unit, namespace_unit, relay_unit = units
@@ -743,6 +752,7 @@ def _lease_openai_relay(
             managed=managed,
             worker_principal_id=worker_principal_id,
             worker_mcs_pair=worker_mcs_pair,
+            teamlead_slot=teamlead_slot,
         )
         with _lease_invocation(
             relay_unit,

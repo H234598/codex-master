@@ -45,6 +45,7 @@ from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
     _OpenAIProfileQualificationInput,
     _StagedV1CanaryAuth,
+    _binding_id as _validate_credential_binding_id,
     _validate_openai_profile_batch,
 )
 from the_hive.fleet_agent_launch_service_v2 import (
@@ -171,6 +172,8 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartExecutablePin,
     BindingExpectation,
     DirectoryIdentity,
+    ManagedTeamleadEnrollment,
+    ManagedTeamleadSlot,
     MAX_CHPB_DEVICE,
     MAX_CHPB_GENERATION,
     MAX_CHPB_INODE,
@@ -284,6 +287,7 @@ from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_P
 from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
 from the_hive.fleet_worker_project_handoff import (
     ROOT_WORKER_PROJECT_SOCKET,
+    TEAMLEAD_RUNNER_PREPARE_FRAME,
     WORKER_AUTHORIZATION_FRAME,
     WORKER_BIND_PROJECT_FRAME,
     WORKER_CAPACITY_FRAME,
@@ -1867,6 +1871,33 @@ def _encode_worker_project_prepared(
     ).encode("utf-8")
 
 
+def _decode_privileged_pid1_unit_view(raw_view: dict) -> _PrivilegedPid1UnitView:
+    raw_profile = raw_view["profile"]
+    profile = _Pid1UnitFileProfile(
+        raw_profile["unit_name"], raw_profile["systemd_units_archive_sha256"],
+        _Pid1UnitFileSpec(**raw_profile["fragment"]),
+        tuple(_Pid1UnitFileSpec(**item) for item in raw_profile["drop_ins"]),
+    )
+    return _PrivilegedPid1UnitView(
+        raw_view["boot_id"], raw_view["release_sha256"], profile,
+        tuple(tuple(identity) for identity in raw_view["file_identities"]),
+    )
+
+
+def _bind_isolated_runner_view(
+    view: _PrivilegedPid1UnitView, binding: PendingStartBinding, host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+) -> _Pid1UnitViewAttestation:
+    profile = view.profile
+    unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
+    _validate_pid1_unit_file_profile(binding.release, unit, profile)
+    overlay = _worker_openai_drop_in_path(unit)
+    if tuple(spec.path for spec in profile.drop_ins) not in ((overlay,), (_FEDORA_SERVICE_DROP_IN, overlay)):
+        _fail("pid1_worker_openai_overlay_unverified")
+    _pid1_runner_binding(host, runner_units)
+    return _Pid1UnitViewAttestation(view.boot_id, binding.release, runner_units, profile, view.file_identities)
+
+
 def _bind_worker_project_prepared(
     raw: bytes, lease: UseLease, binding: PendingStartBinding, host: FleetRootRuntimeHost,
     runner_units: RootHostParticipantBinding,
@@ -1874,17 +1905,7 @@ def _bind_worker_project_prepared(
     request = WorkerProjectHandoff.from_lease(lease)
     try:
         fields = json.loads(raw.decode("utf-8"))
-        raw_view = fields["view"]
-        raw_profile = raw_view["profile"]
-        profile = _Pid1UnitFileProfile(
-            raw_profile["unit_name"], raw_profile["systemd_units_archive_sha256"],
-            _Pid1UnitFileSpec(**raw_profile["fragment"]),
-            tuple(_Pid1UnitFileSpec(**item) for item in raw_profile["drop_ins"]),
-        )
-        view = _PrivilegedPid1UnitView(
-            raw_view["boot_id"], raw_view["release_sha256"], profile,
-            tuple(tuple(identity) for identity in raw_view["file_identities"]),
-        )
+        view = _decode_privileged_pid1_unit_view(fields["view"])
         project = DirectoryIdentity(**fields["project"])
         if (
             _encode_worker_project_prepared(request, view, project) != raw
@@ -1895,18 +1916,12 @@ def _bind_worker_project_prepared(
             or (project.dev, project.ino) != (lease.binding.device, lease.binding.inode)
             or not 0 <= project.mode <= 0o177777
             or not stat.S_ISDIR(project.mode)
-            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(profile.drop_ins))
+            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(view.profile.drop_ins))
         ):
             raise ValueError
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         raise RootSystemBusError("root_worker_project_preparation_unverified") from exc
-    unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
-    _validate_pid1_unit_file_profile(binding.release, unit, profile)
-    overlay = _worker_openai_drop_in_path(unit)
-    if tuple(spec.path for spec in profile.drop_ins) not in ((overlay,), (_FEDORA_SERVICE_DROP_IN, overlay)):
-        _fail("pid1_worker_openai_overlay_unverified")
-    _pid1_runner_binding(host, runner_units)
-    return _Pid1UnitViewAttestation(view.boot_id, binding.release, runner_units, profile, view.file_identities), project
+    return _bind_isolated_runner_view(view, binding, host, runner_units), project
 
 
 @dataclass(frozen=True, slots=True)
@@ -3824,8 +3839,33 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         *,
         runner_view: _Pid1UnitViewAttestation | None = None,
         allow_sol_revision: bool = False,
+        teamlead_slot: ManagedTeamleadSlot | None = None,
+        teamlead_auth: _StagedV1CanaryAuth | None = None,
+        teamlead_enrollment: ManagedTeamleadEnrollment | None = None,
     ) -> None:
         if type(registry) is not RootFleetV2RegistryStore:
+            _fail("root_agent_start_selection_invalid")
+        if teamlead_slot is not None and (
+            type(teamlead_slot) is not ManagedTeamleadSlot
+            or type(selection) is not DynamicTeamleadRequest
+            or type(profile) is not ProfileBinding
+            or type(binding) is not PendingStartBinding
+            or type(binding.identity) is not BrokerIdentity
+            or teamlead_slot.principal_id != selection.agent_id
+            or teamlead_slot.principal_id != binding.logical_principal_id
+            or teamlead_slot.profile_id != profile.profile_id
+            or teamlead_slot.mcs_pair != binding.identity.mcs_pair
+        ):
+            _fail("root_agent_start_selection_invalid")
+        if teamlead_auth is not None and (
+            teamlead_slot is None or type(teamlead_auth) is not _StagedV1CanaryAuth
+            or type(teamlead_enrollment) is not ManagedTeamleadEnrollment
+            or teamlead_enrollment.slot != teamlead_slot or teamlead_enrollment.account_id != selection.account_id
+            or teamlead_enrollment.usage_account_id != profile.metered_account_id
+            or teamlead_auth.home != binding.home or teamlead_auth.mcs_pair != teamlead_slot.mcs_pair
+            or teamlead_auth.profile.profile_id != profile.profile_id
+            or teamlead_auth.account_sha256 != teamlead_enrollment.backend_account_sha256
+        ):
             _fail("root_agent_start_selection_invalid")
         self._registry = registry
         self._selection = selection
@@ -3835,6 +3875,8 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self._parent_identity = parent_identity
         self._runner_view = runner_view
         self._allow_sol_revision = allow_sol_revision
+        self._teamlead_slot = teamlead_slot
+        self._teamlead_auth = teamlead_auth
         self._use_lock = Lock()
         self._used = False
         self._owner: tuple[int, Thread] | None = None
@@ -3892,7 +3934,9 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self, principal_id: str, permissions: WorkerPermissionReceipt | None,
     ) -> bool:
         if permissions is None:
-            return self._profile.profile_id == "GPT1"
+            if self._teamlead_slot is None:
+                return self._profile.profile_id == "GPT1"
+            return self._teamlead_slot.principal_id == principal_id
         selection = self._selection
         return (
             type(selection) is _PreparedRootWorkerSelection
@@ -5944,6 +5988,22 @@ class _RootAgentStartAttempt(_NonTransferable):
             _fail("root_worker_project_start_unverified")
         if stdio.worker_project is None and relay.worker_mcs_pair is not None:
             _fail("root_agent_openai_scope_invalid")
+        teamlead_slot = relay.teamlead_slot
+        if (
+            type(self._source) is _RootRegistryAgentStartSource
+            and self._source._teamlead_slot != teamlead_slot
+        ):
+            _fail("root_agent_openai_scope_invalid")
+        if teamlead_slot is not None:
+            source = self._source
+            if (
+                type(source) is not _RootRegistryAgentStartSource
+                or stdio.worker_project is not None
+                or teamlead_slot.principal_id != stdio.logical_principal_id
+                or teamlead_slot.mcs_pair != binding.identity.mcs_pair
+                or teamlead_slot.profile_id != source._profile.profile_id
+            ):
+                _fail("root_agent_openai_scope_invalid")
         observer._check_owner(deadline)
         service = observer._service(unit, deadline)
         if (
@@ -5988,6 +6048,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 worker_view=stdio.worker_project[0] if stdio.worker_project is not None else None,
                 worker_principal_id=stdio.logical_principal_id if stdio.worker_project is not None else None,
                 worker_write_roots=stdio.worker_project[1].write_roots if stdio.worker_project is not None else (),
+                teamlead_slot=teamlead_slot,
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -7329,7 +7390,16 @@ class HomeBrokerControlService(dbus.service.Object):
         native_executable_mode: int,
         boot_id: str,
         worker_delivery_enabled: bool = False,
+        usage_account_aliases: dict[str, str] | None = None,
     ) -> None:
+        def start(source, proof, worker_fd, deadline, require_current, activity, **options):
+            return _start_managed_v1_pool_attempt(
+                self, source, proof, worker_fd, deadline, require_current, activity, listener=listener,
+                staged=staged if source._teamlead_auth is None else source._teamlead_auth,
+                relay_assets=relay_assets, runtime_directory=runtime_directory,
+                broker_group=broker_group, native_executable_mode=native_executable_mode, **options,
+            )
+
         def verify_review_input(review: PreparedRootReviewAssignment, selection: AgentStartCodexSelection) -> None:
             process = _NativePid1ProcessOperations()
             with (
@@ -7343,16 +7413,13 @@ class HomeBrokerControlService(dbus.service.Object):
 
         self.run_regular_pool_starts(
             helper, registry, read_usage, reserve,
-            partial(
-                _start_managed_v1_pool_attempt, self, listener=listener, staged=staged,
-                relay_assets=relay_assets, runtime_directory=runtime_directory,
-                broker_group=broker_group, native_executable_mode=native_executable_mode,
-            ),
+            start,
             sessions=sessions,
             model_account_sha256=staged.account_sha256,
             review_boot_id=boot_id,
             verify_review_input=verify_review_input,
             worker_delivery_enabled=worker_delivery_enabled,
+            usage_account_aliases=usage_account_aliases,
         )
 
     def run_regular_pool_starts(
@@ -7375,6 +7442,7 @@ class HomeBrokerControlService(dbus.service.Object):
         review_boot_id: str | None = None,
         verify_review_input: Callable[[PreparedRootReviewAssignment, AgentStartCodexSelection], None] | None = None,
         worker_delivery_enabled: bool = False,
+        usage_account_aliases: dict[str, str] | None = None,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
         if (
@@ -7395,12 +7463,14 @@ class HomeBrokerControlService(dbus.service.Object):
                 plans = rank_registered_teamleads(
                     snapshot, evidence, now=now, allow_gpt1_sol_probe=resume_model is None,
                     prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
+                    usage_account_aliases=usage_account_aliases,
                 )
                 evidenced = (
                     resume_model is None and candidate is not None
                     and candidate in rank_registered_teamleads(
                         snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
                         prefer_latest_sol=prefer_latest_sol,
+                        usage_account_aliases=usage_account_aliases,
                     )
                 )
                 return plans, evidenced
@@ -7470,14 +7540,17 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("root_agent_start_selection_invalid")
                         require_current()
                         verify_revision = plan.request.model != plan.principal.model
+                        can_challenge_gpt1 = source._teamlead_slot is None and source._profile.profile_id == "GPT1"
                         if resume is not None:
-                            if not request_model(RegularModelChallenge(
+                            if can_challenge_gpt1 and not request_model(RegularModelChallenge(
                                 proof.request_id, plan.request.model, model_account_sha256,
                                 verify_only=True,
                             )):
                                 return False
                             require_current()
-                        elif not evidenced or verify_revision:
+                        elif not evidenced or (verify_revision and can_challenge_gpt1):
+                            if not can_challenge_gpt1:
+                                continue
                             if review is not None:
                                 assert verify_review_input is not None
                                 verify_review_input(review, source._binding.codex_selection)
@@ -8528,6 +8601,8 @@ def _start_managed_v1_pool_attempt(
         _fail("root_agent_openai_scope_invalid")
     prepared = source._binding
     view = source._runner_view
+    teamlead_slot = source._teamlead_slot
+    isolated_relay = worker_project is not None or teamlead_slot is not None
     if worker_project is not None:
         if type(proof) is not _ManagedWorkerStartAuthorization or proof.selection is not source._selection:
             _fail("root_worker_project_start_unverified")
@@ -8559,8 +8634,9 @@ def _start_managed_v1_pool_attempt(
         or prepared.release is not service._release
         or view.release is not prepared.release
         or not source.allows_openai_relay(prepared.logical_principal_id, worker_permissions)
-        or staged.profile != ProfileCredentialBinding(
-            source._profile.profile_id, source._profile.credential_binding_id,
+        or (
+            staged.profile != ProfileCredentialBinding(source._profile.profile_id, source._profile.credential_binding_id)
+            and (teamlead_slot is None or source._teamlead_auth is not staged)
         )
         or staged.home != prepared.home
         or staged.mcs_pair != prepared.identity.mcs_pair
@@ -8569,7 +8645,7 @@ def _start_managed_v1_pool_attempt(
         or native_executable_mode not in (0o555, 0o755)
     ):
         _fail("root_agent_openai_scope_invalid")
-    if worker_project is not None:
+    if isolated_relay:
         unit = agent_unit_name_for_mcs(staged.mcs_pair)
         worker_overlay = _worker_openai_drop_in_path(unit)
         if view.profile.unit_name != unit or tuple(spec.path for spec in view.profile.drop_ins) not in (
@@ -8618,7 +8694,7 @@ def _start_managed_v1_pool_attempt(
         selected_relay_assets = tuple(
             asset for asset in relay_assets
             if asset.target == _FEDORA_SERVICE_DROP_IN
-            or (asset.target in _WORKER_OPENAI_RELAY_PATHS) == (worker_project is not None)
+            or (asset.target in _WORKER_OPENAI_RELAY_PATHS) == isolated_relay
         )
         for asset in selected_relay_assets:
             spec = _Pid1UnitFileSpec(asset.target, asset.mode, asset.sha256, "host")
@@ -8641,7 +8717,7 @@ def _start_managed_v1_pool_attempt(
             None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=deadline_ns,
         )
         stop_worker = None
-        if worker_project is not None:
+        if isolated_relay:
             worker_unit = OpenAICanaryInstalledUnit(
                 view.profile.unit_name, view.profile.fragment.path,
                 tuple(item.path for item in view.profile.drop_ins),
@@ -8662,7 +8738,7 @@ def _start_managed_v1_pool_attempt(
             "deadline_ns": deadline_ns, "manager": manager,
         }
         release_digest = sha256(encode_control_release_v2(prepared.release)).hexdigest()
-        if worker_project is None:
+        if not isolated_relay:
             relay_units = qualify_openai_canary_boot_units(selected_relay_assets, **relay_options)
             relay_context = _lease_openai_v1_relay(
                 proof.request_id, view.boot_id, release_digest, relay_units,
@@ -8677,8 +8753,9 @@ def _start_managed_v1_pool_attempt(
                 proof.request_id, view.boot_id, release_digest, relay_units,
                 runtime_directory, broker_group, deadline_ns=deadline_ns,
                 manager=manager, managed=True,
-                worker_principal_id=prepared.logical_principal_id,
-                worker_mcs_pair=staged.mcs_pair,
+                worker_principal_id=prepared.logical_principal_id if worker_project is not None else None,
+                worker_mcs_pair=staged.mcs_pair if worker_project is not None else None,
+                teamlead_slot=teamlead_slot,
             )
         relay = lifetime.enter_context(relay_context)
         attempt = _RootAgentStartAttempt(
@@ -9658,6 +9735,55 @@ def _lease_regular_gateway_recovery(
         os.close(stopped)
 
 
+@contextmanager
+def _lease_prepared_teamlead_runner(
+    root_fd: int, release: ControlReleaseSpecV2, preparation: RegularV1Preparation,
+    registry: RootFleetV2RegistryStore, plan: DynamicTeamleadPlan, enrollment: ManagedTeamleadEnrollment,
+    host: FleetRootRuntimeHost, runner: RootHostParticipantBinding, *, deadline_ns: int,
+) -> Iterator[_RootRegistryAgentStartSource]:
+    from the_hive.fleet_v1_boot_owner import (
+        _TeamleadRunnerOrder, _encode_teamlead_runner_prepared, _teamlead_runner_binding,
+    )
+
+    slot = enrollment.slot
+    order = _TeamleadRunnerOrder(release, plan.request)
+    encoded = order.encode()
+    with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+        send_worker_owner_request(
+            connection, owner_pidfd, TEAMLEAD_RUNNER_PREPARE_FRAME, encoded, deadline_ns=deadline_ns,
+        )
+        raw = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+    try:
+        fields = json.loads(raw.decode("utf-8"))
+        raw_auth = fields["auth"]
+        auth = _StagedV1CanaryAuth(
+            ProfileCredentialBinding(**raw_auth["profile"]), _validate_directory_identity(DirectoryIdentity(**raw_auth["home"])),
+            raw_auth["mcs_pair"], raw_auth["auth_sha256"], raw_auth["account_sha256"],
+        )
+        _validate_credential_binding_id(auth.profile.binding_id)
+        view = _decode_privileged_pid1_unit_view(fields["view"])
+        if (
+            _encode_teamlead_runner_prepared(encoded, slot, auth, view) != raw
+            or (view.boot_id, view.release_sha256) != (preparation.boot_id, preparation.release_sha256)
+            or auth.mcs_pair != slot.mcs_pair
+            or auth.account_sha256 != enrollment.backend_account_sha256
+            or not _valid_v1_auth_digests(auth.auth_sha256, auth.account_sha256)
+            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(view.profile.drop_ins))
+        ):
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, RecursionError, ValueError):
+        _fail("root_teamlead_runner_preparation_unverified")
+    binding = _teamlead_runner_binding(order, slot, auth, preparation)
+    attestation = _bind_isolated_runner_view(view, binding, host, runner)
+    parent = _validate_directory_identity(DirectoryIdentity(**preparation.inputs["home_parent"]))
+    with _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd:
+        yield _RootRegistryAgentStartSource(
+            registry, plan.request, plan.profile_binding, binding, home_fd, parent,
+            runner_view=attestation, allow_sol_revision=True, teamlead_slot=slot, teamlead_auth=auth,
+            teamlead_enrollment=enrollment,
+        )
+
+
 def _serve_installed_regular_v1(
     service: HomeBrokerControlService,
     listener: socket.socket,
@@ -9727,7 +9853,20 @@ def _serve_installed_regular_v1(
         def reserve(selected: DynamicTeamleadPlan, _repository: str, deadline_ns: int):
             _pid1_now(deadline_ns)
             if not _matches_prepared_v1_pool_scope(selected, preparation.principal_id, profile):
-                yield None
+                enrollment = next((
+                    entry for entry in preparation.teamlead_slots
+                    if (entry.account_id, entry.slot.principal_id, entry.slot.profile_id, entry.usage_account_id)
+                    == (selected.request.account_id, selected.request.agent_id,
+                        selected.profile_binding.profile_id, selected.profile_binding.metered_account_id)
+                ), None)
+                if enrollment is None:
+                    yield None
+                else:
+                    with _lease_prepared_teamlead_runner(
+                        root_fd, release, preparation, registry, selected, enrollment, service._host, runner,
+                        deadline_ns=deadline_ns,
+                    ) as source:
+                        yield source
                 return
             request = selected.request
             binding = PendingStartBinding(
@@ -9963,6 +10102,10 @@ def _serve_installed_regular_v1(
                 native_executable_mode=inputs["executable_mode"],
                 boot_id=boot,
                 worker_delivery_enabled=_WORKER_OPENAI_RELAY_PATHS <= pins.keys(),
+                usage_account_aliases={
+                    entry.slot.profile_id: entry.usage_account_id for entry in preparation.teamlead_slots
+                    if entry.slot.profile_id != entry.usage_account_id
+                },
             )
 
 
