@@ -1073,7 +1073,6 @@ def _publish_installed_worker_slot_overlay(
     parent = os.fstat(parent_fd)
     parent_identity = root.DirectoryIdentity(parent.st_dev, parent.st_ino, parent.st_mode)
     root._require_root_prepared_home(parent_fd, parent_identity, binding)
-    unit = root.agent_unit_name_for_mcs(binding.identity.mcs_pair)
     with registry._lease_current_snapshot() as snapshot:
         worker = require_worker_project_start(
             snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
@@ -1087,17 +1086,18 @@ def _publish_installed_worker_slot_overlay(
         ):
             root._fail("root_worker_unit_scope_unverified")
         pin = _publish_managed_runner_overlay(
-            pid1_root, binding.release, unit, systemd_archive, deadline_ns=deadline_ns,
+            pid1_root, binding.release, binding.identity.mcs_pair, systemd_archive, deadline_ns=deadline_ns,
         )
     return pin, scope
 
 
 def _publish_managed_runner_overlay(
-    pid1_root: int, release: ControlReleaseSpecV2, unit: str, systemd_archive: bytes, *,
+    pid1_root: int, release: ControlReleaseSpecV2, mcs_pair: str, systemd_archive: bytes, *,
     deadline_ns: int,
 ) -> _ControlReleaseHostAssetPin:
     """Project the signed OpenAI drop-in while the caller holds its role reservation."""
     root._pid1_now(deadline_ns)
+    unit = root.agent_unit_name_for_mcs(mcs_pair)
     inactive = (("", "", "retired"), ("", "", "not-found"))
     if worker_service_unit_snapshot(unit) not in inactive:
         root._fail("root_worker_unit_scope_unverified")
@@ -1847,11 +1847,14 @@ def _attest_managed_runner_view(
     regular: RegularV1Preparation, systemd_archive: bytes, *, deadline_ns: int,
 ) -> root._PrivilegedPid1UnitView:
     """Check PID1 loaded the exact overlay and current release template for the slot."""
+    unit_name = root.agent_unit_name_for_mcs(binding.identity.mcs_pair)
+    if overlay.target != root._worker_openai_drop_in_path(unit_name):
+        root._fail("root_worker_unit_scope_unverified")
     installed = root._installed_v1_file_pins(regular.inputs)
     vendor = installed.get(root._FEDORA_SERVICE_DROP_IN)
     drop_ins = (overlay,) if vendor is None else (vendor, overlay)
     unit = OpenAICanaryInstalledUnit(
-        root.agent_unit_name_for_mcs(binding.identity.mcs_pair),
+        unit_name,
         root._PRODUCT_UNIT_DIRECTORY + binding.release.agent_unit_template,
         tuple(pin.target for pin in drop_ins),
     )

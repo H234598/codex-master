@@ -2263,7 +2263,7 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
         os.close(descriptor)
 
 
-@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit", "owner_pidfd", "boot"))
+@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit", "owner_pidfd", "boot", "other_slot"))
 def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatch, drift):
     from dataclasses import asdict
     from the_hive import fleet_root_system_bus as root
@@ -2292,6 +2292,9 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     def publish_overlay(*args, **kwargs):
         assert args == (7, 8, registry, binding, home, receipt, b"archive")
         events.append("drop-in")
+        if drift == "other_slot":
+            other_path = root._worker_openai_drop_in_path(root.agent_unit_name_for_mcs("c2,c9"))
+            return replace(overlay, target=other_path), regular
         return overlay, regular
 
     def unit_state(service, deadline):
@@ -2338,7 +2341,7 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
         with pytest.raises(root.RootSystemBusError, match="root_worker_unit_scope_unverified"):
             fleet_v1_boot_owner.prepare_installed_worker_start(*args, **options)
         expected_events = ["owner", "drop-in"]
-        if drift != "boot":
+        if drift in {"active_unit", "drop_in_inode"}:
             expected_events.append("manager")
         if drift == "drop_in_inode":
             expected_events.append("view")
