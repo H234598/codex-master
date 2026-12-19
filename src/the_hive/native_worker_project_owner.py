@@ -45,7 +45,8 @@ from the_hive.native_mcp_child_launcher import _stop_worker
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.worker_spawn_ledger import PrincipalRole, VerifiedPrincipalV2, WorkerPermissionReceipt
 from the_hive.worktree_lifecycle import (
-    UseLease, WorktreeLifecycleStore, _binding_from_payload, _binding_payload, _lease_from_payload, _lease_payload,
+    InitialWorkerUse, UseLease, WorktreeLifecycleStore,
+    _binding_from_payload, _binding_payload, _lease_from_payload, _lease_payload,
 )
 
 
@@ -511,6 +512,13 @@ def _worker_artifact_run_id(lease: UseLease) -> str:
     return "worker-" + sha256(lease.lease_id.encode("ascii")).hexdigest()[:32]
 
 
+def _require_same_worker_assignment(
+    runtime: "HiveRuntime", query: WorkerAssignmentQuery, approval: WorkerAssignmentAuthorization,
+) -> None:
+    if _authorize_worker_assignment(runtime, query) != approval:
+        raise WorkerProjectHandoffError("worker_assignment_changed")
+
+
 def _plan_worker_worktree(
     runtime: "HiveRuntime", scope_store: "HeadlessWriteScopeStore", request: WorkerProjectReservationQuery,
     *, broker_pid: int, broker_pidfd: int, broker_gid: int, mcs_pair: str, generation: int, now: int,
@@ -531,26 +539,33 @@ def _plan_worker_worktree(
             raise WorkerProjectHandoffError("worker_assignment_changed")
         # Validate the WorkPackage's write declarations before claiming the worktree.
         declarations = scope_store._normalize_declared_paths(approval.package.write_paths)
-        if scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id) is None:
+        attestation = scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id)
+        fresh_worktree = attestation is None
+        if attestation is None:
             with runtime.repositories.storage_access(
                 registered.repo_id, common_git_identity=registered.common_git_identity.key,
                 expected_generation=runtime.repositories.storage_generation,
             ) as access:
-                if _authorize_worker_assignment(runtime, query) != approval:
-                    raise WorkerProjectHandoffError("worker_assignment_changed")
+                _require_same_worker_assignment(runtime, query, approval)
                 _live_identity(broker_pidfd, broker_pid)
                 worktree = "worker-" + sha256(query.order.request_id.encode("ascii")).hexdigest()[:32]
-                _worktree_create_for_agent_owned(
+                result = _worktree_create_for_agent_owned(
                     approval.worker_id, worktree, None, registered=registered, access=access,
                     lifecycle=lifecycle, approved_worker=approval, scope_store=scope_store,
+                    initial_worker_use=InitialWorkerUse(
+                        query.order.request_id, approval.package.workpackage_id, broker_pid, broker_pidfd, now,
+                    ),
                 )
-        attestation = scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id)
-        if attestation is None:
-            raise WorkerProjectHandoffError("worker_project_origin_unverified")
-        lease, created = _reserve_worker_worktree(
-            runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
-        )
+                lease = result["worker_lease"]
+                attestation = result["worker_attestation"]
+                created = True
+        else:
+            lease, created = _reserve_worker_worktree(
+                runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
+            )
         try:
+            if fresh_worktree:
+                _require_same_worker_assignment(runtime, query, approval)
             scope = scope_store.bind(
                 approval.worker_id, registered.local_root, approval.package.write_paths,
                 assignment_id=lease.assignment_id, provider_generation=generation,
