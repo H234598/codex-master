@@ -163,6 +163,7 @@ from the_hive.usage_snapshot import (
 from the_hive.hive.state import HiveStateStore
 from the_hive.worktree_lifecycle import (
     G5ScopeBindingEvidence,
+    InitialWorkerUse,
     RuntimeEndEvidence,
     UseLease,
     WorktreeBinding,
@@ -25628,10 +25629,13 @@ def _worktree_create_for_agent_owned(
     lifecycle: WorktreeLifecycleStore,
     approved_worker: object | None = None,
     scope_store: HeadlessWriteScopeStore | None = None,
+    initial_worker_use: InitialWorkerUse | None = None,
 ) -> dict[str, Any]:
     _resume_headless_rollback_records()
     require_fleet_recovery_ready("worktree_create_for_agent")
     if approved_worker is None:
+        if initial_worker_use is not None:
+            raise AgentError("worker_project_origin_unverified")
         agent = canonical_agent_id(agent)
     else:
         from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentAuthorization
@@ -25642,6 +25646,13 @@ def _worktree_create_for_agent_owned(
             or type(scope_store) is not HeadlessWriteScopeStore
             or scope_store.storage_registry is not access._registry
             or base_ref is not None
+            or (
+                initial_worker_use is not None
+                and (
+                    type(initial_worker_use) is not InitialWorkerUse
+                    or initial_worker_use.assignment_id != approved_worker.package.workpackage_id
+                )
+            )
         ):
             raise AgentError("worker_project_origin_unverified")
     path = (
@@ -25893,7 +25904,13 @@ def _worktree_create_for_agent_owned(
             lifecycle_binding = WorktreeBinding.from_creation_attestation(attestation)
             lifecycle_handoff_started = True
             try:
-                lifecycle._record_created_worktree(lifecycle_binding, attestation)
+                if initial_worker_use is None:
+                    lifecycle._record_created_worktree(lifecycle_binding, attestation)
+                else:
+                    with scope_store._hold_registered_worktree(repo, resolved_target):
+                        worker_lease = lifecycle._record_created_worktree(
+                            lifecycle_binding, attestation, initial_worker_use=initial_worker_use,
+                        )
             except BaseException as error:
                 error.add_note(
                     "worktree_creation_lifecycle_commit_uncertain: retain the actual worktree "
@@ -25906,7 +25923,7 @@ def _worktree_create_for_agent_owned(
             "attestation_id": attestation.attestation_id,
             "raw_output": "not_returned",
         }
-        return {
+        result = {
             "agent": agent,
             "path": public_path or PATH_NOT_RETURNED,
             "path_state": "set" if public_path else "not_returned",
@@ -25917,6 +25934,9 @@ def _worktree_create_for_agent_owned(
             "write_scope": write_scope,
             "raw_output": "not_returned",
         }
+        if initial_worker_use is not None:
+            result.update(worker_lease=worker_lease, worker_attestation=attestation)
+        return result
     except Exception:
         if lifecycle_handoff_started:
             raise

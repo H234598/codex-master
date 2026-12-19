@@ -1349,6 +1349,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                 raise HiveStateError("lifecycle_source_thread_mismatch")
         self._revalidate_acquired_inputs(skip_native=skip_native)
 
+    @_hold_mount_observation()
     def _revalidate_acquired_inputs(self, *, skip_native=False):
         self.host._verify_bound_root_descriptor(self.lock_root)
         self.host._verify_bound_root_path()
@@ -2194,6 +2195,7 @@ class _Session:
             )
         return json.loads(encode(rows))
 
+    @_hold_mount_observation()
     def revalidate(self):
         if self.pid != os.getpid():
             raise HiveStateError("lifecycle_context_inherited")

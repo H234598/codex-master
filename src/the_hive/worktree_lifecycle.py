@@ -162,6 +162,15 @@ class RuntimeProcessIdentity:
 
 
 @dataclass(frozen=True, slots=True)
+class InitialWorkerUse:
+    session_id: str
+    assignment_id: str
+    owner_pid: int
+    owner_pidfd: int
+    now: int
+
+
+@dataclass(frozen=True, slots=True)
 class UseLease:
     lease_id: str
     binding: WorktreeBinding
@@ -3370,9 +3379,10 @@ class WorktreeLifecycleStore:
         return matches[0] if matches else None
 
     def _record_created_worktree(
-        self, binding: WorktreeBinding, attestation: object
-    ) -> None:
-        """Record only a freshly created worktree after the server verified its producer."""
+        self, binding: WorktreeBinding, attestation: object, *,
+        initial_worker_use: InitialWorkerUse | None = None,
+    ) -> UseLease | None:
+        """Record the verified creation and any initial Worker use together."""
         if type(binding) is not WorktreeBinding:
             raise WorktreeLifecycleError("worktree_binding_invalid")
         fields = (
@@ -3404,6 +3414,10 @@ class WorktreeLifecycleStore:
             or not _required_text(attestation.created_at_utc, maximum=64)
         ):
             raise WorktreeLifecycleError("worktree_origin_evidence_invalid")
+        if initial_worker_use is not None:
+            owner = self._worker_use_owner(attestation, initial_worker_use)
+            if binding != WorktreeBinding.from_creation_attestation(attestation):
+                raise WorktreeLifecycleError("worker_project_origin_unverified")
         _validate_live_binding(binding)
         origin = {
             "attestation_id": attestation.attestation_id,
@@ -3422,9 +3436,28 @@ class WorktreeLifecycleStore:
             key = _binding_key(binding)
             if key in document["worktrees"]:
                 raise WorktreeLifecycleError("worktree_origin_already_recorded")
-            document["worktrees"][key] = _empty_tree(binding, origin)
-            document["revision"] += 1
+            tree = _empty_tree(binding, origin)
+            document["worktrees"][key] = tree
+            if initial_worker_use is None:
+                document["revision"] += 1
+                lease = None
+            else:
+                _assert_no_ram_reference(document, key)
+                if any(
+                    (use["principal_id"], use["session_id"], use["assignment_id"])
+                    == (attestation.agent_id, initial_worker_use.session_id, initial_worker_use.assignment_id)
+                    for registered in document["worktrees"].values()
+                    for use in registered["active_uses"]
+                ):
+                    raise WorktreeLifecycleError("use_assignment_ambiguous")
+                self._require_worker_owner_process(owner, initial_worker_use.owner_pidfd)
+                lease = self._new_use(
+                    document, tree, binding, principal_id=attestation.agent_id,
+                    session_id=initial_worker_use.session_id, assignment_id=initial_worker_use.assignment_id,
+                    owner_process=owner, now=initial_worker_use.now,
+                )
             self._write_locked(document)
+            return lease
 
     def begin_use(
         self,
@@ -3445,27 +3478,38 @@ class WorktreeLifecycleStore:
         owner_pid: int, owner_pidfd: int, now: int,
     ) -> UseLease:
         """Reserve the registered worktree for an authenticated live broker."""
-        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
-        from the_hive.headless_write_scope import ScopeAttestation
-
-        if (
-            type(attestation) is not ScopeAttestation
-            or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(attestation.agent_id)
-            or attestation.lifecycle not in {"available", "bound"}
-            or (attestation.lifecycle == "bound" and attestation.assignment_id != assignment_id)
-        ):
-            raise WorktreeLifecycleError("worker_project_origin_unverified")
-        observed = _read_process_stat(owner_pid) if type(owner_pid) is int and owner_pid > 0 else None
-        if observed is None:
-            raise WorktreeLifecycleError("worker_project_owner_unverified")
-        owner = ProcessIdentity(owner_pid, observed[1], _boot_id())
-        self._require_worker_owner_process(owner, owner_pidfd)
+        owner = self._worker_use_owner(
+            attestation, InitialWorkerUse(session_id, assignment_id, owner_pid, owner_pidfd, now),
+        )
         return self._begin_use(
             WorktreeBinding.from_creation_attestation(attestation),
             principal_id=attestation.agent_id, session_id=session_id,
             assignment_id=assignment_id, now=now, owner_process=owner,
             worker_origin=attestation, worker_owner_pidfd=owner_pidfd,
         )
+
+    def _worker_use_owner(self, attestation: object, request: InitialWorkerUse) -> ProcessIdentity:
+        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+        from the_hive.headless_write_scope import ScopeAttestation
+
+        if (
+            type(request) is not InitialWorkerUse
+            or type(attestation) is not ScopeAttestation
+            or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(attestation.agent_id)
+            or attestation.lifecycle not in {"available", "bound"}
+            or (attestation.lifecycle == "bound" and attestation.assignment_id != request.assignment_id)
+        ):
+            raise WorktreeLifecycleError("worker_project_origin_unverified")
+        _require_text(request.session_id, code="use_identity_invalid")
+        _require_text(request.assignment_id, code="use_identity_invalid")
+        _require_integer(request.now, code="lifecycle_time_invalid")
+        pid = request.owner_pid
+        observed = _read_process_stat(pid) if type(pid) is int and pid > 0 else None
+        if observed is None:
+            raise WorktreeLifecycleError("worker_project_owner_unverified")
+        owner = ProcessIdentity(pid, observed[1], _boot_id())
+        self._require_worker_owner_process(owner, request.owner_pidfd)
+        return owner
 
     def _begin_use(
         self, binding: WorktreeBinding, *, principal_id: str, session_id: str,
@@ -3511,25 +3555,29 @@ class WorktreeLifecycleStore:
                     raise WorktreeLifecycleError("worker_project_use_busy")
             elif any(_DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(row["principal_id"]) for row in tree["active_uses"]):
                 raise WorktreeLifecycleError("worker_project_use_busy")
-            tree["revision"] += 1
-            tree["fence"] += 1
-            document["revision"] += 1
-            lease = UseLease(
-                lease_id=secrets.token_urlsafe(24),
-                binding=binding,
-                principal_id=principal_id,
-                session_id=session_id,
-                assignment_id=assignment_id,
-                revision=tree["revision"],
-                fence=tree["fence"],
-                owner_process=owner_process,
-                runtime_process=None,
-                runtime_scope=None,
-                started_at=now,
+            lease = self._new_use(
+                document, tree, binding, principal_id=principal_id, session_id=session_id,
+                assignment_id=assignment_id, owner_process=owner_process, now=now,
             )
-            tree["active_uses"].append(_lease_payload(lease))
             self._write_locked(document)
             return lease
+
+    @staticmethod
+    def _new_use(
+        document, tree, binding: WorktreeBinding, *, principal_id: str, session_id: str,
+        assignment_id: str, owner_process: ProcessIdentity, now: int,
+    ) -> UseLease:
+        tree["revision"] += 1
+        tree["fence"] += 1
+        document["revision"] += 1
+        lease = UseLease(
+            lease_id=secrets.token_urlsafe(24), binding=binding, principal_id=principal_id,
+            session_id=session_id, assignment_id=assignment_id, revision=tree["revision"],
+            fence=tree["fence"], owner_process=owner_process, runtime_process=None,
+            runtime_scope=None, started_at=now,
+        )
+        tree["active_uses"].append(_lease_payload(lease))
+        return lease
 
     @contextmanager
     def lease_worker_source(self, lease: UseLease, *, owner_pidfd: int | None = None) -> Iterator[int]:

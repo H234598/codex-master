@@ -305,7 +305,12 @@ def test_native_worker_plan_creates_one_worktree_for_the_approved_order(worker_p
     created = []
 
     def create_with_test_labels(*args, **kwargs):
+        before = fixture.store.snapshot().revision
         result = create(*args, **kwargs)
+        snapshot = fixture.store.snapshot()
+        assert snapshot.revision == before + 1
+        assert result["worker_lease"] in snapshot.active_uses
+        assert result["worker_lease"].assignment_id == package.workpackage_id
         path = store.available_worktree(worker).worktree_path
         for node in (path, *path.iterdir()):
             os.setxattr(node, permissions._LABEL, b"old-label\0")
