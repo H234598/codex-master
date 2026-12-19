@@ -1407,6 +1407,7 @@ class _WorkerProjectPlanOrder:
     revision: int
     fence: int
     cancel: bool = False
+    deadline_ns: int | None = None
 
     def encode(self) -> bytes:
         document = {
@@ -1417,6 +1418,8 @@ class _WorkerProjectPlanOrder:
         }
         if self.cancel:
             document["cancel"] = self.cancel
+        if self.deadline_ns is not None:
+            document["deadline_ns"] = self.deadline_ns
         return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -1428,9 +1431,16 @@ class _WorkerProjectPlanOrder:
                 decode_control_release_v2(release, json.loads(release)["payload_version"]),
                 WorkerProjectReservationQuery.decode(data["query"].encode("utf-8")),
                 data["revision"], data["fence"], data.get("cancel", False),
+                data.get("deadline_ns"),
             )
             if (
                 any(type(counter) is not int or not 1 <= counter < 2**63 for counter in (order.revision, order.fence))
+                or (
+                    order.deadline_ns is not None and (
+                        order.cancel or type(order.deadline_ns) is not int
+                        or not 1 <= order.deadline_ns < 2**63
+                    )
+                )
                 or type(order.cancel) is not bool or order.encode() != raw
             ):
                 raise ValueError
@@ -1446,6 +1456,8 @@ def plan_worker_project_once(
 ) -> bytes:
     """Plan an allocated order or withdraw its project after confirmed pre-start rollback."""
     order = _WorkerProjectPlanOrder.decode(raw)
+    if order.deadline_ns is not None:
+        deadline_ns = min(deadline_ns, order.deadline_ns)
     query = order.query
     request = query.assignment.order
     with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:

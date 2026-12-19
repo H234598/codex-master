@@ -169,27 +169,52 @@ class NativeMcpServiceTests(unittest.TestCase):
     def test_managed_worker_owner_serves_home_operations_on_its_existing_socket(self):
         import socket
         from contextlib import nullcontext
+        from dataclasses import replace
         from itertools import product
         from struct import pack
+        from time import monotonic_ns
         from types import SimpleNamespace
         from unittest.mock import patch
 
         from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
         from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff as wire, native_mcp_service
-        from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
+        from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError, _REGULAR_REQUEST_BUDGET_NS
+        from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentQuery, WorkerProjectReservationQuery
+        from the_hive.fleet_worker_order_ingress import WORKER_ORDER_BUDGET_NS
+        from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+        from test_fleet_control_release_v2 import SPEC
 
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
-        for operation, with_descriptor in product(
-            (
-                wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME,
-                wire.WORKER_AUTHORIZATION_FRAME, wire.WORKER_PLAN_PROJECT_FRAME, wire.WORKER_BIND_PROJECT_FRAME,
-                wire.WORKER_RETURN_PROJECT_FRAME,
-            ),
-            (False, True),
-        ):
+        received_at = monotonic_ns()
+        regular_deadline = received_at + _REGULAR_REQUEST_BUDGET_NS
+        requested_deadline = received_at + 700 * 10**9
+        maximum_deadline = received_at + WORKER_ORDER_BUDGET_NS
+        query = WorkerProjectReservationQuery(
+            WorkerAssignmentQuery(
+                TeamleadWorkerOrder("plan-request", "codex-master", "work-package", 1),
+                "tl-" + "7" * 32, "queen-codex-master",
+            ), "sha256:" + "a" * 64, "sha256:" + "b" * 64, "dw-" + "8" * 32,
+        )
+        order = fleet_v1_boot_owner._WorkerProjectPlanOrder(SPEC, query, 1, 1)
+        ordinary = (
+            wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME,
+            wire.WORKER_AUTHORIZATION_FRAME, wire.WORKER_BIND_PROJECT_FRAME, wire.WORKER_RETURN_PROJECT_FRAME,
+        )
+        requests = [(frame, b"order", regular_deadline) for frame in ordinary] + [
+            (wire.WORKER_PLAN_PROJECT_FRAME, candidate.encode(), deadline)
+            for candidate, deadline in (
+                (order, regular_deadline),
+                (replace(order, cancel=True), regular_deadline),
+                (replace(order, deadline_ns=requested_deadline), requested_deadline),
+                (replace(order, deadline_ns=maximum_deadline + 1), maximum_deadline),
+            )
+        ]
+        for (operation, payload, expected_deadline), with_descriptor in product(requests, (False, True)):
             sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with (
                 sender, receiver,
+                patch.object(native_mcp_service, "monotonic_ns", return_value=received_at),
+                patch.object(wire, "send_worker_authorization", wraps=wire.send_worker_authorization) as send,
                 patch.object(wire, "worker_project_socket_policy_loaded", return_value=True),
                 patch.object(wire, "_require_worker_project_broker", side_effect=lambda _, options: options.peer_credentials()),
                 patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
@@ -198,7 +223,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_v1_boot_owner, "cleanup_worker_home_once", return_value=b"discarded") as cleanup,
                 patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as project,
                 patch.object(fleet_v1_boot_owner, "plan_worker_project_once",
-                             side_effect=lambda order, *, plan, **_: plan(order, (42, 3, "c1,c9"))),
+                             side_effect=lambda order, *, plan, **_: plan(order, (42, 3, "c1,c9"))) as plan_once,
                 patch.object(fleet_v1_boot_owner, "bind_worker_project_once",
                              side_effect=lambda order, *, bind, **_: bind(order, 21, 22, 23)),
                 patch.object(fleet_v1_boot_owner, "return_worker_project_once",
@@ -218,7 +243,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                 handler = native_mcp_service._managed_worker_project_owner(
                     Path("/approved-image"), account, manifest_digest="sha256:" + "a" * 64,
                 )
-                frame = operation + b"order"
+                frame = operation + payload
                 if with_descriptor:
                     sender.sendmsg([frame], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", sender.fileno()))])
                     with self.assertRaises(GatewaySocketError):
@@ -254,7 +279,10 @@ class NativeMcpServiceTests(unittest.TestCase):
                     elif operation == wire.WORKER_PLAN_PROJECT_FRAME:
                         self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(8))
                         self.assertEqual(sender.recv(32), b"reserved")
-                        self.assertEqual(reserve.call_args.args[:2], (b"order", os.getpid()))
+                        self.assertEqual(reserve.call_args.args[:2], (payload, os.getpid()))
+                        self.assertEqual(reserve.call_args.args[3], expected_deadline)
+                        self.assertEqual(plan_once.call_args.kwargs["deadline_ns"], expected_deadline)
+                        self.assertEqual(send.call_args.kwargs["deadline_ns"], expected_deadline)
                         self.assertEqual(reserve.call_args.kwargs["uid"], account.pw_uid)
                         self.assertEqual(reserve.call_args.kwargs["image"], Path("/host-image"))
                         self.assertEqual(reserve.call_args.kwargs["projection"], (42, 3, "c1,c9"))
