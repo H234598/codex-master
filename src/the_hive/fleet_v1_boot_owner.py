@@ -1409,6 +1409,11 @@ class _WorkerProjectPlanOrder:
     cancel: bool = False
     deadline_ns: int | None = None
 
+    def bounded_deadline(self, default_ns: int, maximum_ns: int) -> int:
+        if self.deadline_ns is None:
+            return default_ns
+        return min(self.deadline_ns, maximum_ns)
+
     def encode(self) -> bytes:
         document = {
             "release": encode_control_release_v2(self.release).decode("utf-8"),
@@ -1456,8 +1461,7 @@ def plan_worker_project_once(
 ) -> bytes:
     """Plan an allocated order or withdraw its project after confirmed pre-start rollback."""
     order = _WorkerProjectPlanOrder.decode(raw)
-    if order.deadline_ns is not None:
-        deadline_ns = min(deadline_ns, order.deadline_ns)
+    deadline_ns = order.bounded_deadline(deadline_ns, deadline_ns)
     query = order.query
     request = query.assignment.order
     with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:

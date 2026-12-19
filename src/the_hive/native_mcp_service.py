@@ -298,9 +298,9 @@ def _managed_worker_project_owner(
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return
             elif operation == WORKER_PLAN_PROJECT_FRAME:
-                project_deadline = _WorkerProjectPlanOrder.decode(order).deadline_ns
-                if project_deadline is not None:
-                    deadline = min(project_deadline, received_at + WORKER_ORDER_BUDGET_NS)
+                deadline = _WorkerProjectPlanOrder.decode(order).bounded_deadline(
+                    deadline, received_at + WORKER_ORDER_BUDGET_NS,
+                )
 
                 def plan(query: bytes, projection: tuple[int, int, str]) -> bytes:
                     with host_operator() as operator:
