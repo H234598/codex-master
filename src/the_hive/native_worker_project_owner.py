@@ -533,6 +533,7 @@ def _plan_worker_worktree(
         # Validate the WorkPackage's write declarations before claiming the worktree.
         declarations = scope_store._normalize_declared_paths(approval.package.write_paths)
         attestation = scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id)
+        fresh_worktree = attestation is None
         if attestation is None:
             with runtime.repositories.storage_access(
                 registered.repo_id, common_git_identity=registered.common_git_identity.key,
@@ -557,6 +558,8 @@ def _plan_worker_worktree(
                 runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
             )
         try:
+            if fresh_worktree and _authorize_worker_assignment(runtime, query) != approval:
+                raise WorkerProjectHandoffError("worker_assignment_changed")
             scope = scope_store.bind(
                 approval.worker_id, registered.local_root, approval.package.write_paths,
                 assignment_id=lease.assignment_id, provider_generation=generation,
