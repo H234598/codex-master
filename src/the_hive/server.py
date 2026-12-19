@@ -46226,9 +46226,12 @@ def _queen_pool_route(
         _, profile_id = min(choices)
 
     routes = [route for route in evidence.pool_authorities if route.account_id == profile_id]
-    quota = current_account_quota(evidence, account_id=profile_id, now=now)
-    if quota is None or len(routes) != 1:
+    if len(routes) != 1:
         raise AgentError("queen_starter_profile_selection_required")
+    if current_account_quota(evidence, account_id=profile_id, now=now) is None:
+        from the_hive.queen_runtime import QUEEN_PROFILE_QUOTA_UNAVAILABLE
+
+        raise AgentError(QUEEN_PROFILE_QUOTA_UNAVAILABLE)
     if not eligible(routes[0]):
         raise AgentError("queen_starter_profile_scope_denied")
     return routes[0]

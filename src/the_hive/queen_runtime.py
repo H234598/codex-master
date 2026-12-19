@@ -35,6 +35,7 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 
 DEFAULT_QUEEN_HOME_ROOT = Path("/home/teladi/.codex-agents/Queens")
 DEFAULT_STATE_ROOT = Path.home() / ".local/state/codex-master-mcp"
+QUEEN_PROFILE_QUOTA_UNAVAILABLE = "queen_starter_profile_quota_unavailable"
 _IDENTIFIER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 _HOME_RE = re.compile(r"^Queen([1-9][0-9]{0,8})$")
 _PRIVATE_JSON_LIMIT_BYTES = 4 * 1024 * 1024
