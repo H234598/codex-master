@@ -430,7 +430,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     "mcp_servers.the_hive_worker_order": {
                         "command": "/usr/libexec/the-hive-agent-launcher",
                         "args": ["worker-order-mcp"],
-                        "tool_timeout_sec": 550,
+                        "tool_timeout_sec": 910,
                         "tools": {"submit_worker_order": {"approval_mode": "approve"}},
                     },
                 }

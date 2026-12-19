@@ -267,7 +267,6 @@ from the_hive.runtime_account_allocator import (
     RuntimeAccountAllocator, ValidatedAllocationTicket,
 )
 from the_hive.worker_spawn_ledger import (
-    TEAMLEAD_WORKER_ORDER_MAX_BYTES,
     LeaseBindingConsumerInputV1,
     LedgerRevision,
     PrincipalRole,
@@ -306,7 +305,14 @@ from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
 )
 from the_hive.fleet_worker_order_ingress import (
-    WORKER_ORDER_REQUEST_ID, WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
+    WORKER_ORDER_BUDGET_NS,
+    WORKER_ORDER_PACKET_MAX_BYTES,
+    WORKER_ORDER_REPLY_RESERVE_SECONDS,
+    WORKER_ORDER_REQUEST_ID,
+    WORKER_ORDER_SOCKET,
+    WORKER_ORDER_SOCKET_CONTEXT,
+    read_worker_order_request,
+    send_worker_order_result,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
 from the_hive.runtime_process import WorkerServiceScopeIdentity
@@ -4147,6 +4153,7 @@ class _AcceptedWorkerOrder:
     peer: GatewaySocketPeer
     pidfd: int
     owner: _RootManagedPoolSessions
+    deadline_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -4224,15 +4231,20 @@ class _RootManagedPoolSessions:
                     teamlead_id = self._identify_worker_order_teamlead(peer, pidfd)
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
                 payload = _receive_gateway_peer_packet(
-                    connection, peer, pidfd, deadline_ns, limit=TEAMLEAD_WORKER_ORDER_MAX_BYTES,
+                    connection, peer, pidfd, deadline_ns,
+                    limit=WORKER_ORDER_PACKET_MAX_BYTES,
                 )
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
-                order = TeamleadWorkerOrder.decode(payload)
+                order, request_deadline = read_worker_order_request(
+                    payload, now_ns=monotonic_ns(), maximum_deadline_ns=deadline_ns,
+                )
                 if WORKER_ORDER_REQUEST_ID.fullmatch(order.request_id) is None:
                     _fail("root_worker_requester_unverified")
             except (OSError, ValueError) as exc:
                 raise RootSystemBusError("root_worker_requester_unverified") from exc
-            yield _AcceptedWorkerOrder(order, teamlead_id, peer, pidfd, self)
+            yield _AcceptedWorkerOrder(
+                order, teamlead_id, peer, pidfd, self, request_deadline,
+            )
 
     def _identify_worker_order_teamlead(self, peer: GatewaySocketPeer, pidfd: int) -> str:
         """Find the adopted Teamleiterin from kernel identity before reading the order."""
@@ -7203,7 +7215,7 @@ class HomeBrokerControlService(dbus.service.Object):
     @contextmanager
     def lease_worker_order_ingress(
         self, runtime_fd: int, broker_group: int, sessions: _RootManagedPoolSessions,
-        dispatch: Callable[[_AcceptedWorkerOrder, int], dict[str, str]],
+        dispatch: Callable[[_AcceptedWorkerOrder, int, ExitStack], dict[str, str]],
     ) -> Iterator[None]:
         """Serve orders alongside the regular control loop using the existing broker process."""
         from the_hive.native_mcp_service import _root_service_listener
@@ -7220,15 +7232,35 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("root_worker_requester_unverified")
         cancelled = Event()
         pending: Future | None = None
+        reply_reserve_ns = WORKER_ORDER_REPLY_RESERVE_SECONDS * 10**9
 
         def handle(connection: socket.socket, deadline: int) -> None:
             with connection:
                 try:
-                    with sessions.lease_worker_order(connection, None, deadline_ns=deadline) as request:
+                    accepted = sessions.lease_worker_order(
+                        connection, None, deadline_ns=deadline,
+                    )
+                    with (
+                        accepted as request,
+                        ExitStack() as project_rollback,
+                    ):
                         if cancelled.is_set():
                             return
-                        outcome = dispatch(request, deadline)
-                        send_worker_order_result(connection, request.pidfd, outcome["status"], deadline_ns=deadline)
+                        reply_deadline = request.deadline_ns
+                        if reply_deadline is None:
+                            raise RootSystemBusError("root_worker_requester_unverified")
+                        start_deadline = reply_deadline - reply_reserve_ns
+                        if start_deadline <= monotonic_ns():
+                            send_worker_order_result(
+                                connection, request.pidfd, "not_started",
+                                deadline_ns=reply_deadline,
+                            )
+                            return
+                        outcome = dispatch(request, start_deadline, project_rollback)
+                        send_worker_order_result(
+                            connection, request.pidfd, outcome["status"],
+                            deadline_ns=reply_deadline,
+                        )
                 except Exception as error:
                     _report_control2_failure(error)
 
@@ -7247,7 +7279,8 @@ class HomeBrokerControlService(dbus.service.Object):
                 connection.close()
                 return True
             connection.setblocking(False)
-            pending = worker.submit(handle, connection, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+            deadline = monotonic_ns() + WORKER_ORDER_BUDGET_NS
+            pending = worker.submit(handle, connection, deadline)
             return True
 
         with (
@@ -9632,6 +9665,8 @@ def _serve_installed_regular_v1(
     from the_hive.fleet_v1_boot_owner import _CommittedWorkerHome, remote_worker_home_port
     deadline = monotonic_ns() + _REQUEST_BUDGET_NS
     release = service._release
+    if not isinstance(release, ControlReleaseSpecV2):
+        raise RootSystemBusError("control2_regular_preparation_invalid")
     boot = _control2_boot_id()
     manifest_sha256 = sha256(encode_control_release_v2(release)).hexdigest()
     if (preparation.boot_id, preparation.release_sha256) != (boot, manifest_sha256):
@@ -9777,7 +9812,11 @@ def _serve_installed_regular_v1(
             closing(_RootManagedPoolSessions(service._host)) as sessions,
             ExitStack() as ingress,
         ):
-            def dispatch_worker(request: _AcceptedWorkerOrder, expires: int) -> dict[str, str]:
+            def dispatch_worker(
+                request: _AcceptedWorkerOrder,
+                expires: int,
+                project_rollback: ExitStack,
+            ) -> dict[str, str]:
                 with registry._lease_current_snapshot() as snapshot:
                     profiles = registered_worker_account_profiles(snapshot)
                 approval = sessions.read_worker_assignment(
@@ -9898,17 +9937,18 @@ def _serve_installed_regular_v1(
                     session.collect_worker = collect_worker
                     return session
 
-                with ExitStack() as project_rollback:
-                    outcome = provider.start_worker(
-                        accepted_order=request, deadline_ns=expires,
-                        projection=_DynamicWorkerProjectionPortV1(project),
-                        home=partial(remote_worker_home_port, provider=provider, release=release,
-                                     require_current_slot=require_slot, deadline_ns=expires),
-                        prepare=prepare, launch=launch,
-                    )
-                    if outcome["status"] == "started":
-                        project_rollback.pop_all()
-                    return outcome
+                outcome = provider.start_worker(
+                    accepted_order=request, deadline_ns=expires,
+                    projection=_DynamicWorkerProjectionPortV1(project),
+                    home=partial(
+                        remote_worker_home_port, provider=provider, release=release,
+                        require_current_slot=require_slot, deadline_ns=expires,
+                    ),
+                    prepare=prepare, launch=launch,
+                )
+                if outcome["status"] == "started":
+                    project_rollback.pop_all()
+                return outcome
 
             if _WORKER_OPENAI_RELAY_PATHS <= pins.keys():
                 ingress.enter_context(service.lease_worker_order_ingress(runtime_fd, broker_group, sessions, dispatch_worker))

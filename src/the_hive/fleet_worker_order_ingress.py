@@ -7,9 +7,12 @@ import re
 import select
 import socket
 import sys
+from struct import Struct
 from time import monotonic_ns
 
-from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _REGULAR_REQUEST_BUDGET_NS, _require_live, _send, _wait
+from the_hive.dynamic_teamlead_gateway_socket import (
+    _CREDENTIALS, _REGULAR_REQUEST_BUDGET_NS, _require_live, _send, _wait,
+)
 from the_hive.fleet_home_broker_protocol import _mcs
 from the_hive.mcp_runtime_surface import (
     MCPFrameError, _error, _initialize, _result, _unknown_method, _valid_id,
@@ -22,6 +25,13 @@ from the_hive.worker_spawn_ledger import TEAMLEAD_WORKER_ORDER_MAX_BYTES, SpawnD
 
 WORKER_ORDER_SOCKET = Path("/run/the-hive-home-broker/worker-order.sock")
 WORKER_ORDER_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+# Worker orders include the durable project reservation and the native launch.
+WORKER_ORDER_TIMEOUT_SECONDS = 900
+WORKER_ORDER_REPLY_RESERVE_SECONDS = 10
+WORKER_ORDER_BUDGET_NS = WORKER_ORDER_TIMEOUT_SECONDS * 10**9
+_DEADLINE_MARKER = b"W1"
+_DEADLINE_HEADER = Struct("!2sQ")
+WORKER_ORDER_PACKET_MAX_BYTES = _DEADLINE_HEADER.size + TEAMLEAD_WORKER_ORDER_MAX_BYTES
 _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
 _BROKER_SOCKET_CONTEXTS = frozenset(
     {_BROKER_CONTEXT, _BROKER_CONTEXT + b"-s0:c0.c1023"}
@@ -81,14 +91,31 @@ def _require_worker_order_broker(connection: socket.socket) -> None:
         raise ValueError("Worker order broker unverified")
 
 
+def read_worker_order_request(
+    payload: bytes, *, now_ns: int, maximum_deadline_ns: int,
+) -> tuple[TeamleadWorkerOrder, int]:
+    if payload.startswith(_DEADLINE_MARKER):
+        if len(payload) <= _DEADLINE_HEADER.size:
+            raise ValueError("Worker order deadline missing")
+        _, requested = _DEADLINE_HEADER.unpack_from(payload)
+        deadline = min(requested, maximum_deadline_ns)
+        payload = payload[_DEADLINE_HEADER.size:]
+    else:
+        # Older Teamleiterin processes still use the original order-only packet.
+        deadline = min(now_ns + _REGULAR_REQUEST_BUDGET_NS, maximum_deadline_ns)
+    if deadline <= now_ns:
+        raise ValueError("Worker order deadline expired")
+    return TeamleadWorkerOrder.decode(payload), deadline
+
+
 def submit_worker_order(order: TeamleadWorkerOrder, *, deadline_ns: int) -> str:
     """Return a confirmed result, or raise if the original submission cannot be confirmed."""
     if type(order) is not TeamleadWorkerOrder or WORKER_ORDER_REQUEST_ID.fullmatch(order.request_id) is None:
         raise SpawnDenied("invalid Worker order")
-    payload = order.encode()
     remaining = deadline_ns - monotonic_ns()
     if remaining <= 0:
         raise TimeoutError("Worker order deadline expired")
+    payload = _DEADLINE_HEADER.pack(_DEADLINE_MARKER, deadline_ns) + order.encode()
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
         connection.settimeout(remaining / 1e9)
         if os.getxattr(WORKER_ORDER_SOCKET, "security.selinux", follow_symlinks=False).rstrip(b"\0") != WORKER_ORDER_SOCKET_CONTEXT:
@@ -113,7 +140,9 @@ def worker_order_cli(arguments: list[str]) -> int:
         return 64
     try:
         order = TeamleadWorkerOrder(request, repo, package, int(version))
-        result = submit_worker_order(order, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+        result = submit_worker_order(
+            order, deadline_ns=monotonic_ns() + WORKER_ORDER_BUDGET_NS,
+        )
     except SpawnDenied:
         sys.stderr.write("Invalid Worker order.\n")
         return 64
@@ -130,7 +159,9 @@ def _call_worker_order(params: object) -> dict[str, object]:
     try:
         encoded = json.dumps(params["arguments"], separators=(",", ":"), ensure_ascii=False).encode()
         order = TeamleadWorkerOrder.decode(encoded)
-        status = submit_worker_order(order, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+        status = submit_worker_order(
+            order, deadline_ns=monotonic_ns() + WORKER_ORDER_BUDGET_NS,
+        )
     except (KeyError, SpawnDenied, UnicodeError, RecursionError):
         status = "invalid_worker_order"
     except (NativeBindingError, OSError, ValueError):
