@@ -512,6 +512,13 @@ def _worker_artifact_run_id(lease: UseLease) -> str:
     return "worker-" + sha256(lease.lease_id.encode("ascii")).hexdigest()[:32]
 
 
+def _require_same_worker_assignment(
+    runtime: "HiveRuntime", query: WorkerAssignmentQuery, approval: WorkerAssignmentAuthorization,
+) -> None:
+    if _authorize_worker_assignment(runtime, query) != approval:
+        raise WorkerProjectHandoffError("worker_assignment_changed")
+
+
 def _plan_worker_worktree(
     runtime: "HiveRuntime", scope_store: "HeadlessWriteScopeStore", request: WorkerProjectReservationQuery,
     *, broker_pid: int, broker_pidfd: int, broker_gid: int, mcs_pair: str, generation: int, now: int,
@@ -539,8 +546,7 @@ def _plan_worker_worktree(
                 registered.repo_id, common_git_identity=registered.common_git_identity.key,
                 expected_generation=runtime.repositories.storage_generation,
             ) as access:
-                if _authorize_worker_assignment(runtime, query) != approval:
-                    raise WorkerProjectHandoffError("worker_assignment_changed")
+                _require_same_worker_assignment(runtime, query, approval)
                 _live_identity(broker_pidfd, broker_pid)
                 worktree = "worker-" + sha256(query.order.request_id.encode("ascii")).hexdigest()[:32]
                 result = _worktree_create_for_agent_owned(
@@ -558,8 +564,8 @@ def _plan_worker_worktree(
                 runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
             )
         try:
-            if fresh_worktree and _authorize_worker_assignment(runtime, query) != approval:
-                raise WorkerProjectHandoffError("worker_assignment_changed")
+            if fresh_worktree:
+                _require_same_worker_assignment(runtime, query, approval)
             scope = scope_store.bind(
                 approval.worker_id, registered.local_root, approval.package.write_paths,
                 assignment_id=lease.assignment_id, provider_generation=generation,
