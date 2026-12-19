@@ -178,7 +178,7 @@ def _legacy_directory_view(
 
 @contextmanager
 def _lease_legacy_source(
-    root: int, pin: LegacyFleetSourcePin
+    root: int, pin: LegacyFleetSourcePin, *, shared_admission: bool = False,
 ) -> Iterator[tuple[Callable[[], FleetSnapshot], int]]:
     """Keep the V1 writers and spawn admission stopped through selection."""
     if (
@@ -224,7 +224,12 @@ def _lease_legacy_source(
                 fd = descriptors.enter_context(_open_at(directory, name, flags))
                 _legacy_source_metadata(os.fstat(fd), pin, identity)
                 if name != "registry.json":
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    mode = (
+                        fcntl.LOCK_SH
+                        if name == _SPAWN_ADMISSION_LOCK and shared_admission
+                        else fcntl.LOCK_EX
+                    )
+                    fcntl.flock(fd, mode | fcntl.LOCK_NB)
                 opened[name] = fd
         except OSError:
             raise _InstallStageError(_LEGACY_SOURCE_ERROR) from None

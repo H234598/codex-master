@@ -194,7 +194,10 @@ def test_v1_regular_preparation_adopts_only_the_recorded_same_account_access(
         monkeypatch.setattr(boot_owner, "_read_receipt", lambda *_a, **_kw: {"scope": {"authority": authority}})
         monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", require_stage)
         monkeypatch.setattr(boot_owner, "_require_protected_v1_stage", require_protected)
-        monkeypatch.setattr(boot_owner, "_lease_legacy_source", lambda *_: nullcontext((lambda: None, 1)))
+        monkeypatch.setattr(
+            boot_owner, "_lease_legacy_source",
+            lambda *args, **kwargs: nullcontext((lambda: None, 1)),
+        )
         supplied = original.copy()
         selection = boot_owner._require_installed_v1_selection(
             descriptor, "release", "boot", "registry", supplied,

@@ -598,7 +598,9 @@ def _lock_legacy_admission(fd: int, expected: tuple[int, int, int, int]) -> None
             or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
         ):
             raise SeqpacketAgentStartError("legacy admission descriptor is invalid")
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # Legacy starts take this lock exclusively. The Native project owner
+        # can read the pinned legacy source while the broker holds admission.
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         raise SeqpacketAgentStartError("legacy admission lock is unavailable") from None
 

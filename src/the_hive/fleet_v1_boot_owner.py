@@ -151,7 +151,10 @@ def _require_installed_v1_selection(
     *,
     publish: bool = False,
     accept_renewed_access: bool = False,
+    shared_admission: bool = False,
 ):
+    if publish and shared_admission:
+        root._fail("control2_boot_activation_selection_mismatch")
     owner = (0, 0)
     with ExitStack() as locked:
         try:
@@ -183,7 +186,7 @@ def _require_installed_v1_selection(
                 install, receipts, owner, release, boot, registry_sha256, selected_stage
             )
             read_legacy_source, admission_fd = locked.enter_context(
-                _lease_legacy_source(pid1_root, legacy)
+                _lease_legacy_source(pid1_root, legacy, shared_admission=shared_admission)
             )
             _require_protected_v1_stage(pid1_root, owner, selected_stage)
             if selected_stage is not stage:
@@ -1175,14 +1178,15 @@ def _lease_installed_worker_project_authority(
         identity = root.BrokerIdentity(**inputs["identity"])
         if scope.principal_id != identity.agent_id:
             root._fail("root_worker_unit_scope_unverified")
-        profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
+        profile = ProfileCredentialBinding("GPT1", inputs["credential_binding_id"])
         auth = _StagedV1CanaryAuth(
-            ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id),
+            profile,
             root.DirectoryIdentity(**inputs["home"]), identity.mcs_pair,
             inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
         )
         verify_legacy_source, legacy, _, selected_sha = held.enter_context(_require_installed_v1_selection(
             pid1_root, release_sha, boot, scope.registry_sha256, _v1_stage_scope(auth, profile, identity.mcs_pair),
+            shared_admission=True,
         ))
         if legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner:
             root._fail("root_worker_unit_scope_unverified")
