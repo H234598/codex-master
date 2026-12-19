@@ -145,6 +145,7 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
             text = request["params"]["input"][0]["text"]
             if teamlead:
                 assert text.startswith("Übernimm dieses zugewiesene WorkPackage.")
+                assert "mcp__the_hive_worker_order.submit_worker_order" in text
                 assert text.endswith(order.encode().decode())
             else:
                 assert text == task

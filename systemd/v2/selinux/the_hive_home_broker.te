@@ -25,7 +25,7 @@ require {
     attribute exec_type;
     attribute mcs_constrained_type;
     role system_r;
-    class process { getattr setfscreate setsockcreate transition };
+    class process { getattr setfscreate setpgid setsockcreate transition };
     class process2 nnp_transition;
     class file { append create entrypoint execute execute_no_trans getattr ioctl lock map open read relabelfrom relabelto rename setattr unlink write };
     class dir { add_name create getattr ioctl mounton open read remove_name rename rmdir search setattr write };
@@ -275,6 +275,8 @@ allow the_hive_v1_openai_relay_t kernel_t:unix_dgram_socket sendto;
 allow the_hive_agent_t bin_t:file { execute map };
 # A managed Teamleiterin can invoke the same verified launcher to submit an order.
 allow the_hive_agent_t the_hive_agent_exec_t:file { execute execute_no_trans getattr map open read };
+# Codex starts the Worker-order MCP child in its own process group.
+allow the_hive_agent_t self:process setpgid;
 # The bound Codex ELF runs by descriptor in the same agent domain.
 allow the_hive_agent_t the_hive_v1_codex_exec_t:file { execute execute_no_trans getattr map open read };
 allow the_hive_agent_t the_hive_home_broker_package_t:dir { getattr open read search };

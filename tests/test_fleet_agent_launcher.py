@@ -769,6 +769,11 @@ def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
             f'model_reasoning_effort="{reasoning}"',
             "-c",
             'cli_auth_credentials_store="file"',
+            "-c",
+            'features.code_mode={enabled=false,'
+            'direct_only_tool_namespaces=["functions","mcp__the_hive_worker_order"]}',
+            "-c",
+            "features.code_mode_only=false",
             "app-server",
             "--listen",
             "stdio://",

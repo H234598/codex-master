@@ -645,6 +645,7 @@ def _prepare_agent_start_launch(
                 selection = validate_agent_start_codex_selection(
                     envelope.codex_selection, principal_id=envelope.principal.agent_id,
                 )
+                # The confined agent domain supports direct MCP tools without a JIT.
                 argv = (
                     expected.executable.path,
                     "--no-daemon",
@@ -654,6 +655,11 @@ def _prepare_agent_start_launch(
                     f'model_reasoning_effort="{selection.reasoning}"',
                     "-c",
                     'cli_auth_credentials_store="file"',
+                    "-c",
+                    'features.code_mode={enabled=false,'
+                    'direct_only_tool_namespaces=["functions","mcp__the_hive_worker_order"]}',
+                    "-c",
+                    "features.code_mode_only=false",
                     "app-server",
                     "--listen",
                     "stdio://",

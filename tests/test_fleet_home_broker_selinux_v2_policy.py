@@ -96,6 +96,12 @@ def test_v2_worker_order_uses_the_verified_launcher(monkeypatch, capsys) -> None
     assert capsys.readouterr().out == ""
 
 
+def test_v2_worker_order_mcp_can_set_its_own_process_group() -> None:
+    assert {
+        rule for rule in _rules() if rule[0] == AGENT and rule[2] == "process"
+    } == {(AGENT, "self", "process", "setpgid")}
+
+
 def test_v2_worker_order_mcp_uses_the_verified_launcher(monkeypatch, capsys) -> None:
     import io
     import json
