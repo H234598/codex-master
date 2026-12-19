@@ -5088,11 +5088,11 @@ class WorktreeLifecycleStore:
             raise WorktreeLifecycleError("maintenance_claim_owner_unavailable")
 
     def _read_locked(self) -> dict[str, object]:
-        raw, _head, _digest, _fresh = self._coordinator().session().verify_stable()
+        raw, _head, _digest, _fresh = self._coordinator().verify_current()
         return _validate_document(self._owner_validate_bytes(raw))
 
     def _write_locked(self, document: dict[str, object]) -> None:
-        self._coordinator().session().commit(document)
+        self._coordinator().commit_current(document)
 
     def _record_host_producer_event(
         self, run: ProducerRun, kind: str, *, previous_state: str | None

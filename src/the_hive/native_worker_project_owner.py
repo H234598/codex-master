@@ -525,20 +525,17 @@ def _plan_worker_worktree(
     if registered.common_git_identity is None:
         raise WorkerProjectHandoffError("worker_project_origin_unverified")
     lifecycle = WorktreeLifecycleStore(runtime.state)
-    with scope_store._locked(repo_id=registered.repo_id):
+    with scope_store._locked(repo_id=registered.repo_id), lifecycle.hold_owner_inputs():
         approval = _authorize_worker_assignment(runtime, query)
         if not request.matches(approval):
             raise WorkerProjectHandoffError("worker_assignment_changed")
         # Validate the WorkPackage's write declarations before claiming the worktree.
         declarations = scope_store._normalize_declared_paths(approval.package.write_paths)
         if scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id) is None:
-            with (
-                lifecycle.hold_owner_inputs(),
-                runtime.repositories.storage_access(
-                    registered.repo_id, common_git_identity=registered.common_git_identity.key,
-                    expected_generation=runtime.repositories.storage_generation,
-                ) as access,
-            ):
+            with runtime.repositories.storage_access(
+                registered.repo_id, common_git_identity=registered.common_git_identity.key,
+                expected_generation=runtime.repositories.storage_generation,
+            ) as access:
                 if _authorize_worker_assignment(runtime, query) != approval:
                     raise WorkerProjectHandoffError("worker_assignment_changed")
                 _live_identity(broker_pidfd, broker_pid)

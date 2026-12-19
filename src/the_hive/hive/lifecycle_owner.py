@@ -37,7 +37,9 @@ from the_hive.hive.state import (
     _WITNESS_LOCK_HELD,
     _LIFECYCLE_AGENT_LOCK_HELD,
 )
-from the_hive.hive.repositories import _fd_identity, _mount_identity, _open_data_directory
+from the_hive.hive.repositories import (
+    _fd_identity, _hold_mount_observation, _mount_identity, _open_data_directory,
+)
 from the_hive.hive.source_input import _SourceInput
 
 
@@ -2085,12 +2087,24 @@ class LifecycleCoordinator:
                 _SOURCE_ATTESTATION_SESSION.reset(source_token)
                 self._active.reset(token)
 
-    def session(self):
+    def _active_session(self):
         session = self._active.get()
         if session is None:
             raise HiveStateError("lifecycle_context_required")
+        return session
+
+    def session(self):
+        session = self._active_session()
         session.revalidate()
         return session
+
+    def verify_current(self):
+        # verify_stable revalidates the held inputs before reading the journals.
+        return self._active_session().verify_stable()
+
+    def commit_current(self, document):
+        # commit revalidates before preparing a transition and again before publication.
+        return self._active_session().commit(document)
 
 
 class _Session:
@@ -2148,6 +2162,7 @@ class _Session:
                 raise HiveStateError("lifecycle_origin_invalid")
         self.binding_digest = digest(self.identity)
 
+    @_hold_mount_observation()
     def project_rows(self, runtime, accesses):
         rows = []
         for key in sorted(accesses):
@@ -2157,7 +2172,8 @@ class _Session:
             if location is None:
                 location = access.location("repo")
                 self._locations[(id(runtime), key)] = location
-            location.revalidate()
+            else:
+                location.revalidate()
             if location.relative_parts or binding.common_git_identity is None:
                 raise HiveStateError("lifecycle_project_binding_invalid")
             pins = runtime.repositories._root_pins.get(key, ())

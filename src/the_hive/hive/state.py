@@ -3108,6 +3108,12 @@ class _VaultLease:
         self.require_accepted()
         return json.loads(_vault_encode(self._shared.expected[2][-1]["record"]))
 
+    def read_accepted_config_binding(self) -> tuple[str, str]:
+        """Return the immutable config bytes and record digest checked together."""
+        self.require_accepted()
+        frame = self._shared.expected[2][-1]
+        return frame["record"]["config_bytes_base64"], frame["record_digest"]
+
     def close(self):
         global _VAULT_ACTIVE
         with _VAULT_GUARD:

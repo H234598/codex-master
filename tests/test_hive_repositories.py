@@ -13,6 +13,28 @@ from the_hive.hive.repositories import (
 import the_hive.hive.repositories as repositories
 
 
+@pytest.mark.parametrize("changed", [1, 2])
+def test_mount_observation_rechecks_the_mounts_used_in_a_validation(monkeypatch, changed):
+    old = {1: ("project",), 2: ("other",)}
+    new = {**old, changed: ("changed",)}
+    reads = iter((old, new))
+    monkeypatch.setattr(repositories, "_mount_table", lambda: next(reads))
+
+    def check_project():
+        with repositories._hold_mount_observation():
+            assert repositories._mount_row(1) == old[1]
+            with repositories._hold_mount_observation():
+                assert repositories._mount_row(1) == old[1]
+
+    if changed == 1:
+        with pytest.raises(RepositoryError, match="metadata_directory_changed"):
+            check_project()
+    else:
+        check_project()
+
+    assert repositories._MOUNT_OBSERVATION.get() is None
+
+
 def make_repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     root.mkdir()

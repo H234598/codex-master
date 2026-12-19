@@ -128,6 +128,10 @@ class _SimulatedHostCheckpoint:
         self.require_accepted()
         return self._record
 
+    def read_accepted_config_binding(self):
+        self.require_accepted()
+        return self._record["config_bytes_base64"], digest(self._record)
+
     def revalidate(self):
         if self._closed:
             raise HiveStateError("test_checkpoint_closed")
