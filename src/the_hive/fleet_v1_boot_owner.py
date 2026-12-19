@@ -1632,9 +1632,12 @@ def plan_installed_teamlead_enrollment(
                 or account.auth_kind is not AuthKind.CHATGPT_SESSION
                 or account.secret_state is not SecretState.CONFIGURED
                 or account.enabled or account.credential_binding_id is not None
-                or any(row.account_id == account_id or row.principal_id == principal_id
-                       or (type(row) is FleetRuntimePrincipalV2 and row.profile_id == profile_id)
-                       for row in snapshot.runtime_principals)
+                or any(
+                    row.principal_id == principal_id
+                    or (type(row) is FleetRuntimePrincipalV2
+                        and (row.account_id == account_id or row.profile_id == profile_id))
+                    for row in snapshot.runtime_principals
+                )
             ):
                 root._fail("root_teamlead_pool_scope_unverified")
 

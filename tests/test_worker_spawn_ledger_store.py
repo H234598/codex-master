@@ -92,6 +92,7 @@ def _next(state, **changes):
 
 @pytest.mark.parametrize("drift", (None, "already_enabled", "credential_profile", "slot_unavailable"))
 def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, monkeypatch, drift):
+    from test_dynamic_worker_coordinator import _coordinate_success
     from test_fleet_control_release_v2 import SPEC
     from the_hive import queen_launch
     from the_hive.dynamic_teamlead_a3_registry import _decode_pool_snapshot
@@ -103,14 +104,18 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
         "native-b", "B", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION, SecretState.CONFIGURED,
         LimitState.UNKNOWN, drift == "already_enabled", None, None, None,
     )
-    initial = _decode_pool_snapshot(_canonical_bytes(FleetSnapshotV2(2, 20, (account,), (), ())))
+    worker_harness = _build_harness()
+    _coordinate_success(worker_harness)
+    workers = worker_harness.registry.snapshot.runtime_principals
+    initial = _decode_pool_snapshot(_canonical_bytes(FleetSnapshotV2(2, 20, (account,), (), workers)))
     raw = _canonical_bytes(initial)
+    base = _canonical_bytes(replace(initial, generation=19, runtime_principals=()))
     path = state_root / "registry.json"
     _write_private(path, raw)
     registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
     authority = SimpleNamespace(
         registry=registry, operator_owner=(1000, 1000), pid1_root=7, home_parent=8,
-        read_selected_pool_base=lambda observed: raw if observed == raw else pytest.fail("unexpected registry"),
+        read_selected_pool_base=lambda observed: base if observed == raw else pytest.fail("unexpected registry"),
     )
     monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
@@ -139,7 +144,8 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
         plan = owner.plan_installed_teamlead_enrollment(SPEC, **kwargs)
         assert plan["mcs_pair"] == "c311,c634"
         assert plan["registry_generation"] == 20
-        assert plan["selected_base_sha256"] == plan["registry_sha256"] == sha256(raw).hexdigest()
+        assert plan["selected_base_sha256"] == sha256(base).hexdigest()
+        assert plan["registry_sha256"] == sha256(raw).hexdigest()
         assert plan["candidate_registry_sha256"] != plan["candidate_base_sha256"]
         assert set(plan) == {
             "release_sha256", "boot_id", "account_id", "profile_id", "principal_id", "model",
