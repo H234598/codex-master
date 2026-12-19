@@ -21,7 +21,11 @@ from the_hive.worker_spawn_ledger import TEAMLEAD_WORKER_ORDER_MAX_BYTES, SpawnD
 
 WORKER_ORDER_SOCKET = Path("/run/the-hive-home-broker/worker-order.sock")
 WORKER_ORDER_REQUEST_ID = re.compile(r"[0-9a-f]{32}")
-_BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
+# An enforcing host can report the Broker's full socket range through SO_PEERSEC.
+_BROKER_SOCKET_CONTEXTS = frozenset({
+    b"system_u:system_r:the_hive_home_broker_t:s0",
+    b"system_u:system_r:the_hive_home_broker_t:s0-s0:c0.c1023",
+})
 WORKER_ORDER_SOCKET_CONTEXT = b"system_u:object_r:the_hive_home_broker_stdio_t:s0"
 _RESULTS = frozenset({b"started", b"denied", b"not_started", b"quarantined", b"quarantine_unconfirmed"})
 _MAX_RESULT = max(map(len, _RESULTS))
@@ -55,7 +59,7 @@ def _require_worker_order_broker(connection: socket.socket) -> None:
         connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size),
     )
     context = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERSEC, 255)
-    if pid <= 0 or (uid, gid) != (0, 0) or context.rstrip(b"\0") != _BROKER_CONTEXT:
+    if pid <= 0 or (uid, gid) != (0, 0) or context.rstrip(b"\0") not in _BROKER_SOCKET_CONTEXTS:
         raise ValueError("Worker order broker unverified")
 
 
