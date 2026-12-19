@@ -59,6 +59,23 @@ def test_held_project_location_revalidates_its_access_once_on_exit():
     assert checks == ["access"]
 
 
+def test_vault_config_binding_validates_the_config_and_generation_together(monkeypatch):
+    from the_hive.hive.state import _VaultLease
+
+    lease = object.__new__(_VaultLease)
+    lease._closed = True
+    frame = {
+        "record": {"kind": "accepted", "config_bytes_base64": "e30="},
+        "record_digest": "sha256:" + "a" * 64,
+    }
+    lease._shared = SimpleNamespace(expected=(None, None, [frame]))
+    checks = []
+    monkeypatch.setattr(lease, "revalidate", lambda: checks.append("checked"))
+
+    assert lease.read_accepted_config_binding() == ("e30=", frame["record_digest"])
+    assert checks == ["checked"]
+
+
 @pytest.mark.parametrize("shared_owner", (False, True))
 def test_lifecycle_revalidates_each_distinct_owner(shared_owner: bool) -> None:
     from the_hive.hive.lifecycle_owner import revalidate_sources

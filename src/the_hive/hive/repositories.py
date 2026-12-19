@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 import ctypes
 from dataclasses import dataclass, fields, is_dataclass
 from enum import Enum
@@ -239,6 +241,49 @@ def _mount_table() -> Mapping[int, tuple]:
     return _parse_mount_table(Path("/proc/thread-self/mountinfo").read_bytes())
 
 
+_MOUNT_OBSERVATION: ContextVar[tuple[Mapping[int, tuple], set[int]] | None] = ContextVar(
+    "repository-mount-observation", default=None
+)
+
+
+@contextmanager
+def _hold_mount_observation():
+    """Recheck the mount rows used by one read-only validation before it returns."""
+    if _MOUNT_OBSERVATION.get() is not None:
+        yield
+        return
+    try:
+        namespace = os.stat("/proc/thread-self/ns/mnt")
+        mounts = _mount_table()
+    except (OSError, ValueError):
+        raise RepositoryError("metadata_mount_unavailable") from None
+    used = set()
+    token = _MOUNT_OBSERVATION.set((mounts, used))
+    try:
+        yield
+        try:
+            current_namespace = os.stat("/proc/thread-self/ns/mnt")
+            current_mounts = _mount_table()
+        except (OSError, ValueError):
+            raise RepositoryError("metadata_mount_unavailable") from None
+        if not os.path.samestat(namespace, current_namespace) or any(
+            mounts[mount_id] != current_mounts.get(mount_id) for mount_id in used
+        ):
+            raise RepositoryError("metadata_directory_changed")
+    finally:
+        _MOUNT_OBSERVATION.reset(token)
+
+
+def _mount_row(mount_id: int) -> tuple:
+    observation = _MOUNT_OBSERVATION.get()
+    if observation is None:
+        return _mount_table()[mount_id]
+    mounts, used = observation
+    row = mounts[mount_id]
+    used.add(mount_id)
+    return row
+
+
 @lru_cache(maxsize=1)
 def _parse_mount_table(snapshot: bytes) -> Mapping[int, tuple]:
     # Every caller reads mountinfo anew. Only parsing identical bytes is reused.
@@ -385,7 +430,7 @@ def _mount_identity(fd: int) -> MountIdentity:
             for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
             if line.startswith("mnt_id:")
         )
-        row = _mount_table()[mount_id]
+        row = _mount_row(mount_id)
         # Validate raw decoded values before Path can normalize their spelling.
         _canonical_path(row[3])
         _canonical_path(row[4])
@@ -1518,6 +1563,7 @@ class StorageAccess:
         if failure is not None:
             raise failure
 
+    @_hold_mount_observation()
     def revalidate(self) -> None:
         if self._close_requested:
             from the_hive.hive.lifecycle_owner import _execution_borrow_allows
@@ -1531,13 +1577,13 @@ class StorageAccess:
         _check_vault_protection_metadata(
             self._registry._vault_metadata, self._protection_pin
         )
-        if self._registry.storage_generation != self.generation:
-            raise RepositoryError("storage_generation_changed")
         container = self._binding.project_container
         documentation = self._binding.documentation_root
         if container is None or documentation is None:
             raise RepositoryError("storage_mapping_missing")
-        self._registry._check_storage_vaults(container, documentation)
+        self._registry._check_storage_vaults(
+            container, documentation, expected_generation=self.generation
+        )
         self._registry._check_common_git(self._binding)
         self._metadata.revalidate_held()
         for directory in self._directories:
@@ -1706,13 +1752,17 @@ class RepositoryRegistry:
 
     @property
     def storage_generation(self) -> str:
+        record_digest = (
+            None if self._protection_pin is None else self._protection_pin.record_digest
+        )
+        return self._storage_generation(record_digest)
+
+    def _storage_generation(self, record_digest: str | None) -> str:
         return _metadata_digest(
             (
                 self._config_generation,
                 self._vault_metadata,
-                None
-                if self._protection_pin is None
-                else self._protection_pin.record_digest,
+                record_digest,
                 tuple(
                     (key, tuple((pin.path, pin.identity, pin.mount) for pin in value))
                     for key, value in sorted(self._root_pins.items())
@@ -1815,12 +1865,19 @@ class RepositoryRegistry:
         if failure is not None:
             raise failure
 
-    def _check_metadata(self) -> None:
+    def _check_metadata(self, *, expected_generation: str | None = None) -> None:
         if self._closed or self._metadata_pin is None or self._vault_metadata is None:
             raise RepositoryError("metadata_access_unavailable")
         if self._protection_pin is None:
             raise RepositoryError("vault_protection_checkpoint_missing")
-        _check_vault_protection_metadata(self._vault_metadata, self._protection_pin)
+        record_digest = _check_vault_protection_metadata(
+            self._vault_metadata, self._protection_pin
+        )
+        if (
+            expected_generation is not None
+            and self._storage_generation(record_digest) != expected_generation
+        ):
+            raise RepositoryError("storage_generation_changed")
         self._metadata_pin.revalidate_held()
         fresh = _PinnedMetadata(self._vault_metadata).open()
         fresh.close()
@@ -1887,10 +1944,11 @@ class RepositoryRegistry:
             return (_HIVE_DIRECTORY, "tmp", object_id, kind.value.split("/")[1])
         return (_HIVE_DIRECTORY, kind.value, object_id)
 
-    def _check_storage_vaults(self, container: Path, documentation: Path) -> None:
+    def _check_storage_vaults(
+        self, container: Path, documentation: Path, *, expected_generation: str | None = None
+    ) -> None:
         if self._protection_pin is None:
             raise RepositoryError("vault_protection_checkpoint_missing")
-        _check_vault_protection_metadata(self._vault_metadata, self._protection_pin)
         if self._vault_metadata is not None:
             for item in self._vault_metadata.historical_protections:
                 if any(
@@ -1911,8 +1969,9 @@ class RepositoryRegistry:
                 doc.logical_path for doc in self._vault_metadata.documentation
             }:
                 raise RepositoryError("storage_documentation_unregistered")
-            self._check_metadata()
+            self._check_metadata(expected_generation=expected_generation)
             return
+        _check_vault_protection_metadata(self._vault_metadata, self._protection_pin)
         roots = self._vault_roots or ()
         for root in roots:
             if _paths_overlap(container, root):
@@ -2377,14 +2436,18 @@ class _PinnedHistoricalBoundaries:
         _close_historical_descriptors(descriptors)
 
 
-def _check_vault_protection_metadata(metadata, lease) -> None:
-    """Compare common protection to the independently opened owner record."""
+@lru_cache(maxsize=2)
+def _decode_accepted_vault_metadata(encoded_config: str) -> RegisteredMetadata | None:
     from the_hive.hive.config import _protection_config
 
-    record = lease.read_accepted_record()
-    previous = _protection_config(
-        base64.b64decode(record["config_bytes_base64"], validate=True)
-    ).vault_metadata
+    return _protection_config(base64.b64decode(encoded_config, validate=True)).vault_metadata
+
+
+def _check_vault_protection_metadata(metadata, lease) -> str:
+    """Compare common protection to the independently opened owner record."""
+    # Revalidate the live lease every time. Only reuse the parse of identical bytes.
+    encoded_config, record_digest = lease.read_accepted_config_binding()
+    previous = _decode_accepted_vault_metadata(encoded_config)
     if (
         type(metadata) is not RegisteredMetadata
         or metadata.schema_version != 2
@@ -2411,3 +2474,4 @@ def _check_vault_protection_metadata(metadata, lease) -> None:
         item.path: item for item in previous.directories if item.path in required
     }:
         raise RepositoryError("vault_protection_history_mismatch")
+    return record_digest
