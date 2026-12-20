@@ -129,14 +129,23 @@ def _check_storage_chain(path: Path, *, must_exist: bool) -> None:
 
 
 def _canonical_path(value: object) -> Path:
+    if type(value) is str:
+        return _canonical_path_text(value)
     if not isinstance(value, (str, Path)):
         raise RepositoryError("metadata_path_invalid")
+    if str(Path(value)) != str(value):
+        raise RepositoryError("metadata_path_invalid")
+    return _canonical_path_text(str(value))
+
+
+@lru_cache(maxsize=512)
+def _canonical_path_text(value: str) -> Path:
     path = Path(value)
     if (
         path.anchor != "/"
-        or str(path) != str(value)
+        or str(path) != value
         or ".." in path.parts
-        or any(ord(char) < 32 for char in str(value))
+        or any(ord(char) < 32 for char in value)
     ):
         raise RepositoryError("metadata_path_invalid")
     return path
@@ -423,6 +432,35 @@ class MountIdentity:
         return cls(**data)
 
 
+@lru_cache(maxsize=256)
+def _mount_identity_from_row(
+    namespace_device: int,
+    namespace_inode: int,
+    boot_id: str,
+    unique_id: int,
+    mount_id: int,
+    row: tuple,
+) -> MountIdentity:
+    # Only reuse validation of identical observations, never a descriptor read.
+    _canonical_path(row[3])
+    mountpoint = _canonical_path(row[4])
+    return MountIdentity(
+        namespace_device,
+        namespace_inode,
+        boot_id,
+        unique_id,
+        mount_id,
+        int(row[1]),
+        row[2],
+        row[3],
+        mountpoint,
+        row[6],
+        row[7],
+        row[5],
+        row[8],
+    )
+
+
 def _mount_identity(fd: int) -> MountIdentity:
     try:
         mount_id = next(
@@ -431,24 +469,14 @@ def _mount_identity(fd: int) -> MountIdentity:
             if line.startswith("mnt_id:")
         )
         row = _mount_row(mount_id)
-        # Validate raw decoded values before Path can normalize their spelling.
-        _canonical_path(row[3])
-        _canonical_path(row[4])
         namespace = Path("/proc/thread-self/ns/mnt").stat()
-        return MountIdentity(
+        return _mount_identity_from_row(
             namespace.st_dev,
             namespace.st_ino,
             Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
             _unique_mount_id(fd),
             mount_id,
-            int(row[1]),
-            row[2],
-            row[3],
-            Path(row[4]),
-            row[6],
-            row[7],
-            row[5],
-            row[8],
+            row,
         )
     except (OSError, ValueError, KeyError, StopIteration, IndexError):
         raise RepositoryError("metadata_mount_unavailable") from None

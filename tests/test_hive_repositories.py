@@ -35,6 +35,27 @@ def test_mount_observation_rechecks_the_mounts_used_in_a_validation(monkeypatch,
     assert repositories._MOUNT_OBSERVATION.get() is None
 
 
+def test_mount_identity_observes_generation_and_mount_row_before_reuse(
+    tmp_path, monkeypatch,
+):
+    generations = iter((901, 901, 902, 902))
+    monkeypatch.setattr(repositories, "_unique_mount_id", lambda fd: next(generations))
+    row = ("1", "2", "0:1", "/", "/", ("rw",), "tmpfs", "tmpfs", ("rw",))
+    rows = iter((row, row, row, (*row[:-1], ("ro",))))
+    monkeypatch.setattr(repositories, "_mount_row", lambda mount_id: next(rows))
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        identity = repositories._mount_identity(descriptor)
+        assert repositories._mount_identity(descriptor) is identity
+        generation_changed = repositories._mount_identity(descriptor)
+        assert generation_changed.unique_id != identity.unique_id
+        options_changed = repositories._mount_identity(descriptor)
+        assert options_changed.unique_id == generation_changed.unique_id
+        assert options_changed.super_options == ("ro",)
+    finally:
+        os.close(descriptor)
+
+
 def make_repo(tmp_path: Path) -> Path:
     root = tmp_path / "repo"
     root.mkdir()
