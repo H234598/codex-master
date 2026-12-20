@@ -6222,6 +6222,66 @@ def test_owner_unit_view_requires_signed_worker_overlay(owner_unit_view_inputs, 
             _issue_owner_unit_view(inputs, **options)
 
 
+def test_worker_project_handoff_reauthorizes_outside_owner_connection(owner_unit_view_inputs, tmp_path, monkeypatch):
+    from the_hive import fleet_v1_boot_owner
+    from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+    _, _, release, inputs = owner_unit_view_inputs
+    principal = "dw-" + "7" * 32
+    identity = BrokerIdentity(principal, 3, PID1_AGENT_MCS, "slot", 7, "a" * 64, "b" * 64, 4)
+    binding = PendingStartBinding(release, 7, principal, identity, None, "prepared", 0, 0, None, None)
+    lease = UseLease(
+        "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 9, 1),
+        principal, "worker-session", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+    )
+    plan = b"permission plan"
+    permissions = system_bus.WorkerPermissionReceipt(hashlib.sha256(plan).hexdigest(), len(plan))
+    worker = SimpleNamespace(principal_id=principal)
+    selection = SimpleNamespace(principal=worker, registry_generation=7, permissions=permissions)
+    start = SimpleNamespace(_attempt=SimpleNamespace(
+        project_permissions=permissions, ticket=SimpleNamespace(work_package_id=lease.assignment_id), home_receipt=None,
+    ))
+    coordinator = SimpleNamespace(granted_worker=lambda *_args, **_kwargs: worker)
+    rechecks = []
+    connection_open = False
+
+    def require_requester():
+        assert not connection_open, "requester recheck needs the same serialized Native owner"
+        rechecks.append("requester")
+
+    @contextmanager
+    def receiver(**_):
+        nonlocal connection_open
+        assert rechecks
+        connection_open = True
+        rechecks.append("opened")
+        try:
+            yield "connection", 7
+        finally:
+            connection_open = False
+            rechecks.append("closed")
+
+    def use_reply(*_args):
+        assert rechecks[-2:] == ["closed", "requester"]
+        raise RootSystemBusError("fixture_reply_handled")
+
+    monkeypatch.setattr(fleet_v1_boot_owner, "_encode_worker_project_home", lambda *_: b"home")
+    monkeypatch.setattr(system_bus, "_lease_worker_project_receiver", receiver)
+    monkeypatch.setattr(system_bus, "send_worker_project_handoff", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(system_bus, "receive_worker_project_prepared", lambda *_args, **_kwargs: b"reply")
+    monkeypatch.setattr(system_bus, "_bind_worker_project_prepared", use_reply)
+    authorization = system_bus._ManagedWorkerStartAuthorization(
+        "request", None, selection, coordinator, start, require_requester,
+    )
+
+    with pytest.raises(RootSystemBusError, match="fixture_reply_handled"):
+        authorization.handoff_project(
+            lease, 6, plan, binding=binding, host=inputs["host"], runner_units=inputs["runner_units"],
+            runtime_fd=8, deadline_ns=100,
+        )
+
+
 @pytest.mark.parametrize(
     "defect",
     [

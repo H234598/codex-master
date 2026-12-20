@@ -3733,8 +3733,9 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
         from the_hive.fleet_worker_project_permissions import _decode_worker_permission_plan
 
         home = _encode_worker_project_home(binding, self._start._attempt.home_receipt)
+        # Reauthorization uses the same Native owner, which handles one connection at a time.
+        self.require_current()
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, receiver_pidfd):
-            self.require_current()
             send_worker_project_handoff(
                 connection, lease, owner_pidfd, receiver_pidfd, home, permission_bytes, deadline_ns=deadline_ns,
             )
