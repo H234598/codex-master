@@ -207,6 +207,29 @@ def test_storage_directory_allows_traversal_through_search_only_parent(
         parent.chmod(0o700)
 
 
+def test_storage_directory_revalidation_checks_the_chain_once(tmp_path, monkeypatch):
+    directory = tmp_path / "runtime"
+    directory.mkdir()
+    opened = repositories._open_data_directory(directory)
+    original_check = repositories._check_storage_chain
+    checks = []
+
+    def observe(path, *, must_exist):
+        checks.append((path, must_exist))
+        original_check(path, must_exist=must_exist)
+
+    monkeypatch.setattr(repositories, "_check_storage_chain", observe)
+    try:
+        opened.revalidate()
+        assert checks == [(directory, True)]
+        directory.rename(tmp_path / "old-runtime")
+        directory.mkdir()
+        with pytest.raises(RepositoryError, match="storage_directory_changed"):
+            opened.revalidate()
+    finally:
+        opened.close()
+
+
 @pytest.mark.parametrize(
     "value", ["../escape", "/absolute", "~/home", "src/../tests", "https://host/file"]
 )
