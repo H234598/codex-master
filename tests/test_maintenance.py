@@ -3154,35 +3154,14 @@ def test_temp_recovery_waits_for_crashed_writer_child_lock_and_preserves_inode(
 
 
 def test_temp_recover_cli_restores_quarantined_source_by_canonical_owner(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    registered_archive_cli,
 ) -> None:
-    root, _worktree, worktree_root, lifecycle, binding = _canonical_temp_owner_fixture(
-        tmp_path
-    )
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    monkeypatch.setattr(
-        server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
-    )
-    temp_root = tmp_path / "tmp-source"
-    temp_root.mkdir()
-    producer = _create_ended_temp_producer(
-        lifecycle, binding, temp_root, now=int(time.time())
-    )
-    (producer / "state.json").write_text("restore after writer crash\n")
-    policy = ProjectPolicy(
-        source_root=binding.canonical_source_path,
-        allowed_source_roots=(worktree_root,),
-        archive_root=root / ".hive-archive",
-    )
-    candidate = next(
-        item
-        for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-        if item.temporary and item.source == producer
-    )
-    claim = lifecycle.claim_maintenance(binding, now=int(time.time()))
+    producer, candidate, policy, lifecycle = registered_archive_cli
+    original = producer.stat()
+    payload = (producer / "payload.txt").read_bytes()
+    claim = lifecycle.claim_maintenance(candidate.binding, now=int(time.time()))
     lifecycle.advance_maintenance_phase(claim, phase="archiving")
     receipt = maintenance_module.archive_temporary_candidate(
         candidate, policy=policy, lifecycle=lifecycle, claim=claim
@@ -3215,7 +3194,7 @@ def test_temp_recover_cli_restores_quarantined_source_by_canonical_owner(
             "worktree-maintenance",
             "recover",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(producer),
         ]
@@ -3224,9 +3203,8 @@ def test_temp_recover_cli_restores_quarantined_source_by_canonical_owner(
     assert exit_code == 0
     result = json.loads(capsys.readouterr().out)
     assert result["phase"] == "source_restored"
-    assert (producer / "state.json").read_text(
-        encoding="utf-8"
-    ) == "restore after writer crash\n"
+    assert os.path.samestat(original, producer.stat())
+    assert (producer / "payload.txt").read_bytes() == payload
     assert not quarantine_claim.exists()
     assert not lifecycle.snapshot().maintenance_claims
 
