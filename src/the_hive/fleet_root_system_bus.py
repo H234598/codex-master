@@ -5468,6 +5468,7 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
 
 _WORKER_PROJECT_DIAGNOSTIC_CODES = frozenset({
     "native_worker_project_lease_unverified",
+    "worker_authorization_invalid",
     "worker_project_handoff_invalid",
     "worker_project_owner_deadline",
     "worker_project_owner_unverified",
