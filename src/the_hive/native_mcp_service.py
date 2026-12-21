@@ -461,6 +461,7 @@ class NativeServiceGeneration:
     uid: int
     native_codex: tuple[Path, str]
     code_mode_host_sha256: str | None = None
+    queen_hivescreen: bool = False
 
 
 def _service_config_invalid() -> NativeBindingError:
@@ -489,9 +490,15 @@ def _decode_service_config(raw: bytes) -> dict:
         config = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_service_config_pairs)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise _service_config_invalid() from error
-    if type(config) is not dict or set(config) != {
-        "version", "uid", "image", "private_origin", "manifest_digest", "native_codex",
-    } or type(config["version"]) is not int or config["version"] != 1:
+    if (
+        type(config) is not dict
+        or set(config) - {"queen_hivescreen"} != {
+            "version", "uid", "image", "private_origin", "manifest_digest", "native_codex",
+        }
+        or type(config["version"]) is not int
+        or config["version"] != 1
+        or ("queen_hivescreen" in config and config["queen_hivescreen"] is not True)
+    ):
         raise _service_config_invalid()
     return config
 
@@ -524,6 +531,7 @@ def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
             _service_config_digest(payload["code_mode_host_sha256"])
             if "code_mode_host_sha256" in payload else None
         ),
+        queen_hivescreen=config.get("queen_hivescreen", False),
     )
 
 

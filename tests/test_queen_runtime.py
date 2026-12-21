@@ -16,7 +16,7 @@ from unittest.mock import Mock
 import pytest
 
 from the_hive import server
-from the_hive import native_mcp_relay, queen_launch, queen_role, queen_runtime
+from the_hive import native_mcp_relay, queen_launch, queen_role, queen_runtime, queen_terminal
 from the_hive.hive import principals
 from the_hive.hive_policy import load_common_policy
 from the_hive.queen_runtime import (
@@ -24,6 +24,56 @@ from the_hive.queen_runtime import (
     QueenRuntimeHomeManager,
     find_queen_resume_source,
 )
+
+
+@pytest.mark.parametrize("relay, accepted", [("direct", True), ("sudo", True), ("tmux", False)])
+def test_queen_hivescreen_checks_the_actual_terminal_chain(monkeypatch, relay, accepted):
+    screen_tty = os.makedev(136, 4)
+    proxy_tty = os.makedev(136, 22)
+    if relay == "direct":
+        processes = {4: (3, screen_tty), 3: (2, screen_tty), 2: (1, 0)}
+    else:
+        processes = {4: (3, proxy_tty), 3: (2, proxy_tty), 2: (19, screen_tty), 19: (1, 0)}
+    monkeypatch.setattr(queen_terminal, "_terminal_parent", processes.__getitem__)
+    monkeypatch.setattr(queen_terminal, "_sudo_terminal_relay", lambda p, q: relay == "sudo" and (p, q) == (3, 2))
+    monkeypatch.setenv("STY", "2.hive")
+    if accepted:
+        expected = 2 if relay == "direct" else 19
+        assert queen_terminal._screen_ancestor(4, processes[4][1]) == (expected, screen_tty, relay == "sudo")
+    else:
+        with pytest.raises(QueenRuntimeError, match="queen_operator_hivescreen_unverified"):
+            queen_terminal._screen_ancestor(4, processes[4][1])
+
+
+@pytest.mark.parametrize("sudo_relay", [False, True])
+def test_queen_hivescreen_requires_a_verified_sudo_relay_for_a_root_owned_terminal(monkeypatch, sudo_relay):
+    tty = os.makedev(136, 4)
+    monkeypatch.setattr(queen_terminal, "os", SimpleNamespace(
+        getpid=os.getpid, fstat=lambda fd: SimpleNamespace(st_rdev=tty, st_uid=0),
+    ))
+    monkeypatch.setattr(queen_terminal, "_screen_ancestor", lambda pid, device: (2, tty, sudo_relay))
+    attest = Mock()
+    monkeypatch.setattr(queen_terminal, "_attest_screen_server", attest)
+    if sudo_relay:
+        queen_terminal.require_hivescreen_terminal(0, 1000)
+        attest.assert_called_once_with(2, tty, 1000)
+    else:
+        with pytest.raises(QueenRuntimeError, match="queen_operator_hivescreen_unverified"):
+            queen_terminal.require_hivescreen_terminal(0, 1000)
+        attest.assert_not_called()
+
+
+def test_queen_hivescreen_checks_socket_and_terminal_held_by_the_same_server(tmp_path):
+    for subdir in ("net", "fd", "fdinfo"):
+        (tmp_path / subdir).mkdir()
+    endpoint = tmp_path / "2.hive"
+    (tmp_path / "net/unix").write_text(f"0: 0 0 00010000 0001 01 7101 {endpoint}\n")
+    (tmp_path / "fd/3").symlink_to("socket:[7101]")
+    (tmp_path / "fd/4").symlink_to("/dev/ptmx")
+    (tmp_path / "fdinfo/4").write_bytes(b"tty-index:\t4\n")
+    assert queen_terminal._screen_descriptors(tmp_path, endpoint, os.makedev(136, 4))
+    assert not queen_terminal._screen_descriptors(tmp_path, endpoint, os.makedev(136, 5))
+    assert not queen_terminal._screen_descriptors(tmp_path, tmp_path / "2.other", os.makedev(136, 4))
 
 
 def manager(tmp_path: Path) -> QueenRuntimeHomeManager:

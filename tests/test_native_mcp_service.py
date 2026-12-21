@@ -604,6 +604,8 @@ class NativeServiceGenerationTest(unittest.TestCase):
 
         accepted = _parse_service_config(encoded(full))
         self.assertEqual(accepted.uid, 1000)
+        self.assertFalse(accepted.queen_hivescreen)
+        self.assertTrue(_parse_service_config(encoded(full | {"queen_hivescreen": True})).queen_hivescreen)
         self.assertEqual(accepted.image, Path(full["image"]))
         self.assertEqual(accepted.native_codex,
                          (Path("/usr/local/libexec/fixture-codex"), "b" * 64))
@@ -616,6 +618,7 @@ class NativeServiceGenerationTest(unittest.TestCase):
 
         for changes in (
             {"version": True}, {"uid": 0}, {"uid": True},
+            {"queen_hivescreen": False}, {"queen_hivescreen": "hive"},
             {"unknown_field": False}, {"image": "fixture/relative"},
             {"image": "/run/the-hive/../fixture-image"},
             {"private_origin": full["image"] + "/alias"},

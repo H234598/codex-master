@@ -453,6 +453,7 @@ def test_native_unit_manager_does_not_open_password_prompts(monkeypatch):
 @pytest.mark.parametrize("case", (
     "success", "wrong_unit_pin", "wrong_credential", "missing_payload", "wrong_gate",
     "code_mode_host", "invalid_code_mode_host", "null_code_mode_host", "unknown_payload_pin",
+    "queen_hivescreen", "invalid_queen_hivescreen",
     "existing_foreign_unit", "drop_in", "fedora_timeout", "changed_fedora_timeout",
     "extra_fedora_drop_in", "wrong_timeout_mode", "enable_failure_retry",
     "native_unit_upgrade", "native_unit_wrong_predecessor", "native_unit_restart_failure",
@@ -489,6 +490,8 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         "image": str(stage / "view" / "generations" / generation),
         "private_origin": str(stage / "private" / "generations" / generation),
     }
+    if case in {"queen_hivescreen", "invalid_queen_hivescreen"}:
+        config["queen_hivescreen"] = case == "queen_hivescreen"
     if case != "missing_payload":
         config["native_codex"] = {"path": str(stage / "payload" / "codex"), "sha256": "b" * 64}
         code_mode_host_pins = {
@@ -626,6 +629,7 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         "invalid_code_mode_host": "native_unit_credential_mismatch",
         "null_code_mode_host": "native_unit_credential_mismatch",
         "unknown_payload_pin": "native_unit_credential_mismatch",
+        "invalid_queen_hivescreen": "native_unit_credential_mismatch",
         "wrong_gate": "native_unit_gate_mismatch",
         "existing_foreign_unit": "native_unit_installed_mismatch",
         "drop_in": "native_unit_systemd_untrusted",
