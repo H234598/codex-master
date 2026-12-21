@@ -131,6 +131,7 @@ class NativeMcpServiceTests(unittest.TestCase):
         from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff, native_mcp_service
         from the_hive import native_worker_project_owner, fleet_home_broker_install_selinux_v2
         from the_hive import fleet_home_broker_install_stage_v2
+        from the_hive.fleet_root_system_bus import RootSystemBusError
 
         image = Path("/approved-image")
         host_image = Path("/host-image")
@@ -167,14 +168,17 @@ class NativeMcpServiceTests(unittest.TestCase):
                     "request", 18, 123, image=host_image, uid=1000, gid=1000, home="/home/operator", user="operator",
                 )
 
-                error = fleet_worker_project_handoff.WorkerProjectHandoffError(
-                    "worker_project_owner_deadline",
-                )
-                prepare.side_effect = error
-                with redirect_stderr(StringIO()) as stderr, self.assertRaises(type(error)) as raised:
-                    owner(channel)
-                self.assertIs(raised.exception, error)
-                self.assertEqual(stderr.getvalue(), "HIVE_CONTROL2_FAILURE worker_project_owner_deadline\n")
+                for error_type, code in (
+                    (fleet_worker_project_handoff.WorkerProjectHandoffError, "worker_project_owner_deadline"),
+                    (RootSystemBusError, "root_worker_project_start_unverified"),
+                ):
+                    with self.subTest(error=error_type.__name__):
+                        error = error_type(code)
+                        prepare.side_effect = error
+                        with redirect_stderr(StringIO()) as stderr, self.assertRaises(error_type) as raised:
+                            owner(channel)
+                        self.assertIs(raised.exception, error)
+                        self.assertEqual(stderr.getvalue(), f"HIVE_CONTROL2_FAILURE {code}\n")
 
     def test_managed_worker_owner_serves_home_operations_on_its_existing_socket(self):
         import socket

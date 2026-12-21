@@ -276,7 +276,7 @@ def _managed_worker_project_owner(
             if operation not in _OWNER_REQUEST_FRAMES:
                 try:
                     prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
-                except (OSError, ValueError, RuntimeError) as error:
+                except (OSError, RootSystemBusError, ValueError, RuntimeError) as error:
                     _report_control2_failure(error)
                     raise
                 return
