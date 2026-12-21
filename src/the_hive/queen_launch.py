@@ -44,6 +44,7 @@ from the_hive.queen_runtime import (
     _read_private_json,
     queen_runtime_fence,
 )
+from the_hive.queen_terminal import require_hivescreen_terminal
 from the_hive.selection.model_policy import ModelDefinition, gpt_model_family
 
 
@@ -787,6 +788,8 @@ def launch_registered_queen(
         or os.tcgetpgrp(terminal) != os.getpgrp()
     ):
         raise QueenRuntimeError("queen_operator_terminal_unavailable")
+    if generation.queen_hivescreen:
+        require_hivescreen_terminal(terminal, account.pw_uid)
     active_release = _current_release_guard(generation)
     with active_release():
         layout = attest_supervised_mcp_release(
@@ -876,6 +879,8 @@ def launch_registered_queen(
         binding = authority.attest(profile_id)
         held.enter_context(hold_root_native_codex(executable, digest))
         working_root = Path(scope["working_root"])
+        if generation.queen_hivescreen:
+            require_hivescreen_terminal(terminal, account.pw_uid)
         return supervise_prepared_queen(
             runtime,
             authority,

@@ -1007,7 +1007,9 @@ def _read_pinned_native_unit(generation: str, uid: int, manifest_sha256: str, un
         raise _fail("native_unit_credential_mismatch")
     native_codex = value.get("native_codex")
     if (
-        set(value) != {*expected, "native_codex"} or not isinstance(native_codex, dict)
+        set(value) - {"queen_hivescreen"} != {*expected, "native_codex"}
+        or ("queen_hivescreen" in value and value["queen_hivescreen"] is not True)
+        or not isinstance(native_codex, dict)
         or set(native_codex) - {"code_mode_host_sha256"} != {"path", "sha256"}
         or native_codex["path"] != str(stage / "payload" / "codex")
         or not isinstance(native_codex["sha256"], str)
