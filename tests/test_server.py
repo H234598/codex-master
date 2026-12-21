@@ -47866,7 +47866,7 @@ def _recording_lock(events: list[str], name: str) -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def _native_registry_lifecycle_owner(root: Path) -> Iterator[None]:
+def _native_registry_lifecycle_owner(root: Path) -> Iterator[WorktreeLifecycleStore]:
     from lifecycle_owner_fixture import create_owner_fixture
 
     owner = create_owner_fixture(root)
@@ -47877,7 +47877,7 @@ def _native_registry_lifecycle_owner(root: Path) -> Iterator[None]:
                 server_module, "_worktree_lifecycle_store", return_value=owner.store
             ),
         ):
-            yield
+            yield owner.store
     finally:
         owner.close()
 
@@ -49485,12 +49485,17 @@ class NativeAgentRegistryTest(unittest.TestCase):
         self.assertEqual(stored["reservations"], [])
 
     def test_headless_inflight_same_assignment_is_parallel_safe(self) -> None:
+        from the_hive.hive.lifecycle_owner import _ExecutionInputBorrow
+
         agent = "019fc541-a1e2-7a63-a4bf-b307fcb78457"
         assignment_id = "019fc541-a1e2-7a63-a4bf-b307fcb78458"
         start = threading.Barrier(2)
         results: list[dict[str, Any]] = []
         errors: list[BaseException] = []
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)) as lifecycle,
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49510,23 +49515,33 @@ class NativeAgentRegistryTest(unittest.TestCase):
                     }
                 )
 
-                def worker() -> None:
+                def worker(loan: _ExecutionInputBorrow) -> None:
                     try:
-                        start.wait(2)
-                        results.append(
-                            server_module.reserve_headless_inflight(
-                                agent, assignment_id
+                        with loan.run():
+                            start.wait(10)
+                            results.append(
+                                server_module.reserve_headless_inflight(
+                                    agent, assignment_id
+                                )
                             )
-                        )
                     except BaseException as exc:
                         errors.append(exc)
 
-                first = threading.Thread(target=worker)
-                second = threading.Thread(target=worker)
-                first.start()
-                second.start()
-                first.join(2)
-                second.join(2)
+                with lifecycle.hold_owner_inputs():
+                    coordinator = lifecycle._coordinator()
+                    prefix = coordinator._prefix.get()
+                    access = next(item for group in prefix[4].values() for item in group.values())
+                    loans = [_ExecutionInputBorrow(coordinator, access) for _ in range(2)]
+                    workers = [threading.Thread(target=worker, args=(loan,)) for loan in loans]
+                    try:
+                        for thread, loan in zip(workers, loans, strict=True):
+                            loan.bind_worker(thread)
+                            thread.start()
+                        for thread in workers:
+                            thread.join(10)
+                    finally:
+                        for loan in loans:
+                            loan.collect()
                 self.assertEqual(errors, [])
                 self.assertEqual(len(results), 2)
                 self.assertEqual(results[0], results[1])
