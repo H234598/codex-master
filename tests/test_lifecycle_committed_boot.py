@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path
+from threading import RLock
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +41,53 @@ def test_native_certificate_keeps_one_pin_directory_open(tmp_path):
         assert all(value.parent is pin for value in inputs[1:])
         for value in inputs:
             value.revalidate()
+
+
+@pytest.mark.parametrize("mount_changed", [False, True])
+def test_native_certificate_refresh_uses_one_checked_mount_observation(
+    tmp_path, monkeypatch, mount_changed,
+):
+    registry = tmp_path / "native.json"
+    registry.write_bytes(encode(empty_registry()))
+    pin_root = tmp_path / "pins"
+    pin_root.mkdir()
+    sessions = ("first", "second")
+    for session in sessions:
+        (pin_root / _binding_name(session)).write_bytes(session.encode())
+    pins = SimpleNamespace(
+        _store=SimpleNamespace(state_root=pin_root),
+        session_ids=lambda: sessions,
+        revalidate=lambda: None,
+    )
+    with ExitStack() as stack:
+        _, directory, _, _, certificate = owner._capture_native_inputs(registry, pins, stack)
+        mount_id = directory.mount.mount_id
+    before = repositories._mount_table()
+    after = before
+    if mount_changed:
+        after = {**before, mount_id: (*before[mount_id][:-1], ("ro",))}
+        assert after[mount_id] != before[mount_id]
+    mounts = iter((before, after))
+    monkeypatch.setattr(repositories, "_mount_table", lambda: next(mounts))
+
+    source = object.__new__(owner.HostLifecycleSource)
+    source.native_registry_path = registry
+    source.pin_root = str(pin_root)
+    source.native_certificate = {**certificate, "pin_stamp": [0, 0]}
+    source.native_stack = ExitStack()
+    source.heads = ()
+    source._input_guard = RLock()
+    try:
+        if mount_changed:
+            with pytest.raises(repositories.RepositoryError, match="metadata_directory_changed"):
+                source._match_native(certificate)
+        else:
+            source._match_native(certificate)
+            assert source.native_certificate == certificate
+            assert all(value.parent is source.pin_directory for value in source.native_inputs[1:])
+        assert next(mounts, None) is None
+    finally:
+        source.native_stack.close()
 
 
 def test_approved_mount_pairs_are_accounted_for_when_regular_checks_pass():
