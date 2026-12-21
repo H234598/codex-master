@@ -594,7 +594,6 @@ class _OpenedDirectory:
     def revalidate(self) -> None:
         if self.fd is None:
             raise RepositoryError("storage_access_closed")
-        _check_storage_chain(self.path, must_exist=True)
         if (
             _fd_identity(self.fd) != self.identity
             or _mount_identity(self.fd) != self.mount
