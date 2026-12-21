@@ -348,16 +348,9 @@ def _parse_mount_table(snapshot: bytes) -> Mapping[int, tuple]:
     return MappingProxyType(result)
 
 
-def _unique_mount_id(fd: int) -> int:
-    # Linux struct statx is 256 bytes; stx_mnt_id is at offset 144.
-    # STATX_MNT_ID_UNIQUE prevents reuse of a transient mountinfo ID.
-    if (
-        sys.platform != "linux"
-        or sys.byteorder != "little"
-        or ctypes.sizeof(ctypes.c_void_p) != 8
-    ):
-        raise RepositoryError("metadata_mount_generation_unavailable")
-    buffer = ctypes.create_string_buffer(256)
+@lru_cache(maxsize=1)
+def _statx_function():
+    # Reuse the libc binding. Each call still reads the live descriptor.
     try:
         statx = ctypes.CDLL(None, use_errno=True).statx
     except AttributeError:
@@ -370,8 +363,21 @@ def _unique_mount_id(fd: int) -> int:
         ctypes.c_void_p,
     ]
     statx.restype = ctypes.c_int
+    return statx
+
+
+def _unique_mount_id(fd: int) -> int:
+    # Linux struct statx is 256 bytes; stx_mnt_id is at offset 144.
+    # STATX_MNT_ID_UNIQUE prevents reuse of a transient mountinfo ID.
     if (
-        statx(fd, b"", 0x1000 | 0x100, 0x4000, buffer) != 0
+        sys.platform != "linux"
+        or sys.byteorder != "little"
+        or ctypes.sizeof(ctypes.c_void_p) != 8
+    ):
+        raise RepositoryError("metadata_mount_generation_unavailable")
+    buffer = ctypes.create_string_buffer(256)
+    if (
+        _statx_function()(fd, b"", 0x1000 | 0x100, 0x4000, buffer) != 0
         or not int.from_bytes(buffer.raw[:4], "little") & 0x4000
     ):
         raise RepositoryError("metadata_mount_generation_unavailable")
@@ -463,17 +469,20 @@ def _mount_identity_from_row(
 
 def _mount_identity(fd: int) -> MountIdentity:
     try:
-        mount_id = next(
-            int(line.split(":", 1)[1])
-            for line in Path(f"/proc/self/fdinfo/{fd}").read_text().splitlines()
-            if line.startswith("mnt_id:")
-        )
+        with open(f"/proc/self/fdinfo/{fd}", "rb") as info:
+            mount_id = next(
+                int(line.split(b":", 1)[1])
+                for line in info
+                if line.startswith(b"mnt_id:")
+            )
         row = _mount_row(mount_id)
-        namespace = Path("/proc/thread-self/ns/mnt").stat()
+        namespace = os.stat("/proc/thread-self/ns/mnt")
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as source:
+            boot_id = source.read().strip()
         return _mount_identity_from_row(
             namespace.st_dev,
             namespace.st_ino,
-            Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+            boot_id,
             _unique_mount_id(fd),
             mount_id,
             row,

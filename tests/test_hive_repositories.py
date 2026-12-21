@@ -1,3 +1,4 @@
+import ctypes
 import os
 from pathlib import Path
 import subprocess
@@ -11,6 +12,33 @@ from the_hive.hive.repositories import (
     RepositoryRegistry,
 )
 import the_hive.hive.repositories as repositories
+
+
+def test_unique_mount_id_reuses_only_libc_binding(monkeypatch):
+    observed = iter((901, 902, 0))
+    lookups = []
+
+    def statx(fd, path, flags, mask, buffer):
+        assert (fd, path, flags, mask) == (42, b"", 0x1100, 0x4000)
+        value = next(observed)
+        buffer[0:4] = (0x4000 if value else 0).to_bytes(4, "little")
+        buffer[144:152] = value.to_bytes(8, "little")
+        return 0
+
+    def load_libc(*args, **kwargs):
+        lookups.append((args, kwargs))
+        return type("Libc", (), {"statx": staticmethod(statx)})()
+
+    repositories._statx_function.cache_clear()
+    monkeypatch.setattr(ctypes, "CDLL", load_libc)
+    try:
+        assert repositories._unique_mount_id(42) == 901
+        assert repositories._unique_mount_id(42) == 902
+        with pytest.raises(RepositoryError, match="metadata_mount_generation_unavailable"):
+            repositories._unique_mount_id(42)
+        assert len(lookups) == 1
+    finally:
+        repositories._statx_function.cache_clear()
 
 
 @pytest.mark.parametrize("changed", [1, 2])
