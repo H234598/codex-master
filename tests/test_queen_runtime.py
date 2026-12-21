@@ -39,10 +39,28 @@ def test_queen_hivescreen_checks_the_actual_terminal_chain(monkeypatch, relay, a
     monkeypatch.setenv("STY", "2.hive")
     if accepted:
         expected = 2 if relay == "direct" else 19
-        assert queen_terminal._screen_ancestor(4, processes[4][1]) == (expected, screen_tty)
+        assert queen_terminal._screen_ancestor(4, processes[4][1]) == (expected, screen_tty, relay == "sudo")
     else:
         with pytest.raises(QueenRuntimeError, match="queen_operator_hivescreen_unverified"):
             queen_terminal._screen_ancestor(4, processes[4][1])
+
+
+@pytest.mark.parametrize("sudo_relay", [False, True])
+def test_queen_hivescreen_requires_a_verified_sudo_relay_for_a_root_owned_terminal(monkeypatch, sudo_relay):
+    tty = os.makedev(136, 4)
+    monkeypatch.setattr(queen_terminal, "os", SimpleNamespace(
+        getpid=os.getpid, fstat=lambda fd: SimpleNamespace(st_rdev=tty, st_uid=0),
+    ))
+    monkeypatch.setattr(queen_terminal, "_screen_ancestor", lambda pid, device: (2, tty, sudo_relay))
+    attest = Mock()
+    monkeypatch.setattr(queen_terminal, "_attest_screen_server", attest)
+    if sudo_relay:
+        queen_terminal.require_hivescreen_terminal(0, 1000)
+        attest.assert_called_once_with(2, tty, 1000)
+    else:
+        with pytest.raises(QueenRuntimeError, match="queen_operator_hivescreen_unverified"):
+            queen_terminal.require_hivescreen_terminal(0, 1000)
+        attest.assert_not_called()
 
 
 def test_queen_hivescreen_checks_socket_and_terminal_held_by_the_same_server(tmp_path):

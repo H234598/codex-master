@@ -370,8 +370,17 @@ def _revalidate_prepared_session(
     return None, owned_resume
 
 
+def _require_queen_terminal(terminal: int, uid: int, error: str, *, hivescreen: bool) -> None:
+    if not os.isatty(terminal) or os.tcgetpgrp(terminal) != os.getpgrp():
+        raise QueenRuntimeError(error)
+    if hivescreen:
+        require_hivescreen_terminal(terminal, uid)
+    elif os.fstat(terminal).st_uid != uid:
+        raise QueenRuntimeError(error)
+
+
 def _queen_home_owner(
-    info: os.stat_result, codex_home: Path, cwd: Path, terminal: int
+    info: os.stat_result, codex_home: Path, cwd: Path, terminal: int, *, hivescreen: bool,
 ) -> pwd.struct_passwd:
     account = pwd.getpwuid(info.st_uid)
     if (
@@ -381,11 +390,9 @@ def _queen_home_owner(
         or codex_home.resolve(strict=True) != codex_home
         or not cwd.is_absolute()
         or not cwd.is_dir()
-        or not os.isatty(terminal)
-        or os.fstat(terminal).st_uid != info.st_uid
-        or os.tcgetpgrp(terminal) != os.getpgrp()
     ):
         raise QueenRuntimeError("queen_resume_scope_unconfirmed")
+    _require_queen_terminal(terminal, info.st_uid, "queen_resume_scope_unconfirmed", hivescreen=hivescreen)
     return account
 
 
@@ -408,6 +415,7 @@ def supervise_prepared_queen(
     registered_root: Path | None = None,
     owned_resume: QueenResumeSource | None = None,
     release_guard: Callable[[], AbstractContextManager[object]] = nullcontext,
+    hivescreen: bool = False,
 ) -> int:
     """Keep the chosen credential and role alive until the exact Codex process exits."""
     if (
@@ -435,7 +443,7 @@ def supervise_prepared_queen(
         owner.callback(os.close, home_fd)
         info = os.fstat(home_fd)
         identity = DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
-        account = _queen_home_owner(info, runtime.codex_home, cwd, terminal)
+        account = _queen_home_owner(info, runtime.codex_home, cwd, terminal, hivescreen=hivescreen)
         manager = home_manager or QueenRuntimeHomeManager(
             state_root=Path(account.pw_dir) / ".local/state/codex-master-mcp",
         )
@@ -782,14 +790,10 @@ def launch_registered_queen(
         )
     release_root = home / ".local/lib/the-hive-runtime"
     manager = QueenRuntimeHomeManager(state_root=home / ".local/state/codex-master-mcp")
-    if (
-        not os.isatty(terminal)
-        or os.fstat(terminal).st_uid != account.pw_uid
-        or os.tcgetpgrp(terminal) != os.getpgrp()
-    ):
-        raise QueenRuntimeError("queen_operator_terminal_unavailable")
-    if generation.queen_hivescreen:
-        require_hivescreen_terminal(terminal, account.pw_uid)
+    _require_queen_terminal(
+        terminal, account.pw_uid, "queen_operator_terminal_unavailable",
+        hivescreen=generation.queen_hivescreen,
+    )
     active_release = _current_release_guard(generation)
     with active_release():
         layout = attest_supervised_mcp_release(
@@ -879,8 +883,6 @@ def launch_registered_queen(
         binding = authority.attest(profile_id)
         held.enter_context(hold_root_native_codex(executable, digest))
         working_root = Path(scope["working_root"])
-        if generation.queen_hivescreen:
-            require_hivescreen_terminal(terminal, account.pw_uid)
         return supervise_prepared_queen(
             runtime,
             authority,
@@ -898,4 +900,5 @@ def launch_registered_queen(
             home_manager=manager,
             owned_resume=owned_resume,
             release_guard=active_release,
+            hivescreen=generation.queen_hivescreen,
         )

@@ -27,7 +27,7 @@ def _sudo_terminal_relay(child: int, parent: int) -> bool:
     )
 
 
-def _screen_ancestor(pid: int, terminal_device: int) -> tuple[int, int]:
+def _screen_ancestor(pid: int, terminal_device: int) -> tuple[int, int, bool]:
     parent, tty = _terminal_parent(pid)
     if not tty or tty != terminal_device:
         raise _unverified()
@@ -37,7 +37,7 @@ def _screen_ancestor(pid: int, terminal_device: int) -> tuple[int, int]:
             break
         next_parent, next_tty = _terminal_parent(parent)
         if not next_tty:
-            return parent, tty
+            return parent, tty, sudo_relay
         if next_tty != tty:
             if sudo_relay or not _sudo_terminal_relay(pid, parent):
                 raise _unverified()
@@ -114,7 +114,10 @@ def _attest_screen_server(pid: int, tty: int, uid: int) -> None:
 def require_hivescreen_terminal(terminal: int, uid: int) -> None:
     """Require the foreground terminal to lead to the registered Screen socket."""
     try:
-        pid, tty = _screen_ancestor(os.getpid(), os.fstat(terminal).st_rdev)
+        info = os.fstat(terminal)
+        pid, tty, sudo_relay = _screen_ancestor(os.getpid(), info.st_rdev)
+        if info.st_uid != uid and (info.st_uid != 0 or not sudo_relay):
+            raise _unverified()
         _attest_screen_server(pid, tty, uid)
     except (IndexError, OSError, ValueError) as error:
         raise _unverified() from error
