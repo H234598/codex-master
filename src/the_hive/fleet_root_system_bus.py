@@ -298,6 +298,7 @@ from the_hive.fleet_worker_project_handoff import (
     WORKER_PLAN_PROJECT_FRAME,
     WORKER_RETURN_PROJECT_FRAME,
     WorkerProjectHandoff,
+    WorkerProjectHandoffError,
     WorkerRuntimeUse,
     _require_project_owner_peer,
     receive_worker_project_prepared,
@@ -5465,12 +5466,26 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
     print(f"HIVE_V1_NATIVE_COMPLETION {line}", flush=True)
 
 
+_WORKER_PROJECT_DIAGNOSTIC_CODES = frozenset({
+    "native_worker_project_lease_unverified",
+    "worker_project_handoff_invalid",
+    "worker_project_owner_deadline",
+    "worker_project_owner_unverified",
+    "worker_project_permission_receipt_changed",
+    "worker_project_scope_changed",
+})
+
+
 def _report_control2_failure(error: Exception) -> None:
     code = type(error).__name__
     if type(error) is RootSystemBusError:
         code = error.code
     elif type(error) is NativeCodexReadbackError and error.stage is not None:
         code = error.stage
+    elif type(error) is WorkerProjectHandoffError and len(error.args) == 1:
+        detail = error.args[0]
+        if type(detail) is str and detail in _WORKER_PROJECT_DIAGNOSTIC_CODES:
+            code = detail
     if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
         try:
             print(f"HIVE_CONTROL2_FAILURE {code}", file=sys.stderr, flush=True)
