@@ -157,10 +157,14 @@ def reconciled_host(generation: int = GENERATION) -> FleetRootRuntimeHost:
 def test_worker_project_diagnostics_only_report_allowlisted_codes(capsys):
     error = system_bus.WorkerProjectHandoffError
     system_bus._report_control2_failure(error("native_worker_project_lease_unverified"))
+    system_bus._report_control2_failure(error("worker_project_handoff_invalid"))
+    system_bus._report_control2_failure(error("worker_authorization_invalid"))
     system_bus._report_control2_failure(error("private_token"))
     system_bus._report_control2_failure(error(["not a diagnostic code"]))
     assert capsys.readouterr().err.splitlines() == [
         "HIVE_CONTROL2_FAILURE native_worker_project_lease_unverified",
+        "HIVE_CONTROL2_FAILURE worker_project_handoff_invalid",
+        "HIVE_CONTROL2_FAILURE worker_authorization_invalid",
         "HIVE_CONTROL2_FAILURE WorkerProjectHandoffError",
         "HIVE_CONTROL2_FAILURE WorkerProjectHandoffError",
     ]
