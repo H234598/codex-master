@@ -80,55 +80,59 @@ def _restore_worker(
 
 
 def _archive_writer_crashes_with_locked_child(
-    state_root: str,
+    owner: OwnerFixture,
     binding: WorktreeBinding,
     archive_root: str,
     release_marker: str,
     channel: object,
 ) -> None:
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    claim = lifecycle.claim_maintenance(binding, now=100)
-    lifecycle.advance_maintenance_phase(claim, phase="archiving")
-    lock_fd = os.open(archive_root, os.O_RDONLY | os.O_DIRECTORY)
-    fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    lifecycle._bind_maintenance_archive_lock(claim, Path(archive_root), lock_fd)
-    child_code = (
-        "import os,sys,time; marker=sys.argv[1]; "
-        "exec('while not os.path.exists(marker):\\n time.sleep(0.01)')"
-    )
-    child = subprocess.Popen(
-        [sys.executable, "-c", child_code, release_marker],
-        pass_fds=maintenance_module._maintenance_pass_fds(lock_fd, ()),
-        close_fds=True,
-    )
-    channel.send((os.getpid(), child.pid, claim.revision, claim.fence))
-    os._exit(0)
+    with owner.bindings():
+        lifecycle = owner.open()
+        claim = lifecycle.claim_maintenance(binding, now=100)
+        lifecycle.advance_maintenance_phase(claim, phase="archiving")
+        lock_fd = os.open(archive_root, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        lifecycle._bind_maintenance_archive_lock(claim, Path(archive_root), lock_fd)
+        child_code = (
+            "import os,sys,time; marker=sys.argv[1]; deadline=time.monotonic()+35; "
+            "exec('while not os.path.exists(marker) and time.monotonic() < deadline:\\n time.sleep(0.01)')"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", child_code, release_marker],
+            pass_fds=maintenance_module._maintenance_pass_fds(lock_fd, ()),
+            close_fds=True,
+        )
+        channel.send((os.getpid(), child.pid, claim.revision, claim.fence))
+        os._exit(0)
+
 
 
 def _recover_after_archive_lock(
-    state_root: str,
+    owner: OwnerFixture,
     binding: WorktreeBinding,
     archive_root: str,
     channel: object,
 ) -> None:
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    channel.send("waiting")
-    claim = maintenance_module._recover_maintenance_claim_under_archive_lock(
-        lifecycle, binding, now=200
-    )
-    try:
-        lifecycle.maintenance_operation_for_claim(claim)
-    except Exception as exc:
-        operation_error = str(exc)
-    else:
-        operation_error = "operation unexpectedly available"
-    try:
-        lifecycle.finish_maintenance(claim, outcome="recovered")
-    except Exception as exc:
-        finish_error = str(exc)
-    else:
-        finish_error = "finish unexpectedly succeeded"
-    channel.send((claim.revision, claim.fence, operation_error, finish_error))
+    with owner.bindings():
+        lifecycle = owner.open()
+        channel.send("waiting")
+        claim = maintenance_module._recover_maintenance_claim_under_archive_lock(
+            lifecycle, binding, now=200
+        )
+        try:
+            lifecycle.maintenance_operation_for_claim(claim)
+        except Exception as exc:
+            operation_error = str(exc)
+        else:
+            operation_error = "operation unexpectedly available"
+        try:
+            lifecycle.finish_maintenance(claim, outcome="recovered")
+        except Exception as exc:
+            finish_error = str(exc)
+        else:
+            finish_error = "finish unexpectedly succeeded"
+        channel.send((claim.revision, claim.fence, operation_error, finish_error))
+
 
 
 def _temporary_handoff_writer_crashes_with_locked_child(
@@ -2427,27 +2431,37 @@ def test_archive_error_finally_keeps_lock_until_started_child_exits(
             os.close(challenger_fd)
 
 
+@pytest.fixture
+def archive_crash_owner(tmp_path: Path):
+    owner = create_owner_fixture(tmp_path / "archive-owner")
+    try:
+        binding = owner.binding
+        with owner.bindings():
+            owner.store._record_created_worktree(binding, owner.attestation)
+            _finish_fixture_use(owner.store, binding, now=int(time.time()) - 31 * 86400)
+        project = owner.runtime.repositories.get("repo-one")
+        archive_root = project.project_container / ".hive" / "archives"
+        archive_root.mkdir(mode=0o700, exist_ok=True)
+    finally:
+        owner.close()
+    release_marker = tmp_path / "release-child"
+    try:
+        yield owner, archive_root, release_marker
+    finally:
+        release_marker.touch(exist_ok=True)
+
+
 def test_archive_child_keeps_lock_after_writer_crash_until_handoff_to_hold(
-    tmp_path: Path,
+    archive_crash_owner,
 ) -> None:
     context = multiprocessing.get_context("fork")
-    project = tmp_path / "project"
-    project.mkdir()
-    source_parent = tmp_path / "sources"
-    source_parent.mkdir()
-    source, binding, lifecycle, policy = _small_linked_worktree_fixture(
-        project, source_parent, tmp_path / "state"
-    )
-    del source, lifecycle
-    archive_root = policy.archive_root
-    archive_root.mkdir(mode=0o700)
-    state_root = tmp_path / "state" / "lifecycle"
-    release_marker = tmp_path / "release-child"
+    owner, archive_root, release_marker = archive_crash_owner
+    binding = owner.binding
     writer_recv, writer_send = context.Pipe(duplex=False)
     writer = context.Process(
         target=_archive_writer_crashes_with_locked_child,
         args=(
-            str(state_root),
+            owner,
             binding,
             str(archive_root),
             str(release_marker),
@@ -2469,7 +2483,7 @@ def test_archive_child_keeps_lock_after_writer_crash_until_handoff_to_hold(
         recovery_recv, recovery_send = context.Pipe(duplex=False)
         recovery = context.Process(
             target=_recover_after_archive_lock,
-            args=(str(state_root), binding, str(archive_root), recovery_send),
+            args=(owner, binding, str(archive_root), recovery_send),
         )
         recovery.start()
         recovery_send.close()
@@ -2490,33 +2504,28 @@ def test_archive_child_keeps_lock_after_writer_crash_until_handoff_to_hold(
     assert fence > old_fence
     assert operation_error == "maintenance_recovery_hold"
     assert finish_error == "maintenance_operation_incomplete"
-    reopened = WorktreeLifecycleStore(HiveStateStore(state_root))
-    claim = reopened.snapshot().maintenance_claims[0]
-    assert claim.owner_process.pid != old_pid
+    try:
+        with owner.bindings():
+            reopened = owner.open()
+            claim = reopened.snapshot().maintenance_claims[0]
+            assert claim.owner_process.pid != old_pid
+    finally:
+        owner.close()
 
 
 def test_recovery_rejects_caller_selected_private_root_while_archive_child_lives(
-    tmp_path: Path,
+    archive_crash_owner,
 ) -> None:
     context = multiprocessing.get_context("fork")
-    project = tmp_path / "project"
-    project.mkdir()
-    source_parent = tmp_path / "sources"
-    source_parent.mkdir()
-    _source, binding, _lifecycle, policy = _small_linked_worktree_fixture(
-        project, source_parent, tmp_path / "state"
-    )
-    archive_root = policy.archive_root
-    archive_root.mkdir(mode=0o700)
-    wrong_root = project / ".wrong-private-root"
+    owner, archive_root, release_marker = archive_crash_owner
+    binding = owner.binding
+    wrong_root = archive_root.parent / ".wrong-private-root"
     wrong_root.mkdir(mode=0o700)
-    state_root = tmp_path / "state" / "lifecycle"
-    release_marker = tmp_path / "release-child"
     writer_recv, writer_send = context.Pipe(duplex=False)
     writer = context.Process(
         target=_archive_writer_crashes_with_locked_child,
         args=(
-            str(state_root),
+            owner,
             binding,
             str(archive_root),
             str(release_marker),
@@ -2535,20 +2544,22 @@ def test_recovery_rejects_caller_selected_private_root_while_archive_child_lives
     try:
         with pytest.raises(BlockingIOError):
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root))
-        try:
-            maintenance_module._recover_maintenance_claim_under_archive_lock(
-                wrong_root, lifecycle, binding, now=200
-            )
-        except (MaintenanceError, TypeError):
-            denied = True
-        else:
-            denied = False
-        assert denied, "recovery accepted a caller-selected private root"
-        root_record = lifecycle._maintenance_archive_lock_for_recovery(binding)
-        assert root_record[0] == archive_root
-        assert lifecycle.snapshot().maintenance_claims[0].owner_process.pid == _old_pid
+        with owner.bindings():
+            lifecycle = owner.open()
+            try:
+                maintenance_module._recover_maintenance_claim_under_archive_lock(
+                    wrong_root, lifecycle, binding, now=200
+                )
+            except (MaintenanceError, TypeError):
+                denied = True
+            else:
+                denied = False
+            assert denied, "recovery accepted a caller-selected private root"
+            root_record = lifecycle._maintenance_archive_lock_for_recovery(binding)
+            assert root_record[0] == archive_root
+            assert lifecycle.snapshot().maintenance_claims[0].owner_process.pid == _old_pid
     finally:
+        owner.close()
         release_marker.write_text("release", encoding="ascii")
         os.close(lock_fd)
     assert child_pid > 0
@@ -3143,35 +3154,14 @@ def test_temp_recovery_waits_for_crashed_writer_child_lock_and_preserves_inode(
 
 
 def test_temp_recover_cli_restores_quarantined_source_by_canonical_owner(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    registered_archive_cli,
 ) -> None:
-    root, _worktree, worktree_root, lifecycle, binding = _canonical_temp_owner_fixture(
-        tmp_path
-    )
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    monkeypatch.setattr(
-        server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
-    )
-    temp_root = tmp_path / "tmp-source"
-    temp_root.mkdir()
-    producer = _create_ended_temp_producer(
-        lifecycle, binding, temp_root, now=int(time.time())
-    )
-    (producer / "state.json").write_text("restore after writer crash\n")
-    policy = ProjectPolicy(
-        source_root=binding.canonical_source_path,
-        allowed_source_roots=(worktree_root,),
-        archive_root=root / ".hive-archive",
-    )
-    candidate = next(
-        item
-        for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-        if item.temporary and item.source == producer
-    )
-    claim = lifecycle.claim_maintenance(binding, now=int(time.time()))
+    producer, candidate, policy, lifecycle = registered_archive_cli
+    original = producer.stat()
+    payload = (producer / "payload.txt").read_bytes()
+    claim = lifecycle.claim_maintenance(candidate.binding, now=int(time.time()))
     lifecycle.advance_maintenance_phase(claim, phase="archiving")
     receipt = maintenance_module.archive_temporary_candidate(
         candidate, policy=policy, lifecycle=lifecycle, claim=claim
@@ -3204,7 +3194,7 @@ def test_temp_recover_cli_restores_quarantined_source_by_canonical_owner(
             "worktree-maintenance",
             "recover",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(producer),
         ]
@@ -3213,9 +3203,8 @@ def test_temp_recover_cli_restores_quarantined_source_by_canonical_owner(
     assert exit_code == 0
     result = json.loads(capsys.readouterr().out)
     assert result["phase"] == "source_restored"
-    assert (producer / "state.json").read_text(
-        encoding="utf-8"
-    ) == "restore after writer crash\n"
+    assert os.path.samestat(original, producer.stat())
+    assert (producer / "payload.txt").read_bytes() == payload
     assert not quarantine_claim.exists()
     assert not lifecycle.snapshot().maintenance_claims
 
