@@ -1247,19 +1247,19 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                 or certificate["native_parent"] != self.native_certificate["native_parent"]):
             raise HiveStateError("lifecycle_native_source_changed")
         inputs = []
+        native_parent = _open_data_directory(self.native_registry_path.parent)
+        stack.callback(native_parent.close)
+        directory = _open_data_directory(Path(self.pin_root))
+        stack.callback(directory.close)
         for index, item in enumerate(certificate["files"]):
             path = Path(item["path"])
             if index and path.parent != Path(self.pin_root):
                 raise HiveStateError("lifecycle_native_certificate_invalid")
-            parent = _open_data_directory(path.parent)
-            stack.callback(parent.close)
-            value = _SourceInput(parent, path.name)
+            value = _SourceInput(directory if index else native_parent, path.name)
             stack.callback(value.close)
             inputs.append(value)
             if digest(value.content) != item["digest"] or _native_stamp(os.fstat(value.fd)) != item["stamp"]:
                 raise HiveStateError("lifecycle_native_source_changed")
-        directory = _open_data_directory(Path(self.pin_root))
-        stack.callback(directory.close)
         info = os.fstat(directory.fd)
         if (_native_stamp(info)[:5] != certificate["pin_identity"]
                 or [info.st_mtime_ns, info.st_ctime_ns] != certificate["pin_stamp"]
@@ -1276,6 +1276,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         self.heads = tuple((kind, path, native_head if kind == "native" else head) for kind, path, head in self.heads)
         previous.close()
 
+    @_hold_mount_observation()
     def _match_native(self, certificate):
         with self._input_guard:
             if certificate != self.native_certificate:
