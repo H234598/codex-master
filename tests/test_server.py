@@ -49196,7 +49196,11 @@ class NativeAgentRegistryTest(unittest.TestCase):
                     }
                 ],
             ):
-                with self.subTest(state=state), tempfile.TemporaryDirectory() as tmpdir:
+                with (
+                    self.subTest(state=state),
+                    tempfile.TemporaryDirectory() as tmpdir,
+                    _native_registry_lifecycle_owner(Path(tmpdir)),
+                ):
                     root = Path(tmpdir) / "state"
                     with (
                         patch("the_hive.server.STATE_ROOT", root),
@@ -49211,7 +49215,6 @@ class NativeAgentRegistryTest(unittest.TestCase):
                         ),
                         patch("the_hive.server.time.time", return_value=1_000.0),
                     ):
-                        root.mkdir()
                         server_module._write_native_agent_registry(
                             {
                                 "schema_version": 2,
