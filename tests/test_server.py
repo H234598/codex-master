@@ -48346,7 +48346,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         self.assertEqual(stored["agents"][0]["activity_state"], "active")
 
     def test_subagent_stop_removes_matching_parent_and_agent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48394,7 +48397,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 )
 
     def test_session_end_marks_matching_children_unconfirmed(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48560,7 +48566,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         self.assertEqual(insufficient["bridge_state"], "degraded")
 
     def test_native_status_requires_concrete_expected_parent_session_ids(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48599,7 +48608,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         self.assertEqual(missing["bridge_state"], "degraded")
 
     def test_hook_session_id_maps_to_trusted_managed_tmux_identity(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             home = Path(tmpdir) / "managed-q1"
             inventory = SimpleNamespace(
@@ -48643,7 +48655,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_untrusted_or_missing_home_identity_keeps_native_coverage_fail_closed(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             inventory = SimpleNamespace(
                 agents={
@@ -48692,7 +48707,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         )
 
     def test_matching_home_without_verified_running_tmux_stays_unbound(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             home = Path(tmpdir) / "managed-q1"
             inventory = SimpleNamespace(
@@ -48731,7 +48749,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         self.assertNotIn("managed_session", stored["sessions"][0])
 
     def test_native_status_does_not_count_fresh_ended_session_as_coverage(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48761,7 +48782,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_native_status_requires_active_coverage_for_every_expected_parent(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48793,7 +48817,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         )
 
     def test_spawn_admission_keeps_ended_session_coverage_observational(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48877,7 +48904,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         )
 
     def test_status_marks_stale_and_prunes_retention(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48903,7 +48933,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 self.assertEqual(dropped["agents"], [])
 
     def test_status_limits_public_lines_and_overflow(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48931,7 +48964,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 self.assertEqual(status["counts"]["overflow"], 1)
 
     def test_registry_retains_sixty_five_records_before_storage(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -48981,7 +49017,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 "agent_type": "worker",
             },
         ]
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
@@ -49193,7 +49232,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_native_spawn_reservation_ttl_prunes_without_permanent_degraded_state(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49226,7 +49268,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", lock_path),
                 patch("the_hive.server.time.time", return_value=1_000.0),
             ):
-                with server_module.native_agent_registry_lock():
+                with (
+                    server_module._hold_server_lifecycle_inputs(),
+                    server_module.native_agent_registry_lock(),
+                ):
                     registry, state = server_module._read_native_agent_registry()
                     self.assertEqual(len(registry["reservations"]), 1)
                     server_module._write_native_agent_registry(registry)
@@ -49302,7 +49347,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_subagent_start_without_reservation_counts_active_conservatively(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             with (
                 patch("the_hive.server.STATE_ROOT", root),
@@ -49490,7 +49538,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
         assignment_id = "019fc541-a1e2-7a63-a4bf-b307fcb78458"
         reservation_id = "019fc541-a1e2-7a63-a4bf-b307fcb78459"
         now = 1_000.0 + server_module.NATIVE_AGENT_RESERVATION_TTL_SECONDS + 1
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49543,7 +49594,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_replacement_reservation_is_zero_while_bound_session_runs_and_one_after_stop(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49596,7 +49650,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_replacement_reservation_uses_managed_session_identity_not_session_metrics(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49639,7 +49696,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_replacement_reservation_ignores_running_total_but_rejects_duplicate(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49691,7 +49751,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 registry["reservations"][0]["managed_session"], "q3-session"
             )
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             with (
                 patch("the_hive.server.STATE_ROOT", root),
@@ -49728,7 +49791,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_replacement_reservation_token_is_bound_to_session_and_ttl(self) -> None:
         reservation_id = "019fc541-a1e2-7a63-a4bf-b307fcb78457"
         session_id = "019fc541-a1e2-7a63-a4bf-b307fcb78458"
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             with (
                 patch("the_hive.server.STATE_ROOT", root),
@@ -49804,7 +49870,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
             "created_at": 1_000.0,
             "parent_session_id": "019fc541-a1e2-7a63-a4bf-b307fcb78460",
         }
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49853,7 +49922,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
 
     def test_replacement_failure_reservation_counts_until_ttl(self) -> None:
         reservation_id = "019fc541-a1e2-7a63-a4bf-b307fcb78457"
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             root = Path(tmpdir) / "state"
             record_path = root / "native-agents.json"
             lock_path = root / "locks" / "native.lock"
@@ -49897,6 +49969,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", lock_path),
                 patch("the_hive.server.time.time", return_value=1_031.0),
+                server_module._hold_server_lifecycle_inputs(),
                 server_module.native_agent_registry_lock(),
             ):
                 registry, state = server_module._read_native_agent_registry()
