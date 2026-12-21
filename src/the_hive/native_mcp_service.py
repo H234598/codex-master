@@ -236,7 +236,7 @@ def _managed_worker_project_owner(
             prepare_teamlead_runner_once, prepare_worker_project_handoff_once, qualify_worker_gpt1,
             return_worker_project_once,
         )
-        from the_hive.fleet_root_system_bus import RootSystemBusError
+        from the_hive.fleet_root_system_bus import RootSystemBusError, _report_control2_failure
 
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
     from the_hive.fleet_control_release_v2 import decode_control_release_v2
@@ -274,7 +274,11 @@ def _managed_worker_project_owner(
             broker_pidfd, credentials, operation,
         ):
             if operation not in _OWNER_REQUEST_FRAMES:
-                prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
+                try:
+                    prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
+                except (OSError, ValueError, RuntimeError) as error:
+                    _report_control2_failure(error)
+                    raise
                 return
             order = receive_worker_owner_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
             require_broker = partial(_require_live, broker_pidfd)

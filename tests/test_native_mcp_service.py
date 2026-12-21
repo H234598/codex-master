@@ -124,7 +124,8 @@ class NativeMcpServiceTests(unittest.TestCase):
             os.close(pidfd)
 
     def test_managed_worker_project_owner_binds_the_configured_operator(self):
-        from contextlib import nullcontext
+        from contextlib import nullcontext, redirect_stderr
+        from io import StringIO
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
         from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff, native_mcp_service
@@ -165,6 +166,15 @@ class NativeMcpServiceTests(unittest.TestCase):
                 borrow.assert_called_once_with(
                     "request", 18, 123, image=host_image, uid=1000, gid=1000, home="/home/operator", user="operator",
                 )
+
+                error = fleet_worker_project_handoff.WorkerProjectHandoffError(
+                    "worker_project_owner_deadline",
+                )
+                prepare.side_effect = error
+                with redirect_stderr(StringIO()) as stderr, self.assertRaises(type(error)) as raised:
+                    owner(channel)
+                self.assertIs(raised.exception, error)
+                self.assertEqual(stderr.getvalue(), "HIVE_CONTROL2_FAILURE worker_project_owner_deadline\n")
 
     def test_managed_worker_owner_serves_home_operations_on_its_existing_socket(self):
         import socket
