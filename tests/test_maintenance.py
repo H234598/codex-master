@@ -2057,6 +2057,33 @@ def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
         lifecycle.assert_claim(claim)
 
 
+def test_archive_tar_entry_budget_covers_small_files_and_pax_attributes(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(64):
+        (source / f"small-{index}").write_bytes(b"x")
+    extended = source / ("long-" + "x" * 150)
+    extended.write_bytes(b"x")
+    os.setxattr(extended, "user.hive_test", b"value" * 700)
+
+    entries = _tree_manifest(source)
+    archive = tmp_path / "fixture.tar"
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        maintenance_module._tar_create(fd, archive, exclude_git=False)
+    finally:
+        os.close(fd)
+
+    entry_budget = sum(
+        maintenance_module._archive_tar_entry_space(entry) for entry in entries
+    )
+    tar_record_bytes = 20 * 512
+    assert archive.stat().st_size <= entry_budget + tar_record_bytes
+    assert entry_budget > 2 * 1024 * len(entries)
+
+
 def test_temporary_archive_rechecks_disk_reserve_under_archive_lock(
     registered_archive_producer,
 ) -> None:

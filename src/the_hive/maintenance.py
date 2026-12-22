@@ -991,23 +991,42 @@ def _require_net_reclaim(
         raise MaintenanceNetSavingsUnproven("maintenance_net_savings_unproven")
 
 
+def _archive_tar_entry_space(entry: Mapping[str, Any]) -> int:
+    """Budget GNU tar's separate headers, PAX records and padded file data."""
+    extents = entry.get("sparse_extents", ())
+    # Paths and attribute values are recorded in the manifest. PAX adds its
+    # own names and framing, and can write POSIX ACLs again as text.
+    pax_bytes = (
+        1024
+        + 2 * len(_json_bytes(dict(entry)))
+        + 128 * len(entry["xattrs"])
+        + sum(
+            64 * len(value)
+            for name, value in entry["xattrs"].items()
+            if name in {"system.posix_acl_access", "system.posix_acl_default"}
+        )
+    )
+    # GNU tar's sparse map starts on a new block before the stored extents.
+    sparse_map_bytes = 64 * len(extents) + 32 if extents else 0
+    data_bytes = sum(length for _, length in extents)
+    return 1024 + sum(
+        (size + 511) // 512 * 512
+        for size in (pax_bytes, sparse_map_bytes, data_bytes)
+    )
+
+
 def _archive_space_estimate(*trees: list[dict[str, Any]]) -> int:
     """Estimate peak space for archived data, pinned copies and a restore."""
-    data_bytes = sum(
-        length
-        for entries in trees
-        for entry in entries
-        if entry["kind"] == "file"
-        for _offset, length in entry["sparse_extents"]
-    )
-    entry_count = sum(map(len, trees))
-    archive_bytes = (
-        data_bytes
-        + entry_count * 1024
-        + sum(len(_json_bytes(entries)) for entries in trees)
-        + 4 * 1024 * 1024
-    )
-    restore_bytes = data_bytes + entry_count * 4096
+    archive_bytes = sum(len(_json_bytes(entries)) for entries in trees)
+    archive_bytes += 4 * 1024 * 1024
+    restore_bytes = 0
+    for entries in trees:
+        for entry in entries:
+            archive_bytes += _archive_tar_entry_space(entry)
+            restore_bytes += 4096 + sum(
+                ((offset + length + 4095) // 4096 - offset // 4096) * 4096
+                for offset, length in entry.get("sparse_extents", ())
+            )
     return 2 * archive_bytes + restore_bytes
 
 
