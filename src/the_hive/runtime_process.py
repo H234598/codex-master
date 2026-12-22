@@ -3458,6 +3458,9 @@ class ProjectProducer:
                 write_scope_store,
                 write_scope,
             )
+        # Reject disk pressure before recording a run or creating directories.
+        disk_location = access.location("tmp/disk", object_id=run_id)
+        _producer_disk_budget(disk_location.dir_fd, amount)
         instance.run = store.prepare_producer_run(
             registry,
             access,
