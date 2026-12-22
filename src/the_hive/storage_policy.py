@@ -52,8 +52,9 @@ class StoragePolicy:
     tmpfs_default_inodes: int = 65536
     tmpfs_mount_options: tuple[str, ...] = ("nodev", "nosuid", "noexec")
     host_tmpfs_ram_divisor: int = 2
-    disk_reserve_percent: int = 5
+    disk_reserve_percent: int = 10
     disk_reserve_min_bytes: int = 10737418240
+    filesystem_metadata_reserve_percent: int = 5
     general_tmp_usage_percent: tuple[int, int, int] = (70, 80, 90)
     project_usage_percent: tuple[int, int, int] = (85, 90, 95)
     cache_budget_bytes: int = 5368709120
@@ -68,7 +69,7 @@ class StoragePolicy:
         return _byte_count(physical_ram_bytes) // self.host_tmpfs_ram_divisor
 
     def disk_reserve_bytes(self, filesystem_bytes: int) -> int:
-        """Round the independent five-percent filesystem reserve upward."""
+        """Round the free data-space reserve upward."""
         percentage = (
             _byte_count(filesystem_bytes) * self.disk_reserve_percent + 99
         ) // 100
