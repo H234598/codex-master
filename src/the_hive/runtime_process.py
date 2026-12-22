@@ -3187,7 +3187,7 @@ def _producer_disk_budget(fd: int, amount: int = 0) -> dict[str, object]:
     )
     if remaining <= 0:
         raise BoundedProcessError("producer_disk_reserve_unavailable")
-    margin = STORAGE_POLICY.disk_reserve_percent
+    margin = STORAGE_POLICY.filesystem_metadata_reserve_percent
     result: dict[str, object] = {
         "free_disk_bytes": free,
         "remaining_disk_bytes": remaining,

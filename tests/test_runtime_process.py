@@ -29,6 +29,45 @@ requires_user_systemd = pytest.mark.skipif(
 )
 
 
+def test_producer_disk_budget_applies_data_reserve_separately_from_metadata(
+    tmp_path, monkeypatch
+):
+    from the_hive import runtime_process
+
+    gib = 1 << 30
+    stats = SimpleNamespace(
+        f_blocks=1024, f_frsize=gib, f_bavail=105, f_files=0, f_favail=0
+    )
+    monkeypatch.setattr(runtime_process.os, "fstatvfs", lambda _fd: stats)
+    monkeypatch.setattr(runtime_process, "_producer_unique_mount_id", lambda _fd: 1)
+    monkeypatch.setattr(
+        runtime_process, "_producer_require_disk", lambda _fd: 0x9123683E
+    )
+    monkeypatch.setattr(
+        runtime_process,
+        "_producer_btrfs_space",
+        lambda _fd: [
+            {"flags": 1, "total_bytes": 1000, "used_bytes": 500},
+            {"flags": 2, "total_bytes": 1000, "used_bytes": 500},
+            {"flags": 4, "total_bytes": 1000, "used_bytes": 945},
+            {"flags": 1 << 49, "total_bytes": 50, "used_bytes": 0},
+        ],
+    )
+
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        observed = runtime_process._producer_disk_budget(fd, amount=gib)
+        assert observed["remaining_disk_bytes"] == 104 * gib - (1024 * gib + 9) // 10
+        assert observed["inode_mode"] == "btrfs_dynamic"
+        assert observed["capacity_reserved"] is False
+        with pytest.raises(
+            runtime_process.BoundedProcessError, match="producer_disk_reserve_unavailable"
+        ):
+            runtime_process._producer_disk_budget(fd, amount=3 * gib)
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize("failure", [None, "missing", "duplicate", "wrong_phase"])
 def test_producer_mount_packet_binds_only_exact_keeper_descriptors(failure):
     from the_hive.runtime_layout import RUNTIME_PRODUCER_ABI
