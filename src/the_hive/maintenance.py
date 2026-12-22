@@ -1015,7 +1015,9 @@ def _archive_tar_entry_space(entry: Mapping[str, Any]) -> int:
     )
 
 
-def _archive_space_estimate(*trees: list[dict[str, Any]]) -> int:
+def _archive_space_estimate(
+    *trees: list[dict[str, Any]], allocation_unit: int
+) -> int:
     """Estimate peak space for archived data, pinned copies and a restore."""
     archive_bytes = sum(len(_json_bytes(entries)) for entries in trees)
     archive_bytes += 4 * 1024 * 1024
@@ -1023,20 +1025,24 @@ def _archive_space_estimate(*trees: list[dict[str, Any]]) -> int:
     for entries in trees:
         for entry in entries:
             archive_bytes += _archive_tar_entry_space(entry)
-            restore_bytes += 4096 + sum(
-                ((offset + length + 4095) // 4096 - offset // 4096) * 4096
+            restore_bytes += allocation_unit + sum(
+                (
+                    (offset + length + allocation_unit - 1) // allocation_unit
+                    - offset // allocation_unit
+                )
+                * allocation_unit
                 for offset, length in entry.get("sparse_extents", ())
             )
     return 2 * archive_bytes + restore_bytes
 
 
-def _require_archive_space(target: Path | int, required: int) -> None:
+def _require_archive_space(target: Path | int, *trees: list[dict[str, Any]]) -> None:
     try:
-        usage = shutil.disk_usage(target)
-        reserve = STORAGE_POLICY.disk_reserve_bytes(usage.total)
+        filesystem = os.statvfs(target)
+        _, headroom = STORAGE_POLICY.disk_headroom_bytes(filesystem)
     except (OSError, ValueError) as exc:
         raise MaintenanceError("archive_space_unavailable") from exc
-    if usage.free - reserve < required:
+    if headroom < _archive_space_estimate(*trees, allocation_unit=filesystem.f_frsize):
         raise MaintenanceError("archive_space_unavailable")
 
 
@@ -1329,8 +1335,7 @@ def _archive_candidate(
     common_fd, common_info, common_mount = _open_tree(common)
     try:
         common_entries = _tree_manifest(common)
-        required_bytes = _archive_space_estimate(current_entries, common_entries)
-        _require_archive_space(archive_root.parent, required_bytes)
+        _require_archive_space(archive_root.parent, current_entries, common_entries)
     except (OSError, MaintenanceError) as exc:
         os.close(source_fd)
         os.close(common_fd)
@@ -1373,7 +1378,7 @@ def _archive_candidate(
             fcntl.flock(root_fd, fcntl.LOCK_EX)
             if claim is not None:
                 lifecycle._bind_maintenance_archive_lock(claim, archive_root, root_fd)
-            _require_archive_space(root_fd, required_bytes)
+            _require_archive_space(root_fd, current_entries, common_entries)
             stage_name = f".stage-{secrets.token_hex(12)}"
             os.mkdir(stage_name, 0o700, dir_fd=root_fd)
             stage_fd = os.open(stage_name, _TREE_FLAGS, dir_fd=root_fd)
@@ -1580,8 +1585,7 @@ def archive_temporary_candidate(
         common_fd, common_info, common_mount = _open_tree(
             candidate.binding.git_common_directory
         )
-        required = _archive_space_estimate(current_entries)
-        _require_archive_space(archive_root.parent, required)
+        _require_archive_space(archive_root.parent, current_entries)
     except (OSError, MaintenanceError) as exc:
         if common_fd >= 0:
             os.close(common_fd)
@@ -1631,7 +1635,7 @@ def archive_temporary_candidate(
                     )
                 if _tree_manifest(source) != current_entries:
                     raise MaintenanceError("source_changed_during_archive")
-                _require_archive_space(root_fd, required)
+                _require_archive_space(root_fd, current_entries)
                 os.mkdir(stage_name, 0o700, dir_fd=root_fd)
                 stage_fd = os.open(stage_name, _TREE_FLAGS, dir_fd=root_fd)
                 stage_path = archive_root / stage_name

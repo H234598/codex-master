@@ -2084,6 +2084,19 @@ def test_archive_tar_entry_budget_covers_small_files_and_pax_attributes(
     assert entry_budget > 2 * 1024 * len(entries)
 
 
+def test_archive_restore_estimate_uses_destination_allocation_unit() -> None:
+    entries = [
+        {"kind": "directory", "xattrs": {}},
+        {"kind": "file", "xattrs": {}, "sparse_extents": [[0, 1]]},
+        {"kind": "file", "xattrs": {}, "sparse_extents": [[65535, 2]]},
+    ]
+    estimate = maintenance_module._archive_space_estimate
+    small_unit, large_unit = 4096, 65536
+    assert estimate(entries, allocation_unit=large_unit) - estimate(
+        entries, allocation_unit=small_unit
+    ) == 6 * (large_unit - small_unit)
+
+
 def test_temporary_archive_rechecks_disk_reserve_under_archive_lock(
     registered_archive_producer,
 ) -> None:
@@ -2095,12 +2108,17 @@ def test_temporary_archive_rechecks_disk_reserve_under_archive_lock(
     reserve = STORAGE_POLICY.disk_reserve_bytes(filesystem_bytes)
     observations = []
 
-    def disk_usage(target):
+    def statvfs(target):
         observations.append(target)
+        unit = 65536 if isinstance(target, int) else 4096
         free = reserve if isinstance(target, int) else filesystem_bytes
-        return SimpleNamespace(total=filesystem_bytes, free=free)
+        return SimpleNamespace(
+            f_blocks=filesystem_bytes // unit,
+            f_bavail=free // unit,
+            f_frsize=unit,
+        )
 
-    with patch("the_hive.maintenance.shutil.disk_usage", side_effect=disk_usage):
+    with patch("the_hive.maintenance.os.statvfs", side_effect=statvfs):
         with pytest.raises(MaintenanceError, match="archive_space_unavailable"):
             maintenance_module.archive_temporary_candidate(
                 candidate, policy=policy, lifecycle=lifecycle
