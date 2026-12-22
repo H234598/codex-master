@@ -58,9 +58,12 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
     this path must not open another Vault lease or build a runtime.
     """
     from the_hive.hive.config import _protection_config
+    from the_hive.hive.lifecycle_boot_observations import (
+        _historical_deny_remount, _historical_foreign_mount_changed,
+    )
     from the_hive.hive.state import VaultProtectionError
 
-    if len(committed_frames) < 3:
+    if len(committed_frames) < 2:
         yield None, None
         return
     earlier, tip = committed_frames[-2:]
@@ -81,7 +84,16 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
 
     successor_raw = config_bytes(successor_frame)
     successor = _protection_config(successor_raw)
-    if boot_id(before) == boot_id(previous) == boot_id(successor):
+    historical_remount = _historical_deny_remount(previous, successor)
+    if (
+        historical_remount is None
+        and boot_id(previous) == boot_id(successor)
+        and _historical_foreign_mount_changed(previous, successor)
+    ):
+        raise VaultProtectionError("historical_remount_scope_changed")
+    if historical_remount is None and (
+        len(committed_frames) < 3 or boot_id(before) == boot_id(previous) == boot_id(successor)
+    ):
         yield None, None
         return
 
@@ -89,6 +101,7 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
         try:
             verify, check_current = _open_vault_boot_predecessor(
                 stack, tip["record_digest"], previous, successor, successor_raw,
+                historical_remount=historical_remount,
             )
         except (OSError, KeyError, ValueError) as error:
             raise VaultProtectionError("vault_protection_boot_predecessor_unqualified") from error
@@ -97,6 +110,8 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
             try:
                 verify()
             except (OSError, KeyError, ValueError) as error:
+                if isinstance(error, VaultProtectionError) and str(error) == "historical_remount_volume_unqualified":
+                    raise
                 raise VaultProtectionError("vault_protection_boot_predecessor_unqualified") from error
 
         yield revalidate, check_current
@@ -119,10 +134,14 @@ def _observed_vault_config(previous, successor, *, needs_bridge):
     return previous
 
 
-def _open_vault_boot_predecessor(stack, record_digest, previous, successor, successor_raw):
+def _open_vault_boot_predecessor(
+    stack, record_digest, previous, successor, successor_raw, *, historical_remount=None,
+):
     from the_hive import server
     from the_hive.hive.config import _validate_protection_current, load_agent_class_catalog_snapshot_bytes
-    from the_hive.hive.lifecycle_boot_observations import _BootProject, _HeldApprovedForeignDenies
+    from the_hive.hive.lifecycle_boot_observations import (
+        _BootProject, _HeldApprovedForeignDenies, _verify_historical_deny_remount_volume,
+    )
     from the_hive.hive.lifecycle_owner import HostLifecycleSource, _node, digest, encode
     from the_hive.hive.principals import PrincipalRegistry
     from the_hive.hive.repositories import _PinnedMetadata, _open_data_directory
@@ -171,7 +190,10 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor, succ
     if needs_bridge:
         _require(digest(catalog.content) == observation["catalog"], "vault_host_catalog_changed")
     classes = load_agent_class_catalog_snapshot_bytes(catalog.content).classes
-    current_config = _observed_vault_config(previous, successor, needs_bridge=needs_bridge)
+    current_config = (
+        successor if historical_remount is not None
+        else _observed_vault_config(previous, successor, needs_bridge=needs_bridge)
+    )
     remount = not needs_bridge and current_config is successor
     # The successor is not accepted yet. Principal generation advances only
     # after this Vault CAS through the separate principal owner.
@@ -269,6 +291,9 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor, succ
     def check_current(raw):
         _require(raw == successor_raw, "vault_host_observation_changed")
         _validate_protection_current(successor, held_metadata=metadata)
+        if historical_remount is not None:
+            _verify_historical_deny_remount_volume(historical_remount)
+            metadata.revalidate_held()
 
     return verify, check_current if remount or approval is not None else None
 

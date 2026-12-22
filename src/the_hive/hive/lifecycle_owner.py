@@ -1139,6 +1139,9 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
 
     def _check_committed_continuation(self, checkpoint, row, projects, *, catalog_digest=None):
         from the_hive.hive.config import _protection_config
+        from the_hive.hive.lifecycle_boot_observations import (
+            _historical_deny_remount, _verify_historical_deny_remount_volume,
+        )
 
         prior = checkpoint.immediate_predecessor()
         accepted = checkpoint.record
@@ -1151,12 +1154,14 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             accepted.get("previous_record_digest") == "sha256:" + observation["record"]
             or committed is not None and committed["witness_digest"] == boot["witness"]
         )
+        historical_remount = _historical_deny_remount(previous, self.config)
         if (
             accepted["config_generation"] != self.config.digest
             or accepted["revision"] != prior["revision"] + 1
             or not (
                 boot_predecessor
                 or added
+                or historical_remount is not None
                 or _only_protected_root_observations_changed(previous, self.config)
                 or _only_host_instruction_digest_changed(previous, self.config)
             )
@@ -1174,6 +1179,8 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         if boot_predecessor:
             self._qualify_boot_registration(checkpoint, prior, previous, row, boot, catalog_digest)
             added = ()
+        if historical_remount is not None:
+            _verify_historical_deny_remount_volume(historical_remount)
         self._revalidate_acquired_inputs()
         _revalidate_project_accesses(projects)
         checkpoint.revalidate()
