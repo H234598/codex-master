@@ -5710,6 +5710,9 @@ class SourceQualityProducer:
                     (target, fd, _QualityGuardLease._identity(os.fstat(fd)))
                 )
             self._validate_targets()
+            # Use the pinned target parent before recording the lifecycle claim.
+            _, _, disk_fd = self._authority.locations["tmp/disk"]
+            _producer_disk_budget(disk_fd)
             self.run = store.prepare_source_quality_run(self, now=int(time.time()))
         except BaseException:
             self._close_prepared_handles(suppress_errors=True)
