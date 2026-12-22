@@ -45,9 +45,13 @@ def test_producer_prepare_checks_disk_before_recording_run(tmp_path, monkeypatch
     owner = object.__new__(resource_cgroup.SystemdDirectChildScopeOwner)
     owner._adapter = owner._profile = None
 
-    monkeypatch.setattr(runtime_process, "_producer_native_entry", lambda _: (None, None))
+    monkeypatch.setattr(
+        runtime_process, "_producer_native_entry", lambda _: (None, None)
+    )
     monkeypatch.setattr(resource_cgroup, "require_cgroup_preflight", lambda *_: None)
-    monkeypatch.setattr(runtime_process, "_producer_reference_visibility", lambda **_: None)
+    monkeypatch.setattr(
+        runtime_process, "_producer_reference_visibility", lambda **_: None
+    )
     monkeypatch.setattr(StorageAccess, "revalidate", lambda _: None)
 
     with contextlib.ExitStack() as cleanup:
@@ -61,24 +65,36 @@ def test_producer_prepare_checks_disk_before_recording_run(tmp_path, monkeypatch
 
         def reject_disk(directory_fd, amount):
             assert (directory_fd, amount) == (fd, 0)
-            raise runtime_process.BoundedProcessError("producer_disk_reserve_unavailable")
+            raise runtime_process.BoundedProcessError(
+                "producer_disk_reserve_unavailable"
+            )
 
         def unexpected_write(*args, **kwargs):
             pytest.fail("disk pressure must reject preparation before any run writes")
 
         monkeypatch.setattr(StorageAccess, "location", locate)
         monkeypatch.setattr(runtime_process, "_producer_disk_budget", reject_disk)
-        monkeypatch.setattr(WorktreeLifecycleStore, "prepare_producer_run", unexpected_write)
+        monkeypatch.setattr(
+            WorktreeLifecycleStore, "prepare_producer_run", unexpected_write
+        )
         monkeypatch.setattr(runtime_process, "_producer_directory", unexpected_write)
 
         with pytest.raises(
-            runtime_process.BoundedProcessError, match="producer_disk_reserve_unavailable"
+            runtime_process.BoundedProcessError,
+            match="producer_disk_reserve_unavailable",
         ):
             runtime_process.ProjectProducer.prepare(
-                store, registry, access, principals,
-                scope_owner=owner, runtime_layout=None, project_id="codex-master",
-                principal_id="principal", assignment_id="assignment",
-                session_id="session", run_id="run-id",
+                store,
+                registry,
+                access,
+                principals,
+                scope_owner=owner,
+                runtime_layout=None,
+                project_id="codex-master",
+                principal_id="principal",
+                assignment_id="assignment",
+                session_id="session",
+                run_id="run-id",
             )
 
     assert not list(tmp_path.iterdir())
@@ -86,7 +102,9 @@ def test_producer_prepare_checks_disk_before_recording_run(tmp_path, monkeypatch
 
 @pytest.mark.parametrize("fail_after_recording", [False, True])
 def test_quality_prepare_checks_disk_before_recording_run(
-    tmp_path, monkeypatch, fail_after_recording,
+    tmp_path,
+    monkeypatch,
+    fail_after_recording,
 ):
     from the_hive import resource_cgroup, runtime_process
 
@@ -106,7 +124,9 @@ def test_quality_prepare_checks_disk_before_recording_run(
         return fd
 
     def unexpected_write(*args, **kwargs):
-        pytest.fail("disk pressure must reject quality preparation before any run writes")
+        pytest.fail(
+            "disk pressure must reject quality preparation before any run writes"
+        )
 
     def record_run(producer, *, now):
         run = SimpleNamespace(quality_id="quality-run")
@@ -131,7 +151,9 @@ def test_quality_prepare_checks_disk_before_recording_run(
             assert (directory_fd, amount) == (fd, 0)
             assert os.path.samestat(os.fstat(directory_fd), disk.stat())
             if not fail_after_recording:
-                raise runtime_process.BoundedProcessError("producer_disk_reserve_unavailable")
+                raise runtime_process.BoundedProcessError(
+                    "producer_disk_reserve_unavailable"
+                )
 
         authority = SimpleNamespace(
             source=tmp_path / "source",
@@ -139,30 +161,48 @@ def test_quality_prepare_checks_disk_before_recording_run(
             close=lambda: authority_closes.append(True),
         )
         store = SimpleNamespace(
-            prepare_source_quality_run=record_run if fail_after_recording else unexpected_write,
+            prepare_source_quality_run=record_run
+            if fail_after_recording
+            else unexpected_write,
         )
         owner = SimpleNamespace(_adapter=None, _profile=None)
-        monkeypatch.setattr(runtime_process, "_producer_native_entry", lambda _: (None, None))
-        monkeypatch.setattr(resource_cgroup, "require_cgroup_preflight", lambda *_: None)
-        monkeypatch.setattr(runtime_process, "_QualityAuthority", lambda *_: authority)
-        monkeypatch.setattr(runtime_process.pwd, "getpwuid", lambda _: SimpleNamespace(pw_dir=home))
-        monkeypatch.setattr(runtime_process, "_open_scratch_directory", observe_directory)
-        monkeypatch.setattr(runtime_process, "_producer_disk_budget", reject_disk)
-        monkeypatch.setattr(runtime_process, "_producer_resource_gate", late_disk_failure)
         monkeypatch.setattr(
-            runtime_process.SourceQualityProducer, "_directory",
+            runtime_process, "_producer_native_entry", lambda _: (None, None)
+        )
+        monkeypatch.setattr(
+            resource_cgroup, "require_cgroup_preflight", lambda *_: None
+        )
+        monkeypatch.setattr(runtime_process, "_QualityAuthority", lambda *_: authority)
+        monkeypatch.setattr(
+            runtime_process.pwd, "getpwuid", lambda _: SimpleNamespace(pw_dir=home)
+        )
+        monkeypatch.setattr(
+            runtime_process, "_open_scratch_directory", observe_directory
+        )
+        monkeypatch.setattr(runtime_process, "_producer_disk_budget", reject_disk)
+        monkeypatch.setattr(
+            runtime_process, "_producer_resource_gate", late_disk_failure
+        )
+        monkeypatch.setattr(
+            runtime_process.SourceQualityProducer,
+            "_directory",
             make_directory if fail_after_recording else unexpected_write,
         )
 
         producer = object.__new__(runtime_process.SourceQualityProducer)
         error = (
-            "quality_prepare_incomplete" if fail_after_recording
+            "quality_prepare_incomplete"
+            if fail_after_recording
             else "producer_disk_reserve_unavailable"
         )
         with pytest.raises(runtime_process.BoundedProcessError, match=error) as exc:
             producer._initialize(
-                context=object(), store=store, scope_owner=owner, runtime_layout=None,
-                registry=None, access=None,
+                context=object(),
+                store=store,
+                scope_owner=owner,
+                runtime_layout=None,
+                registry=None,
+                access=None,
             )
 
         if fail_after_recording:

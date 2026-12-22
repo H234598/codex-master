@@ -3583,12 +3583,15 @@ def test_worktree_create_registers_public_attestation_without_path_leak(
 
 
 def test_worktree_create_does_not_make_checkout_at_disk_reserve(
-    monkeypatch, registered_headless_project,
+    monkeypatch,
+    registered_headless_project,
 ) -> None:
     project = registered_headless_project
     target = project.worktrees / "agent-d1"
     parent = project.worktrees.stat()
     before = project.lifecycle.snapshot()
+    git_worktrees = project.repository / ".git" / "worktrees"
+    git_admin_before = set(git_worktrees.glob("*"))
     real_fstatvfs = os.fstatvfs
     disk_observations = []
 
@@ -3605,10 +3608,7 @@ def test_worktree_create_does_not_make_checkout_at_disk_reserve(
     assert len(disk_observations) == 1
     assert not target.exists()
     assert project.lifecycle.snapshot() == before
-    listed_worktrees = subprocess.check_output(
-        ["git", "worktree", "list", "--porcelain"], cwd=project.repository, text=True,
-    )
-    assert str(target) not in listed_worktrees
+    assert set(git_worktrees.glob("*")) == git_admin_before
 
 
 def test_worktree_create_rejects_success_without_git_metadata(
