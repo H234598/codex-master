@@ -1249,6 +1249,52 @@ def test_starter_launch_can_request_home_preparation_from_the_root_operator(
     )
 
 
+@pytest.mark.parametrize("resume", [False, True])
+def test_queen_operator_requires_screen_with_legacy_service_credential(
+    monkeypatch, tmp_path, resume
+):
+    from the_hive import native_mcp_service
+
+    credential = {
+        "version": 1,
+        "uid": 1000,
+        "image": "/run/the-hive/fixture-image",
+        "private_origin": "/var/lib/the-hive/fixture-source",
+        "manifest_digest": "sha256:" + "a" * 64,
+        "native_codex": {"path": "/usr/local/libexec/fixture-codex", "sha256": "b" * 64},
+    }
+    request_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    monkeypatch.setattr(queen_launch, "_require_operator_invocation", Mock())
+    raw_credential = json.dumps(credential).encode()
+    monkeypatch.setattr(native_mcp_service, "_read_service_credential", lambda _: raw_credential)
+    operator = SimpleNamespace(pw_uid=1000, pw_dir=str(tmp_path))
+    monkeypatch.setattr(queen_launch.pwd, "getpwuid", lambda _: operator)
+    terminal_os = Mock(wraps=os)
+    terminal_os.isatty.return_value = True
+    terminal_os.tcgetpgrp.return_value = os.getpgrp()
+    terminal_os.fstat.return_value = SimpleNamespace(st_uid=1000)
+    monkeypatch.setattr(queen_launch, "os", terminal_os)
+    screen_check = Mock(side_effect=QueenRuntimeError("queen_operator_hivescreen_unverified"))
+    release_guard = Mock(side_effect=AssertionError("release inspected before the Screen check"))
+    monkeypatch.setattr(queen_launch, "require_hivescreen_terminal", screen_check)
+    monkeypatch.setattr(native_mcp_service, "_current_release_guard", release_guard)
+
+    with pytest.raises(QueenRuntimeError, match="queen_operator_hivescreen_unverified"):
+        queen_launch.launch_registered_queen(
+            start_id=None if resume else request_id,
+            resume_session=request_id if resume else None,
+            principal_id="queen-1",
+            repository_id="repo",
+            profile_id="GPT1",
+            execution_home=None,
+            model_id="gpt-6.2-sol",
+            reasoning="low",
+            terminal=9,
+        )
+    screen_check.assert_called_once_with(9, 1000)
+    release_guard.assert_not_called()
+
+
 def test_fresh_queen_operator_profile_directory_has_priority(tmp_path):
     profiles = tmp_path / "profiles"
     inherited = profiles / "GPT2" / "codex-home"
