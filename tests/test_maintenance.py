@@ -2057,6 +2057,34 @@ def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
         lifecycle.assert_claim(claim)
 
 
+def test_temporary_archive_rechecks_disk_reserve_under_archive_lock(
+    registered_archive_producer,
+) -> None:
+    from the_hive.storage_policy import STORAGE_POLICY
+
+    producer, candidate, policy, lifecycle = registered_archive_producer
+    before = _file_snapshot(producer)
+    filesystem_bytes = 100 * 1024**3
+    reserve = STORAGE_POLICY.disk_reserve_bytes(filesystem_bytes)
+    observations = []
+
+    def disk_usage(target):
+        observations.append(target)
+        free = reserve if isinstance(target, int) else filesystem_bytes
+        return SimpleNamespace(total=filesystem_bytes, free=free)
+
+    with patch("the_hive.maintenance.shutil.disk_usage", side_effect=disk_usage):
+        with pytest.raises(MaintenanceError, match="archive_space_unavailable"):
+            maintenance_module.archive_temporary_candidate(
+                candidate, policy=policy, lifecycle=lifecycle
+            )
+
+    assert observations[0] == policy.archive_root.parent
+    assert len(observations) == 2 and isinstance(observations[1], int)
+    assert list(policy.archive_root.iterdir()) == []
+    assert _file_snapshot(producer) == before
+
+
 def test_net_reclaim_rejects_shared_extents(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()

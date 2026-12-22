@@ -25,6 +25,7 @@ from typing import Any
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.hive.repositories import RepositoryError, _mount_identity
 from the_hive.maintenance_reference_scan import ACTIVE, CLEAR, inspect_remotely
+from the_hive.storage_policy import STORAGE_POLICY
 from the_hive.worktree_lifecycle import (
     WorktreeBinding,
     WorktreeLifecycleError,
@@ -990,6 +991,36 @@ def _require_net_reclaim(
         raise MaintenanceNetSavingsUnproven("maintenance_net_savings_unproven")
 
 
+def _archive_space_estimate(*trees: list[dict[str, Any]]) -> int:
+    """Estimate peak space for archived data, pinned copies and a restore."""
+    data_bytes = sum(
+        length
+        for entries in trees
+        for entry in entries
+        if entry["kind"] == "file"
+        for _offset, length in entry["sparse_extents"]
+    )
+    entry_count = sum(map(len, trees))
+    archive_bytes = (
+        data_bytes
+        + entry_count * 1024
+        + sum(len(_json_bytes(entries)) for entries in trees)
+        + 4 * 1024 * 1024
+    )
+    restore_bytes = data_bytes + entry_count * 4096
+    return 2 * archive_bytes + restore_bytes
+
+
+def _require_archive_space(target: Path | int, required: int) -> None:
+    try:
+        usage = shutil.disk_usage(target)
+        reserve = STORAGE_POLICY.disk_reserve_bytes(usage.total)
+    except (OSError, ValueError) as exc:
+        raise MaintenanceError("archive_space_unavailable") from exc
+    if usage.free - reserve < required:
+        raise MaintenanceError("archive_space_unavailable")
+
+
 def _run_tar_create(
     root_fd: int,
     output: Path,
@@ -1278,17 +1309,13 @@ def _archive_candidate(
     common, gitdir_relative = _git_layout(source, candidate.binding)
     common_fd, common_info, common_mount = _open_tree(common)
     try:
-        common_allocated = _allocated_bytes(common)
-        available = shutil.disk_usage(archive_root.parent).free
+        common_entries = _tree_manifest(common)
+        required_bytes = _archive_space_estimate(current_entries, common_entries)
+        _require_archive_space(archive_root.parent, required_bytes)
     except (OSError, MaintenanceError) as exc:
         os.close(source_fd)
         os.close(common_fd)
         raise MaintenanceError("archive_space_unavailable") from exc
-    required_bytes = 2 * (allocated_now + common_allocated) + 4 * 1024 * 1024
-    if available < required_bytes:
-        os.close(source_fd)
-        os.close(common_fd)
-        raise MaintenanceError("archive_space_unavailable")
     root_parent = archive_root.parent.resolve(strict=True)
     _validate_private_parent_chain(root_parent)
     parent_info = root_parent.stat(follow_symlinks=False)
@@ -1327,8 +1354,7 @@ def _archive_candidate(
             fcntl.flock(root_fd, fcntl.LOCK_EX)
             if claim is not None:
                 lifecycle._bind_maintenance_archive_lock(claim, archive_root, root_fd)
-            if shutil.disk_usage(root_parent).free < required_bytes:
-                raise MaintenanceError("archive_space_unavailable")
+            _require_archive_space(root_fd, required_bytes)
             stage_name = f".stage-{secrets.token_hex(12)}"
             os.mkdir(stage_name, 0o700, dir_fd=root_fd)
             stage_fd = os.open(stage_name, _TREE_FLAGS, dir_fd=root_fd)
@@ -1348,7 +1374,8 @@ def _archive_candidate(
                 git_status, git_head, git_index_sha256 = _git_status(
                     source, lock_fd=root_fd
                 )
-                common_entries = _tree_manifest(common)
+                if _tree_manifest(common) != common_entries:
+                    raise MaintenanceError("git_common_changed_before_archive")
                 _run_tar_create(
                     source_fd,
                     stage_path / "worktree.tar",
@@ -1534,7 +1561,8 @@ def archive_temporary_candidate(
         common_fd, common_info, common_mount = _open_tree(
             candidate.binding.git_common_directory
         )
-        available = shutil.disk_usage(archive_root.parent).free
+        required = _archive_space_estimate(current_entries)
+        _require_archive_space(archive_root.parent, required)
     except (OSError, MaintenanceError) as exc:
         if common_fd >= 0:
             os.close(common_fd)
@@ -1543,9 +1571,6 @@ def archive_temporary_candidate(
         os.close(source_fd)
         raise MaintenanceError("archive_space_unavailable") from exc
     try:
-        required = 2 * allocated + 4 * 1024 * 1024
-        if available < required:
-            raise MaintenanceError("archive_space_unavailable")
         parent = archive_root.parent.resolve(strict=True)
         _validate_private_parent_chain(parent)
         parent_info = parent.stat(follow_symlinks=False)
@@ -1587,6 +1612,7 @@ def archive_temporary_candidate(
                     )
                 if _tree_manifest(source) != current_entries:
                     raise MaintenanceError("source_changed_during_archive")
+                _require_archive_space(root_fd, required)
                 os.mkdir(stage_name, 0o700, dir_fd=root_fd)
                 stage_fd = os.open(stage_name, _TREE_FLAGS, dir_fd=root_fd)
                 stage_path = archive_root / stage_name
