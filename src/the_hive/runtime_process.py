@@ -3173,18 +3173,12 @@ def _producer_disk_budget(fd: int, amount: int = 0) -> dict[str, object]:
     if magic not in {0xEF53, 0x58465342, 0x9123683E}:
         raise BoundedProcessError("producer_inode_contract_unknown")
     fs = os.fstatvfs(fd)
-    if (
-        fs.f_blocks <= 0
-        or fs.f_frsize <= 0
-        or not 0 <= fs.f_bavail <= fs.f_blocks
-        or fs.f_files < 0
-        or not 0 <= fs.f_favail <= fs.f_files
-    ):
+    if fs.f_files < 0 or not 0 <= fs.f_favail <= fs.f_files:
         raise BoundedProcessError("producer_disk_evidence_invalid")
-    free = fs.f_bavail * fs.f_frsize
-    remaining = (
-        free - amount - STORAGE_POLICY.disk_reserve_bytes(fs.f_blocks * fs.f_frsize)
-    )
+    try:
+        free, remaining = STORAGE_POLICY.disk_headroom_bytes(fs, requested_bytes=amount)
+    except ValueError as exc:
+        raise BoundedProcessError("producer_disk_evidence_invalid") from exc
     if remaining <= 0:
         raise BoundedProcessError("producer_disk_reserve_unavailable")
     margin = STORAGE_POLICY.filesystem_metadata_reserve_percent

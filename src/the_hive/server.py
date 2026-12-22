@@ -25658,6 +25658,8 @@ def _worktree_create_for_agent_owned(
     scope_store: HeadlessWriteScopeStore | None = None,
     initial_worker_use: InitialWorkerUse | None = None,
 ) -> dict[str, Any]:
+    from the_hive.storage_policy import STORAGE_POLICY
+
     _resume_headless_rollback_records()
     require_fleet_recovery_ready("worktree_create_for_agent")
     agent = _authorize_worktree_creation(
@@ -25801,6 +25803,12 @@ def _worktree_create_for_agent_owned(
         raise_rollback_incomplete("rollback_target_still_exists")
 
     try:
+        try:
+            _, remaining = STORAGE_POLICY.disk_headroom_bytes(os.fstatvfs(parent_fd))
+        except (OSError, ValueError) as exc:
+            raise AgentError("worktree_disk_evidence_unavailable") from exc
+        if remaining <= 0:
+            raise AgentError("worktree_disk_reserve_unavailable")
         try:
             os.mkdir(target.name, 0o755, dir_fd=parent_fd)
         except FileExistsError as exc:
