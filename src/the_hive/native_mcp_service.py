@@ -18,6 +18,7 @@ import socket
 import stat
 import sys
 from time import monotonic_ns
+from typing import ClassVar
 
 from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
@@ -461,7 +462,8 @@ class NativeServiceGeneration:
     uid: int
     native_codex: tuple[Path, str]
     code_mode_host_sha256: str | None = None
-    queen_hivescreen: bool = False
+    # Keep the stage readback compatible while making the launch guard mandatory.
+    queen_hivescreen: ClassVar[bool] = True
 
 
 def _service_config_invalid() -> NativeBindingError:
@@ -531,7 +533,6 @@ def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
             _service_config_digest(payload["code_mode_host_sha256"])
             if "code_mode_host_sha256" in payload else None
         ),
-        queen_hivescreen=config.get("queen_hivescreen", False),
     )
 
 

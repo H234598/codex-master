@@ -604,7 +604,7 @@ class NativeServiceGenerationTest(unittest.TestCase):
 
         accepted = _parse_service_config(encoded(full))
         self.assertEqual(accepted.uid, 1000)
-        self.assertFalse(accepted.queen_hivescreen)
+        self.assertTrue(accepted.queen_hivescreen)
         self.assertTrue(_parse_service_config(encoded(full | {"queen_hivescreen": True})).queen_hivescreen)
         self.assertEqual(accepted.image, Path(full["image"]))
         self.assertEqual(accepted.native_codex,
