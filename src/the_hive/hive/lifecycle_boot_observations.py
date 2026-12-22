@@ -42,6 +42,28 @@ def _historical_foreign_mount_changed(previous, successor):
 
 def _historical_deny_remount(previous, successor):
     """Recognize a same-boot renumbering confined to one retained deny mount."""
+    changed = _single_historical_deny_delta(previous, successor)
+    if changed is None:
+        return None
+    old, new = changed
+    prior = old.physical_boundary.terminal_directory
+    current = new.physical_boundary.terminal_directory
+    if prior is None or current is None or old.origin != new.origin:
+        return None
+    a, b = prior.mount, current.mount
+    mountpoint = a.mountpoint
+    if (
+        not _only_historical_mount_numbers_changed(a, b)
+        or not all(_mount_source_matches_directory(node) for node in (prior, current))
+        or any(pin.path.is_relative_to(mountpoint) for pin in successor.vault_metadata.directories)
+        or _project_uses_mount(successor.repositories, mountpoint)
+        or not _retained_deny_boundaries_match(old, new, prior, current)
+    ):
+        return None
+    return a, b
+
+
+def _single_historical_deny_delta(previous, successor):
     old_meta = getattr(previous, "vault_metadata", None)
     new_meta = getattr(successor, "vault_metadata", None)
     if not isinstance(old_meta, repositories.RegisteredMetadata) or not isinstance(
@@ -67,31 +89,28 @@ def _historical_deny_remount(previous, successor):
             old_meta.historical_protections, new_meta.historical_protections, strict=True
         ) if old != new
     ]
-    if len(changed) != 1:
-        return None
-    [(old, new)] = changed
-    prior = old.physical_boundary.terminal_directory
-    current = new.physical_boundary.terminal_directory
-    if prior is None or current is None or old.origin != new.origin:
-        return None
+    return changed[0] if len(changed) == 1 else None
+
+
+def _mount_source_matches_directory(node):
+    number = node.identity.device
+    return (
+        re.fullmatch(r"/dev/[a-zA-Z0-9]+", node.mount.source) is not None
+        and node.mount.device == f"{os.major(number)}:{os.minor(number)}"
+    )
+
+
+def _project_uses_mount(projects, mountpoint):
+    return any(
+        value is not None and Path(value).is_relative_to(mountpoint)
+        for row in projects
+        for value in (row.get("project_container"), getattr(row.get("common_git_identity"), "path", None))
+    )
+
+
+def _retained_deny_boundaries_match(old, new, prior, current):
     a, b = prior.mount, current.mount
     mountpoint = a.mountpoint
-    if (
-        not _only_historical_mount_numbers_changed(a, b)
-        or not prior.path.is_relative_to(mountpoint)
-        or not all(
-            re.fullmatch(r"/dev/[a-zA-Z0-9]+", mount.source)
-            and mount.device == f"{os.major(node.identity.device)}:{os.minor(node.identity.device)}"
-            for mount, node in ((a, prior), (b, current))
-        )
-        or any(pin.path.is_relative_to(mountpoint) for pin in new_meta.directories)
-        or any(
-            value is not None and Path(value).is_relative_to(mountpoint)
-            for row in successor.repositories
-            for value in (row.get("project_container"), getattr(row.get("common_git_identity"), "path", None))
-        )
-    ):
-        return None
 
     def rebound(node):
         if node is None or node.mount != a or node.identity.device != prior.identity.device:
@@ -105,17 +124,16 @@ def _historical_deny_remount(previous, successor):
             terminal_directory=rebound(old_boundary.terminal_directory),
         )
 
-    if (
-        current.path != prior.path
-        or (
-            prior.path != mountpoint
-            and not any(node.path == mountpoint and node.mount == a for node in old.physical_boundary.directories)
+    return (
+        current.path == prior.path
+        and prior.path.is_relative_to(mountpoint)
+        and (
+            prior.path == mountpoint
+            or any(node.path == mountpoint and node.mount == a for node in old.physical_boundary.directories)
         )
-        or boundary(old.logical_boundary) != new.logical_boundary
-        or boundary(old.physical_boundary) != new.physical_boundary
-    ):
-        return None
-    return a, b
+        and boundary(old.logical_boundary) == new.logical_boundary
+        and boundary(old.physical_boundary) == new.physical_boundary
+    )
 
 
 def _only_historical_mount_numbers_changed(previous, current):
