@@ -77,17 +77,7 @@ def _historical_deny_remount(previous, successor):
     a, b = prior.mount, current.mount
     mountpoint = a.mountpoint
     if (
-        a.filesystem != "fuseblk"
-        or a.root != "/"
-        or mountpoint.parent.parent != Path("/run/media")
-        or not re.fullmatch(r"[0-9A-F]{16}", mountpoint.name)
-        or a.source == b.source
-        or a.device == b.device
-        or a.unique_id == b.unique_id
-        or a.mount_id == b.mount_id
-        or replace(
-            a, source=b.source, device=b.device, unique_id=b.unique_id, mount_id=b.mount_id,
-        ) != b
+        not _only_historical_mount_numbers_changed(a, b)
         or not prior.path.is_relative_to(mountpoint)
         or not all(
             re.fullmatch(r"/dev/[a-zA-Z0-9]+", mount.source)
@@ -126,6 +116,20 @@ def _historical_deny_remount(previous, successor):
     ):
         return None
     return a, b
+
+
+def _only_historical_mount_numbers_changed(previous, current):
+    mountpoint = previous.mountpoint
+    fields = ("source", "device", "unique_id", "mount_id")
+    changes = {field: getattr(current, field) for field in fields}
+    return (
+        previous.filesystem == "fuseblk"
+        and previous.root == "/"
+        and mountpoint.parent.parent == Path("/run/media")
+        and re.fullmatch(r"[0-9A-F]{16}", mountpoint.name) is not None
+        and all(getattr(previous, field) != value for field, value in changes.items())
+        and replace(previous, **changes) == current
+    )
 
 
 def _verify_historical_deny_remount_volume(mounts):
