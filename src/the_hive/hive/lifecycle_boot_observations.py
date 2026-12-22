@@ -6,12 +6,184 @@ import ctypes
 import json
 import os
 from pathlib import Path
+import re
+import stat
 import struct
+import subprocess
 import sys
 
 from the_hive.hive import repositories
 from the_hive.hive.lifecycle_boot import _BootScope, _require
-from the_hive.hive.state import _VaultLease, _same_rebind_volume
+from the_hive.hive.state import VaultProtectionError, _VaultLease, _same_rebind_volume
+
+
+def _historical_foreign_mount_changed(previous, successor):
+    """Detect a changed foreign source even when the candidate also changes scope."""
+    old_meta = getattr(previous, "vault_metadata", None)
+    new_meta = getattr(successor, "vault_metadata", None)
+    if not isinstance(old_meta, repositories.RegisteredMetadata) or not isinstance(
+        new_meta, repositories.RegisteredMetadata
+    ):
+        return False
+    origins = {item.origin: item.physical_boundary for item in new_meta.historical_protections}
+    for deny in old_meta.historical_protections:
+        old_boundary = deny.physical_boundary
+        if deny.origin not in origins or old_boundary.terminal_directory is None:
+            continue
+        old_mount = old_boundary.terminal_directory.mount
+        terminal = origins[deny.origin].terminal_directory
+        if old_mount.filesystem == "fuseblk" and (
+            terminal is None
+            or (old_mount.source, old_mount.device) != (terminal.mount.source, terminal.mount.device)
+        ):
+            return True
+    return False
+
+
+def _historical_deny_remount(previous, successor):
+    """Recognize a same-boot renumbering confined to one retained deny mount."""
+    changed = _single_historical_deny_delta(previous, successor)
+    if changed is None:
+        return None
+    old, new = changed
+    prior = old.physical_boundary.terminal_directory
+    current = new.physical_boundary.terminal_directory
+    if prior is None or current is None or old.origin != new.origin:
+        return None
+    a, b = prior.mount, current.mount
+    mountpoint = a.mountpoint
+    if (
+        not _only_historical_mount_numbers_changed(a, b)
+        or not all(_mount_source_matches_directory(node) for node in (prior, current))
+        or any(pin.path.is_relative_to(mountpoint) for pin in successor.vault_metadata.directories)
+        or _project_uses_mount(successor.repositories, mountpoint)
+        or not _retained_deny_boundaries_match(old, new, prior, current)
+    ):
+        return None
+    return a, b
+
+
+def _single_historical_deny_delta(previous, successor):
+    old_meta = getattr(previous, "vault_metadata", None)
+    new_meta = getattr(successor, "vault_metadata", None)
+    if not isinstance(old_meta, repositories.RegisteredMetadata) or not isinstance(
+        new_meta, repositories.RegisteredMetadata
+    ):
+        return None
+    if (
+        old_meta.protection_owner is None
+        or new_meta.protection_owner != replace(
+            old_meta.protection_owner, revision=old_meta.protection_owner.revision + 1
+        )
+        or len(old_meta.historical_protections) != len(new_meta.historical_protections)
+        or replace(
+            old_meta, protection_owner=new_meta.protection_owner,
+            historical_protections=new_meta.historical_protections,
+        ) != new_meta
+        or dict(previous.canonical_payload(), vault_metadata=None)
+        != dict(successor.canonical_payload(), vault_metadata=None)
+    ):
+        return None
+    changed = [
+        (old, new) for old, new in zip(
+            old_meta.historical_protections, new_meta.historical_protections, strict=True
+        ) if old != new
+    ]
+    return changed[0] if len(changed) == 1 else None
+
+
+def _mount_source_matches_directory(node):
+    number = node.identity.device
+    return (
+        re.fullmatch(r"/dev/[a-zA-Z0-9]+", node.mount.source) is not None
+        and node.mount.device == f"{os.major(number)}:{os.minor(number)}"
+    )
+
+
+def _project_uses_mount(projects, mountpoint):
+    return any(
+        value is not None and Path(value).is_relative_to(mountpoint)
+        for row in projects
+        for value in (row.get("project_container"), getattr(row.get("common_git_identity"), "path", None))
+    )
+
+
+def _retained_deny_boundaries_match(old, new, prior, current):
+    a, b = prior.mount, current.mount
+    mountpoint = a.mountpoint
+
+    def rebound(node):
+        if node is None or node.mount != a or node.identity.device != prior.identity.device:
+            return node
+        return replace(node, mount=b, identity=replace(node.identity, device=current.identity.device))
+
+    def boundary(old_boundary):
+        return replace(
+            old_boundary,
+            directories=tuple(rebound(node) for node in old_boundary.directories),
+            terminal_directory=rebound(old_boundary.terminal_directory),
+        )
+
+    return (
+        current.path == prior.path
+        and prior.path.is_relative_to(mountpoint)
+        and (
+            prior.path == mountpoint
+            or any(node.path == mountpoint and node.mount == a for node in old.physical_boundary.directories)
+        )
+        and boundary(old.logical_boundary) == new.logical_boundary
+        and boundary(old.physical_boundary) == new.physical_boundary
+    )
+
+
+def _only_historical_mount_numbers_changed(previous, current):
+    mountpoint = previous.mountpoint
+    fields = ("source", "device", "unique_id", "mount_id")
+    changes = {field: getattr(current, field) for field in fields}
+    return (
+        previous.filesystem == "fuseblk"
+        and previous.root == "/"
+        and mountpoint.parent.parent == Path("/run/media")
+        and re.fullmatch(r"[0-9A-F]{16}", mountpoint.name) is not None
+        and all(getattr(previous, field) != value for field, value in changes.items())
+        and replace(previous, **changes) == current
+    )
+
+
+def _verify_historical_deny_remount_volume(mounts):
+    """Tie the already pinned mount to the registered NTFS UUID using system metadata."""
+    previous, current = mounts
+    uuid = current.mountpoint.name
+    try:
+        source = os.stat(current.source, follow_symlinks=False)
+        by_uuid = os.stat(Path("/dev/disk/by-uuid") / uuid)
+        result = subprocess.run(
+            ["/usr/bin/lsblk", "--json", "--list", "--paths", "--output", "NAME,MAJ:MIN,UUID"],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True, timeout=5,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        )
+        devices = json.loads(result.stdout)["blockdevices"]
+        matches = [(row["name"], row["maj:min"]) for row in devices if row["uuid"] == uuid]
+        observed_device = f"{os.major(source.st_rdev)}:{os.minor(source.st_rdev)}"
+        table = repositories._mount_table()
+        qualified = (
+            stat.S_ISBLK(source.st_mode)
+            and source.st_uid == by_uuid.st_uid == 0
+            and os.path.samestat(source, by_uuid)
+            and observed_device == current.device
+            and matches == [(current.source, current.device)]
+            and not result.stderr
+            and previous.mount_id not in table
+            and table.get(current.mount_id) == (
+                str(current.mount_id), str(current.parent_id), current.device, current.root,
+                str(current.mountpoint), current.options, current.filesystem, current.source,
+                current.super_options,
+            )
+        )
+    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError):
+        qualified = False
+    if not qualified:
+        raise VaultProtectionError("historical_remount_volume_unqualified")
 
 
 class _BootProject:
