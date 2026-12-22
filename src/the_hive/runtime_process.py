@@ -3157,6 +3157,29 @@ def _producer_btrfs_space(fd: int) -> list[dict[str, int]]:
         raise BoundedProcessError("producer_btrfs_space_unavailable") from error
 
 
+def _producer_btrfs_metadata_budget(fd: int, margin: int) -> list[dict[str, int]]:
+    rows = _producer_btrfs_space(fd)
+    metadata = [row for row in rows if row["flags"] & 4]
+    reserves = [row for row in rows if row["flags"] == 1 << 49]
+    # Apply the existing five-percent pressure margin to each observed
+    # metadata pool. Never translate metadata bytes into a free node count.
+    if (
+        not metadata
+        or len(reserves) != 1
+        or not any(row["flags"] & 1 for row in rows)
+        or not any(row["flags"] & 2 for row in rows)
+        or any(
+            (row["total_bytes"] - row["used_bytes"]) * 100
+            < row["total_bytes"] * margin
+            for row in metadata
+        )
+        or reserves[0]["used_bytes"] != 0
+        or reserves[0]["total_bytes"] > sum(row["total_bytes"] for row in metadata)
+    ):
+        raise BoundedProcessError("producer_btrfs_metadata_pressure")
+    return rows
+
+
 def _producer_disk_budget(fd: int, amount: int = 0) -> dict[str, object]:
     """Same-held-filesystem pressure observation, not a capacity guarantee.
 
@@ -3201,26 +3224,11 @@ def _producer_disk_budget(fd: int, amount: int = 0) -> dict[str, object]:
             node_limit=min(_PRODUCER_TREE_MAX_NODES, nodes),
         )
     elif magic == 0x9123683E and fs.f_favail == 0:
-        rows = _producer_btrfs_space(fd)
-        metadata = [row for row in rows if row["flags"] & 4]
-        reserves = [row for row in rows if row["flags"] == 1 << 49]
-        # Apply the existing five-percent pressure margin to each observed
-        # metadata pool. Never translate metadata bytes into a free node count.
-        if (
-            not metadata
-            or len(reserves) != 1
-            or not any(row["flags"] & 1 for row in rows)
-            or not any(row["flags"] & 2 for row in rows)
-            or any(
-                (row["total_bytes"] - row["used_bytes"]) * 100
-                < row["total_bytes"] * margin
-                for row in metadata
-            )
-            or reserves[0]["used_bytes"] != 0
-            or reserves[0]["total_bytes"] > sum(row["total_bytes"] for row in metadata)
-        ):
-            raise BoundedProcessError("producer_btrfs_metadata_pressure")
-        result.update(inode_mode="btrfs_dynamic", free_inodes=None, space_info=rows)
+        result.update(
+            inode_mode="btrfs_dynamic",
+            free_inodes=None,
+            space_info=_producer_btrfs_metadata_budget(fd, margin),
+        )
     else:
         raise BoundedProcessError("producer_inode_contract_unavailable")
     after = os.fstat(fd)
