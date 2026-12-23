@@ -17,7 +17,7 @@ import socket
 import stat
 import subprocess
 import sys
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 from types import SimpleNamespace
 from typing import Callable
 import xml.etree.ElementTree as ET
@@ -168,6 +168,40 @@ def test_worker_project_diagnostics_only_report_allowlisted_codes(capsys):
         "HIVE_CONTROL2_FAILURE WorkerProjectHandoffError",
         "HIVE_CONTROL2_FAILURE WorkerProjectHandoffError",
     ]
+
+
+@pytest.mark.parametrize("worker_project", [None, object()], ids=["teamlead", "worker"])
+def test_managed_worker_start_reports_primary_failure(capsys, worker_project):
+    def fail_start():
+        raise system_bus.RootSystemBusError("root_worker_project_start_unverified")
+
+    attempt = SimpleNamespace(
+        _lock=Lock(),
+        _used=False,
+        _closed=False,
+        _activity=object(),
+        _resources=SimpleNamespace(_take=lambda: True),
+        _run=fail_start,
+        _observer=SimpleNamespace(_reference_attempted=True),
+        _job_adapter=object(),
+        _activation_binding=None,
+        _managed=True,
+        _stdio=SimpleNamespace(worker_project=worker_project),
+        _discard_managed_session=lambda: None,
+    )
+    results = []
+    start = Thread(
+        target=lambda: results.append(system_bus._RootAgentStartAttempt.run(attempt))
+    )
+    start.start()
+    start.join(timeout=5)
+    assert results == [system_bus._unavailable_dynamic_teamlead_control2_result()]
+    expected = (
+        "HIVE_CONTROL2_FAILURE root_worker_project_start_unverified\n"
+        if worker_project is not None
+        else ""
+    )
+    assert capsys.readouterr().err == expected
 
 
 def test_runner_executor_requires_factory_and_linux_labels_use_bounded_fds(

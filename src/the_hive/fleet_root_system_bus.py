@@ -5321,6 +5321,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             outcome = start_reserved_worker(
                 coordinator, reserved, prepare=prepare_current, execute_project=execute_project,
                 submit_project_task=submit_after_start,
+                report_quarantine_failure=_report_control2_failure,
             )
             running = outcome["status"] == "started"
             return outcome
@@ -6381,7 +6382,12 @@ class _RootAgentStartAttempt(_NonTransferable):
                     committed = True
                     return _started_dynamic_teamlead_control2_result()
         except Exception as error:
-            if self._activation_binding is not None:
+            stdio = getattr(self, "_stdio", None)
+            if self._activation_binding is not None or (
+                self._managed
+                and stdio is not None
+                and stdio.worker_project is not None
+            ):
                 _report_control2_failure(error)
             return _unavailable_dynamic_teamlead_control2_result()
         finally:
@@ -10128,7 +10134,14 @@ def _serve_installed_regular_v1(
                     ),
                     prepare=prepare, launch=launch,
                 )
-                if outcome["status"] == "started":
+                # The project-plan cancellation is only authorized before A3.
+                # Retain the projection when quarantine owns an uncertain start.
+                if outcome["status"] == "started" or outcome["reason"] in {
+                    "dynamic_worker_prepare_outcome_unknown",
+                    "dynamic_worker_start_grant_outcome_unknown",
+                    "dynamic_worker_a3_outcome_unknown",
+                    "dynamic_worker_running_outcome_unknown",
+                }:
                     project_rollback.pop_all()
                 return outcome
 

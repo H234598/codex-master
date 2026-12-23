@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass, field
 from threading import Lock
 
@@ -235,6 +236,7 @@ def start_reserved_worker(
         WorkerProjectStartConfirmation | None,
     ] | None = None,
     submit_project_task: Callable[[], None] | None = None,
+    report_quarantine_failure: Callable[[Exception], None] | None = None,
 ) -> dict[str, str]:
     """Run the launcher and require confirmation before recording a running Worker.
 
@@ -247,6 +249,10 @@ def start_reserved_worker(
         or not callable(prepare)
         or (execute is not None and not callable(execute))
         or (submit_project_task is not None and not callable(submit_project_task))
+        or (
+            report_quarantine_failure is not None
+            and not callable(report_quarantine_failure)
+        )
     ):
         return _DynamicWorkerStartResult("denied", "dynamic_worker_start_port_denied").to_public()
     denial = pre_start.claim_start(receipt)
@@ -276,6 +282,13 @@ def start_reserved_worker(
             submit_project_task()
         return True
 
+    def quarantine(bound: PreStartReceiptV1, primary: Exception) -> bool:
+        if report_quarantine_failure is not None:
+            # A diagnostic failure must leave the durable quarantine path available.
+            with suppress(Exception):
+                report_quarantine_failure(primary)
+        return pre_start.quarantine_unknown_or_started(bound)["status"] == "QUARANTINED"
+
     return dynamic_worker_start(
         _DynamicWorkerStartB5Port(
             pre_start_port=pre_start,
@@ -286,9 +299,7 @@ def start_reserved_worker(
             compensate_not_started=lambda bound, _error: compensate_dynamic_worker_not_started(
                 pre_start, bound, claimed_start=True,
             ),
-            quarantine_unknown_or_started=lambda bound, _error: (
-                pre_start.quarantine_unknown_or_started(bound)["status"] == "QUARANTINED"
-            ),
+            quarantine_unknown_or_started=quarantine,
         ),
         _DynamicWorkerStartA3Port(
             receipt=receipt, execute=launch,

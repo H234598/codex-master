@@ -3368,6 +3368,37 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     assert harness.adapter.releases == int(released)
 
 
+def test_worker_quarantine_survives_a_failed_primary_diagnostic(state_root, monkeypatch):
+    harness = _durable_harness(state_root)
+    ticket = harness.ledger.read(harness.ticket.request_id)
+    receipt = harness.port.coordinate(ticket, harness.carrier)
+    primary = OSError("grant acknowledgement lost")
+    reported = []
+
+    def fail_grant(_port, _receipt, phase):
+        assert phase is SpawnPhase.START_GRANTED
+        raise primary
+
+    def report(error):
+        reported.append(error)
+        raise OSError("diagnostic transport unavailable")
+
+    monkeypatch.setattr(type(harness.port), "advance_start", fail_grant)
+    outcome = start_reserved_worker(
+        harness.port,
+        receipt,
+        prepare=lambda _receipt: True,
+        execute=lambda *_: pytest.fail("uncertain grant reached native execution"),
+        report_quarantine_failure=report,
+    )
+    assert reported == [primary]
+    assert outcome == {
+        "status": "quarantined",
+        "reason": "dynamic_worker_start_grant_outcome_unknown",
+    }
+    assert _store(state_root).read().tickets[0].phase is SpawnPhase.QUARANTINED
+
+
 def test_cas_cannot_reopen_a_legally_denied_ticket_or_restart_b5(state_root):
     harness = _durable_harness(state_root)
     store = harness.backend

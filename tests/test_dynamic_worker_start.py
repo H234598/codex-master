@@ -24,6 +24,10 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_dynamic_worker_coordinator.py::"
         "test_registered_project_permissions_are_applied_only_after_worker_start_grant"
     ),
+    "dynamic_worker_start.start_reserved_worker.quarantine": (
+        "tests/test_worker_spawn_ledger_store.py::"
+        "test_worker_quarantine_survives_a_failed_primary_diagnostic"
+    ),
     "dynamic_worker_start._record_quarantine": (
         "tests/test_dynamic_worker_start.py::"
         "test_unconfirmed_quarantine_preserves_unknown_start_and_blocks_repeat"
@@ -403,7 +407,10 @@ def test_start_granted_cas_timeout_or_exception_quarantines_without_compensation
     ):
         harness = _StartHarness(_start_module())
         harness.grant_error = primary
-        assert harness.start()["status"] == "quarantined"
+        assert harness.start() == {
+            "status": "quarantined",
+            "reason": "dynamic_worker_start_grant_outcome_unknown",
+        }
         assert harness.start()["status"] == "denied"
         assert harness.quarantine_primary == [primary]
         assert (
