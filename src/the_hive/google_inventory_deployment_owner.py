@@ -9,7 +9,6 @@ already materialized request descriptor.
 from __future__ import annotations
 
 from collections.abc import Mapping
-import fcntl
 import os
 import stat
 from typing import Final, Literal, Protocol
@@ -20,12 +19,11 @@ from .google_inventory_deployment_quiescence_authority import (
     _PrincipalLeaseScopePort,
     _TargetsetPort,
 )
+from .memfd_seals import IMMUTABLE_SEALS, read_seals
 
 
 _MAX_REQUEST_BYTES: Final[int] = 16 * 1024
-_MEMFD_REQUIRED_SEALS: Final[int] = (
-    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL
-)
+_MEMFD_REQUIRED_SEALS: Final[int] = IMMUTABLE_SEALS
 
 
 class DeploymentOwnerUnavailable(RuntimeError):
@@ -83,7 +81,7 @@ def read_request_bytes_from_fd(fd: int) -> bytes:
             raise DeploymentOwnerUnavailable() from exc
         if descriptor_target.startswith("/memfd:"):
             try:
-                seals = fcntl.fcntl(duplicate, fcntl.F_GET_SEALS)
+                seals = read_seals(duplicate)
             except OSError as exc:
                 raise DeploymentOwnerUnavailable() from exc
             if (

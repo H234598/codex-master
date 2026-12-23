@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
-import fcntl
 import grp
 from hashlib import sha256
 import json
@@ -15,6 +14,7 @@ import subprocess
 import sys
 
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
+from the_hive.memfd_seals import seal_immutable
 from the_hive.native_mcp_bootstrap import verify_protected_mcp_view
 from the_hive.native_codex_payload import NativeCodexPayload
 from the_hive.native_original import NativeBindingError
@@ -92,8 +92,7 @@ def prepare_protected_mcp_launcher(
         held.callback(os.close, bootstrap)
         if os.write(bootstrap, raw) != len(raw):
             raise NativeBindingError("native_mcp_worker_bootstrap")
-        fcntl.fcntl(bootstrap, fcntl.F_ADD_SEALS, fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW
-                    | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_SEAL)
+        seal_immutable(bootstrap)
         credentials = (os.getpid(), os.geteuid(), os.getegid())
         supervisor_pidfd = os.pidfd_open(credentials[0])
         held.callback(os.close, supervisor_pidfd)

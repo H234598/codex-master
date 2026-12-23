@@ -36,6 +36,7 @@ from dataclasses import dataclass, replace
 from typing import cast
 
 from the_hive.hive.hourly_probe import RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS
+from the_hive.memfd_seals import seal_immutable
 from the_hive.runtime_process import BoundedProcessError, run_bounded
 
 
@@ -8328,15 +8329,7 @@ def _probe_codex_client_metadata(
         if os.fstat(source_fd).st_size != pinned.st_size:
             raise _error("runtime_canary_client_probe_invalid")
         os.fchmod(snapshot_fd, 0o500)
-        seals = (
-            getattr(fcntl, "F_SEAL_SEAL", 0)
-            | getattr(fcntl, "F_SEAL_SHRINK", 0)
-            | getattr(fcntl, "F_SEAL_GROW", 0)
-            | getattr(fcntl, "F_SEAL_WRITE", 0)
-        )
-        if not seals:
-            raise _error("runtime_canary_client_probe_invalid")
-        fcntl.fcntl(snapshot_fd, fcntl.F_ADD_SEALS, seals)
+        seal_immutable(snapshot_fd)
         os.close(source_fd)
         source_fd = -1
         environment = {

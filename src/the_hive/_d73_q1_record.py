@@ -19,6 +19,7 @@ from typing import Any
 import weakref
 
 from ._d73_ingress_policy import D73IngressPolicyV1
+from .memfd_seals import IMMUTABLE_SEALS, read_seals, seal_immutable
 from .runtime_layout import _RuntimeLayoutAttestation
 
 
@@ -34,7 +35,7 @@ _MIN_TUPLE_LENGTH = 157
 _MAX_TUPLE_LENGTH = 411
 _MIN_MANIFEST_LENGTH = 1
 _MAX_MANIFEST_LENGTH = 524288
-_REQUIRED_SEALS = 0x0000000F
+_REQUIRED_SEALS = IMMUTABLE_SEALS
 _REQUIRED_FD_FLAGS = 0x00000001
 
 _LEAF_LABEL = b"the-hive/d73/q1/leaf/v1"
@@ -722,7 +723,7 @@ def _fd_state(fd: object) -> _FDState:
     descriptor = _unsigned(fd, 31)
     try:
         info = os.fstat(descriptor)
-        seals = fcntl.fcntl(descriptor, fcntl.F_GET_SEALS)
+        seals = read_seals(descriptor)
         fd_flags = fcntl.fcntl(descriptor, fcntl.F_GETFD)
     except OSError as exc:
         raise _Reject() from exc
@@ -903,7 +904,7 @@ def _materialize_q1_capability(
             if type(written) is not int or not 0 < written <= len(record) - offset:
                 raise _Reject()
             offset += written
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, _REQUIRED_SEALS)
+        seal_immutable(fd)
         state = _validate_fd_state(_fd_state(fd))
         expected_identity = _DescriptorIdentity(
             uid=descriptor.uid,
