@@ -350,6 +350,69 @@ def test_runtime_status_passes_only_the_explicit_current_release_binding_to_mcp(
     assert received["kwargs"]["cwd"] == layout.root
 
 
+@pytest.mark.parametrize(
+    "binding", ["matched", "missing_witness", "wrong_manifest", "stale_pointer"]
+)
+def test_native_runtime_status_checks_only_the_paired_user_release(
+    runtime_image, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, binding: str
+) -> None:
+    import pwd
+
+    from the_hive import native_owner_dispatch
+
+    modules = _runtime_modules()
+    assert modules is not None
+    layout_module, status_module = modules
+    home = tmp_path / "home"
+    user_layout = _named_release_layout(home / ".local/lib", runtime_image)
+    native_root = tmp_path / "native"
+    generation = user_layout.root.name
+    image = native_root / generation / "view" / "generations" / generation
+    shutil.copytree(user_layout.root, image)
+    native_layout = layout_module.RuntimeLayout.from_runtime_root(image)
+    other_digest = "sha256:" + "0" * 64
+    manifest = (
+        other_digest if binding == "wrong_manifest" else user_layout.manifest_digest
+    )
+    registrar = (
+        None
+        if binding == "missing_witness"
+        else SimpleNamespace(hook_manifest=manifest)
+    )
+    owner = SimpleNamespace(registrar=registrar)
+    monkeypatch.setattr(status_module, "_NATIVE_RUNTIME_ROOT", native_root)
+    monkeypatch.setattr(native_owner_dispatch, "current_native_owner", lambda: owner)
+    monkeypatch.setattr(pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(home)))
+    if binding == "stale_pointer":
+        pointer = user_layout.root.parent.parent / ".the-hive-release-pointers.json"
+        pointers = json.loads(pointer.read_text(encoding="utf-8"))
+        pointers["current"]["manifest_digest"] = other_digest
+        pointer.write_text(json.dumps(pointers), encoding="utf-8")
+    seen = []
+
+    def observe(argv: list[str], **kwargs: object) -> SimpleNamespace:
+        seen.append((argv, kwargs))
+        return _healthy_mcp_result()
+
+    monkeypatch.setattr(status_module, "run_bounded", observe)
+    result = status_module.runtime_status(layout=native_layout)
+
+    assert result["ok"] is (binding == "matched")
+    if binding == "matched":
+        assert len(seen) == 1
+        argv, kwargs = seen[0]
+        assert argv[:4] == [
+            str(user_layout.mcp_entrypoint),
+            str(user_layout.root.parent.parent),
+            user_layout.root.name,
+            user_layout.manifest_digest,
+        ]
+        assert kwargs["cwd"] == user_layout.root
+        assert kwargs["home"] == home
+    else:
+        assert seen == []
+
+
 def test_runtime_status_uses_the_fixed_protected_home_runtime_only_when_requested(
     runtime_image, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
