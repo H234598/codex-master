@@ -473,7 +473,7 @@ def legacy_install_directory_for_test(package: Path) -> Any:
 
 
 def resource_runtime_for_test(
-    root: Path, *, typed_g5: bool = True
+    root: Path, *, typed_g5: bool = True, owner: HiveRuntime | None = None,
 ) -> server_module.ResourceGateRuntime:
     profile = CgroupProfileV1(
         cpuset_cpus=(0, 1),
@@ -486,13 +486,14 @@ def resource_runtime_for_test(
     )
     adapter = regular_systemd_adapter_for_test(root)[0] if typed_g5 else None
     return server_module.ResourceGateRuntime(
-        state=HiveStateStore(root),
+        state=owner.state if owner is not None else HiveStateStore(root),
         expected_boot_id=RESOURCE_TEST_BOOT_ID,
         now_utc=lambda: RESOURCE_TEST_NOW,
         monotonic_ns=lambda: 7,
         cgroup_profile=profile if typed_g5 else None,
         cgroup_adapter=adapter,
         h2_ready=typed_g5,
+        hive_runtime=owner,
     )
 
 
@@ -36014,6 +36015,8 @@ google_accounts:
         mock_claim.assert_not_called()
 
     def test_new_agent_start_rechecks_capacity_before_tmux_spawn(self) -> None:
+        from lifecycle_owner_fixture import create_owner_fixture
+
         capacity_error = AgentCapacityError(
             "capacity unavailable",
             {
@@ -36031,8 +36034,19 @@ google_accounts:
             "external_processes_truncated": False,
             "raw_output": "not_returned",
         }
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with contextlib.ExitStack() as cleanup:
+            tmpdir = cleanup.enter_context(tempfile.TemporaryDirectory())
             root = Path(tmpdir)
+            owner = create_owner_fixture(root / "owner")
+            cleanup.callback(owner.close)
+            cleanup.enter_context(owner.bindings())
+            cleanup.enter_context(legacy_install_directory_for_test(root / "broker-package"))
+            cleanup.enter_context(
+                patch.object(
+                    server_module, "_compose_resource_gate_runtime",
+                    return_value=resource_runtime_for_test(root, typed_g5=False, owner=owner.runtime),
+                )
+            )
             runner = root / "codex"
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
             runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
@@ -36080,8 +36094,21 @@ google_accounts:
         run_tmux_mock.assert_not_called()
 
     def test_chatgpt_auth_uses_standard_before_capacity_or_process_spawn(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        from lifecycle_owner_fixture import create_owner_fixture
+
+        with contextlib.ExitStack() as cleanup:
+            tmpdir = cleanup.enter_context(tempfile.TemporaryDirectory())
             root = Path(tmpdir)
+            owner = create_owner_fixture(root / "owner")
+            cleanup.callback(owner.close)
+            cleanup.enter_context(owner.bindings())
+            cleanup.enter_context(legacy_install_directory_for_test(root / "broker-package"))
+            cleanup.enter_context(
+                patch.object(
+                    server_module, "_compose_resource_gate_runtime",
+                    return_value=resource_runtime_for_test(root, typed_g5=False, owner=owner.runtime),
+                )
+            )
             runner = root / "codex"
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
             runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
