@@ -2356,6 +2356,26 @@ class QualityProducerAuthority:
 
 
 @contextmanager
+def _standalone_quality_registry(config: HiveConfig, roots: Mapping[str, Path]):
+    registry = _build_repositories(config, roots, allow_unavailable_projects=True)
+    try:
+        if not registry._unavailable_bindings:
+            yield registry
+            return
+    finally:
+        registry.close()
+
+    # A standalone registry lacks the witnessed root bindings needed to
+    # compute the same generation as the lifecycle writer during an outage.
+    from the_hive.server import build_current_hive_runtime
+
+    with build_current_hive_runtime(repository_roots=roots) as runtime:
+        if runtime.config.digest != config.digest:
+            raise HiveRuntimeError("quality_runtime_config_mismatch")
+        yield runtime.repositories
+
+
+@contextmanager
 def source_quality_context(
     source: Path,
     *,
@@ -2494,8 +2514,7 @@ def source_quality_context(
             raise HiveRuntimeError("source_main_binding_invalid")
         main_pin.revalidate()
         if runtime is None and project_registry is None:
-            registry = _build_repositories(config, roots, allow_unavailable_projects=True)
-            stack.callback(registry.close)
+            registry = stack.enter_context(_standalone_quality_registry(config, roots))
         else:
             if project_registry is not None:
                 registry = project_registry

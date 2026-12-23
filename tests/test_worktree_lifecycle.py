@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import multiprocessing
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import fcntl
 import hashlib
@@ -72,7 +72,7 @@ def worker_project_owner(tmp_path):
         fixture.close()
 
 
-def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(tmp_path):
+def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(tmp_path, monkeypatch):
     live, live_binding, live_attestation = project(tmp_path, name="online")
     offline, offline_binding, offline_attestation = project(tmp_path, name="offline")
     declarations = [
@@ -101,6 +101,20 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                 registry.resolve_storage_path("offline", "repo")
             with pytest.raises(RepositoryError, match="repository_root_unavailable"):
                 registry.scope_digest("offline", "read", ["baseline.txt"])
+            from the_hive.hive.runtime import _standalone_quality_registry
+
+            roots = {"online": live / "repo", "offline": offline / "repo"}
+
+            @contextmanager
+            def bound_quality_runtime(*, repository_roots):
+                assert repository_roots == roots
+                yield fixture.runtime
+
+            monkeypatch.setattr(server_module, "build_current_hive_runtime", bound_quality_runtime)
+            with _standalone_quality_registry(fixture.config, roots) as standalone:
+                common = registry.get("online").common_git_identity
+                with standalone.storage_access("online", common_git_identity=common.key) as quality_access:
+                    assert quality_access.generation == registry.storage_generation
             online_use = store.begin_use(
                 live_binding, principal_id="worker", session_id="online-worker", assignment_id="online-worker", now=2,
             )
