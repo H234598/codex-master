@@ -990,7 +990,10 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                     stack.enter_context(prepared_runtime.hold_lifecycle_project_accesses())
                     if boot_observations is None else boot_observations.projects
                 )
-                if tuple(sorted(refresh_projects)) != self.projects:
+                covered = set(refresh_projects)
+                if boot_observations is not None:
+                    covered.update(boot_observations.missing_projects)
+                if tuple(sorted(covered)) != self.projects:
                     raise HiveStateError("lifecycle_project_coverage_missing")
             # Native -> Pin is the existing writer's lock order. Neither lock
             # is retained across execution/IPC; pinned inputs detect changes.
@@ -2226,6 +2229,7 @@ class _Session:
         self.previous_identity = None
         self.protected_legacy = None
         self._locations = {}
+        self._boot_observations = boot_observations
         self.unavailable_projects = unavailable_projects
         self.unavailable_project_rows = (
             coordinator.witnessed_unavailable_rows(origin, self.records()) if self.unavailable_projects else []
@@ -2254,6 +2258,35 @@ class _Session:
         for value in (enrollment, lineage):
             if not _lifecycle_freshness_digest(value):
                 raise HiveStateError("lifecycle_origin_invalid")
+        self.binding_digest = digest(self.identity)
+
+    def retain_unavailable_boot_projects(self, previous):
+        """Bind unavailable projects to the last authenticated rows without granting access."""
+        observations = self._boot_observations
+        if observations is None or self.unavailable_projects:
+            raise HiveStateError("lifecycle_project_coverage_missing")
+        missing = observations.missing_projects
+        retained = [row for row in previous["projects"] if row["repo_id"] in missing]
+        if sorted(row["repo_id"] for row in retained) != sorted(missing):
+            raise HiveStateError("lifecycle_project_coverage_missing")
+        observed_config = {
+            row["repo_id"]: row["common_git_identity"].to_payload()
+            for row in observations._accepted.repositories if row["repo_id"] in missing
+        }
+        live_common_paths = {row["common"]["path"] for row in self.projects}
+        for row in retained:
+            common = observed_config[row["repo_id"]]
+            if (
+                len(row["roots"]) != 3
+                or common["path"] in live_common_paths
+                or any(row["common"][key] != common[key] for key in ("path", "inode"))
+            ):
+                raise HiveStateError("lifecycle_project_binding_invalid")
+        self.unavailable_projects = frozenset(missing)
+        self.unavailable_project_rows = retained
+        observations.retained_project_rows = retained
+        self.projects = sorted(self.projects + retained, key=lambda row: row["repo_id"])
+        self.identity["projects"] = self.projects
         self.binding_digest = digest(self.identity)
 
     @_hold_mount_observation()
@@ -2385,7 +2418,7 @@ class _Session:
     def _project_validation_document(self, document, committed_document, previous_projects):
         if not self.unavailable_projects:
             return document
-        if committed_document is None or previous_projects:
+        if committed_document is None or (previous_projects and self._boot_observations is None):
             raise HiveStateError("lifecycle_project_coverage_missing")
         retained = self._offline_project_records(committed_document)
         if self._offline_project_records(document) != retained:

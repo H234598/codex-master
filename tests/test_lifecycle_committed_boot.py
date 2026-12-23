@@ -612,7 +612,8 @@ def test_next_checkpoint_cannot_use_unanchored_plan(boot, monkeypatch):
     ("reobserve", None), ("reobserve_a_equal", None), ("reobserve_b_equal", None),
     ("reobserve", "no_lease"), ("reobserve", "other_volume"), ("reobserve", "same_boot"),
     ("reobserve", "common_inode"), ("reobserve", "project_inode"),
-    ("reobserve", "principal_change"),
+    ("reobserve", "principal_change"), ("reobserve", "project_missing"),
+    ("reobserve", "project_returns"),
     ("reobserve", "r9_pending"), ("reobserve", "r9_path"),
     ("reobserve", "r9_inode"), ("reobserve", "r9_witness"),
     ("reobserve", "r9_vault_pending"), ("reobserve", "r9_vault_pending_bad_host"),
@@ -844,7 +845,10 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             ))
             with pytest.raises(state.HiveStateError, match="volume_changed"):
                 lifecycle_boot._BootScope(device_b, device_c, before, after)
-        elif fault not in {None, "principal_change"} and not fault.startswith("r9_"):
+        elif (
+            fault not in {None, "principal_change", "project_missing", "project_returns"}
+            and not fault.startswith("r9_")
+        ):
             qualifier = SimpleNamespace() if fault == "no_lease" else checkpoint
             errors = {
                 "no_lease": (state.HiveStateError, "observation_lease_required"),
@@ -902,6 +906,8 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             def capture_native(pins, native_stack):
                 if fault == "principal_change":
                     principals.retire("worker", expected_version=1)
+                if fault == "project_returns":
+                    (tmp_path / "offline-project").rename(tmp_path / "project")
                 return (boot.source.native_inputs, boot.source.pin_directory, (1, 1),
                         digest(boot.source.native_certificate), boot.source.native_certificate)
 
@@ -947,6 +953,16 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                     return boot.source.continue_committed_boot(request)
                 return boot.source.continue_committed_boot(request, approved_foreign=approved)
 
+            if fault in {"project_missing", "project_returns"}:
+                (tmp_path / "project").rename(tmp_path / "offline-project")
+            if fault == "project_returns":
+                with pytest.raises(state.HiveStateError, match="observation_project_availability_changed"):
+                    continue_boot()
+                assert os.getxattr(boot.host._root.parent, lifecycle_boot._HOST_ANCHOR) == host_anchor
+                assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
+                assert journal.read_bytes() == journal_bytes
+                return
+
             write = state.HiveStateStore._write_authority_anchor
             with monkeypatch.context() as cut:
                 def stop_after_pending(parent, value, **kwargs):
@@ -984,6 +1000,13 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                     assert row["committed"] == asdict(boot.committed)
                     assert row["committed"]["witness_sequence"] == 9
                 assert receipt["witness"] == boot.request.witness
+                if fault == "project_missing":
+                    retained, = receipt["identity"]["projects"]
+                    previous, = boot.old_config.canonical_payload()["repositories"]
+                    assert retained["repo_id"] == previous["repo_id"]
+                    assert retained["common"] == previous["common_git_identity"]
+                    assert retained["generation"] == "old"
+                    assert not (tmp_path / "project").exists()
                 if attachment is not None:
                     assert row["boot_binding"]["approved_foreign"] == attachment.binding(request)
                 if direct:

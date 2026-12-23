@@ -582,6 +582,8 @@ class _BootObservations:
 
         boundaries = tuple(live.vaults) + tuple(item.origin.retained_vault for item in live.historical_protections)
         result.projects = {}
+        result.missing_projects = {}
+        result.retained_project_rows = ()
         for row in accepted.repositories:
             project = row["repo_id"]
             container = Path(row["project_container"])
@@ -592,16 +594,28 @@ class _BootObservations:
             ), "observation_project_scope_changed")
             pins = []
             for path in (container, container / "repo", common.path):
-                pin = repositories._open_data_directory(path)
+                try:
+                    pin = repositories._open_data_directory(path)
+                except repositories.RepositoryError as error:
+                    if str(error) != "storage_root_unavailable":
+                        raise
+                    missing, descriptors = repositories._observe_historical_boundary(
+                        path, live.owner_uid,
+                    )
+                    stack.callback(repositories._close_historical_descriptors, descriptors.values())
+                    _require(missing.first_missing_component is not None, "observation_project_unavailable")
+                    result.missing_projects[project] = (missing, tuple(pins))
+                    break
                 stack.callback(pin.close)
                 _require(pin.mount == current_mount, "observation_project_volume_changed")
                 pins.append(pin)
-            _require(
-                scope.node(common.to_payload(), {
-                    "path": str(common.path), "device": pins[2].identity.device, "inode": pins[2].identity.inode,
-                }), "observation_project_changed",
-            )
-            result.projects[project] = _BootProject(tuple(pins))
+            else:
+                _require(
+                    scope.node(common.to_payload(), {
+                        "path": str(common.path), "device": pins[2].identity.device, "inode": pins[2].identity.inode,
+                    }), "observation_project_changed",
+                )
+                result.projects[project] = _BootProject(tuple(pins))
         # This generation labels an observation only. It is not a storage
         # registry generation and is never handed out to regular runtime code.
         result._generation = digest([checkpoint.record_digest, live.to_payload()])
@@ -613,6 +627,16 @@ class _BootObservations:
         self._metadata.revalidate_held()
         for project in self.projects.values():
             project.revalidate()
+        for expected, pins in self.missing_projects.values():
+            for pin in pins:
+                pin.revalidate()
+            observed, descriptors = repositories._observe_historical_boundary(
+                expected.path, self.vault_metadata.owner_uid,
+            )
+            try:
+                _require(observed == expected, "observation_project_availability_changed")
+            finally:
+                repositories._close_historical_descriptors(descriptors.values())
 
     def bind_principals(self, read_state, classes, catalog_digest):
         from the_hive.hive.principals import PrincipalRegistry
@@ -661,7 +685,10 @@ class _BootObservations:
     def canonical_payload(self):
         payload = self._accepted.canonical_payload()
         payload["vault_metadata"] = self.vault_metadata.to_payload()
-        by_project = {row["repo_id"]: row for row in self.project_rows()}
+        by_project = {
+            row["repo_id"]: row["common"]
+            for row in (*self.project_rows(), *self.retained_project_rows)
+        }
         for repository in payload["repositories"]:
-            repository["common_git_identity"] = by_project[repository["repo_id"]]["common"]
+            repository["common_git_identity"] = by_project[repository["repo_id"]]
         return payload

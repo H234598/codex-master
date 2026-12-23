@@ -535,7 +535,7 @@ class _BootScope:
             )
         )
 
-    def identities(self, old, new):
+    def identities(self, old, new, *, unavailable=frozenset()):
         physical = {"root", "witness_root", "witness_lock", "anchor_parent"}
         special = physical | {"projects", "lock"}
         if (
@@ -547,11 +547,13 @@ class _BootScope:
             return False
         before, after = old["projects"], new["projects"]
         return len(before) == len(after) and all(
-            a["repo_id"] == b["repo_id"]
-            and self.node(a["common"], b["common"])
-            and self.pinned_node(a["source"], b["source"])
-            and len(a["roots"]) == len(b["roots"]) == 3
-            and all(self.pinned_node(x, y) for x, y in zip(a["roots"], b["roots"]))
+            a == b if a["repo_id"] in unavailable else (
+                a["repo_id"] == b["repo_id"]
+                and self.node(a["common"], b["common"])
+                and self.pinned_node(a["source"], b["source"])
+                and len(a["roots"]) == len(b["roots"]) == 3
+                and all(self.pinned_node(x, y) for x, y in zip(a["roots"], b["roots"]))
+            )
             for a, b in zip(before, after)
         )
 
@@ -811,6 +813,13 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
         old_identity = transaction["identity"]
         _require(digest(old_identity) == head.project_binding_digest, "binding_changed")
         previous_boot = row.get("boot_binding")
+        if boot_observations is not None and boot_observations.missing_projects:
+            last_identity = (
+                previous_boot["identity"]
+                if previous_boot is not None and previous_boot["witness"] == witness_digest
+                else old_identity
+            )
+            session.retain_unavailable_boot_projects(last_identity)
         proof = {"witness": witness_digest, "identity": session.identity, "request": request_key}
         final_ledger = previous_boot is not None and all(previous_boot[k] == v for k, v in proof.items())
         if final_ledger:
@@ -841,7 +850,7 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
         _require(_vault_filesystem_uuid(host._root) == request.filesystem_uuid, "volume_changed")
 
         if final_ledger:
-            session.check_project_membership(document, boot_binding=proof)
+            session.check_project_membership(document, boot_binding=proof, committed_document=document)
             _ram_host_document(ledger, host)
             _require(
                 row["registration"] == source.config.digest and row["root"] == new_local
@@ -899,9 +908,12 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
                 scope.qualify_root_pair(previous, compared, request.filesystem_uuid)
                 _require(observes_exact_mount, "volume_changed")
                 _require(scope.configs(previous, compared), "binding_changed")
-            _require(scope.identities(old_identity, session.identity), "binding_changed")
+            _require(scope.identities(
+                old_identity, session.identity, unavailable=session.unavailable_projects,
+            ), "binding_changed")
             ended_runs = session.check_project_membership(
                 document, previous_projects=old_identity["projects"], boot_binding=previous_boot,
+                committed_document=document,
             )
             if any(ended_runs.values()):
                 proof["ended_runs"] = ended_runs
