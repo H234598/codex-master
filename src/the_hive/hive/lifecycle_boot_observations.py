@@ -238,6 +238,23 @@ class _MissingBootProject:
             repositories._close_historical_descriptors(descriptors.values())
 
 
+def _observe_missing_historical_boundary(boundary, cutoff, owner_uid):
+    """Prove absence at or above the retired mount without opening the mount."""
+    parent, descriptors = repositories._observe_historical_boundary(cutoff.parent, owner_uid)
+    try:
+        if parent.first_missing_component is not None:
+            return replace(parent, path=boundary.path)
+        try:
+            os.stat(cutoff.name, dir_fd=descriptors[cutoff.parent], follow_symlinks=False)
+        except FileNotFoundError:
+            return repositories.HistoricalPathBoundary(
+                boundary.path, (*parent.directories, parent.terminal_directory), None, cutoff, None,
+            )
+        _require(False, "observation_historical_scope_closed")
+    finally:
+        repositories._close_historical_descriptors(descriptors.values())
+
+
 def _kernel_mount_generation_matches(mount):
     """Use statmount(MNT_BASIC) without opening the historical mount path."""
     _require(sys.platform == "linux" and os.uname().machine == "x86_64",
@@ -539,21 +556,9 @@ class _BootObservations:
             payload_mount(old.mount), payload_mount(current_mount),
         )
         held_foreign = None
+        missing_history = {}
         if approved_foreign is None:
-            # A foreign historical mount requires a separate owner decision. Stop
-            # at the accepted observation, before traversing its retained path.
             internal = {old.mount.mountpoint, Path("/")}
-            for item in accepted_metadata.historical_protections:
-                for boundary in (item.logical_boundary, item.physical_boundary):
-                    pins = (*boundary.directories, boundary.terminal_directory)
-                    _require(all(
-                        pin is None or pin.mount.filesystem == "btrfs"
-                        and pin.mount.mountpoint in internal for pin in pins
-                    ), "observation_historical_scope_closed")
-                    _require(
-                        boundary.path.is_relative_to(old.mount.mountpoint),
-                        "observation_historical_scope_closed",
-                    )
             live = repositories.qualify_registered_metadata(
                 accepted_metadata.registry_source,
                 aliases={vault.logical_root: vault.physical_root for vault in accepted_metadata.vaults
@@ -568,6 +573,30 @@ class _BootObservations:
                     (logical, item.origin.retained_vault.physical_root if logical.alias is not None else None),
                     (physical, None),
                 ):
+                    foreign = next((
+                        pin.mount.mountpoint for pin in (*boundary.directories, boundary.terminal_directory)
+                        if pin is not None
+                        and not (pin.mount.filesystem == "btrfs" and pin.mount.mountpoint in internal)
+                        and not (
+                            pin.mount.filesystem == pin.mount.source == "tmpfs"
+                            and pin.mount.mountpoint == Path("/run")
+                        )
+                    ), None)
+                    cutoff = boundary.first_missing_component or foreign
+                    if cutoff is not None:
+                        _require(
+                            boundary.alias is None and cutoff != Path("/")
+                            and boundary.path.is_relative_to(cutoff),
+                            "observation_historical_scope_closed",
+                        )
+                        current = _observe_missing_historical_boundary(boundary, cutoff, live.owner_uid)
+                        missing_history[str(boundary.path)] = str(current.first_missing_component)
+                        observed.append(current)
+                        continue
+                    _require(
+                        boundary.path.is_relative_to(old.mount.mountpoint),
+                        "observation_historical_scope_closed",
+                    )
                     current, descriptors = repositories._observe_historical_boundary(
                         boundary.path, live.owner_uid, alias_target=target,
                     )
@@ -597,7 +626,9 @@ class _BootObservations:
         result._accepted = accepted
         result.crosses_boot = crosses_boot
         result.vault_metadata = live
+        result.missing_history = missing_history
         if held_foreign is None:
+            scope.missing_history = missing_history
             scope.qualify_root_pair(accepted, result, request.filesystem_uuid)
             _require(scope.observations(accepted_metadata.to_payload(), live.to_payload()), "observation_metadata_changed")
             result._metadata = repositories._PinnedMetadata(live).open()

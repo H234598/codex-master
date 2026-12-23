@@ -337,6 +337,7 @@ class _BootScope:
         self.old_mount = old_mount
         self.new_mount = new_mount
         self.root_pair = None
+        self.missing_history = {}
         _require(
             old_mount["filesystem"] == new_mount["filesystem"] == "btrfs"
             and self.mount(old_mount, new_mount),
@@ -420,6 +421,17 @@ class _BootScope:
             return old == new
         if old.keys() != new.keys():
             return False
+        if old.keys() == {"path", "directories", "alias", "first_missing_component", "terminal_directory"}:
+            missing = self.missing_history.get(old["path"])
+            if missing is not None:
+                return (
+                    old["path"] == new["path"]
+                    and old["alias"] is None and new["alias"] is None
+                    and new["first_missing_component"] == missing
+                    and new["terminal_directory"] is None
+                    and len(new["directories"]) <= len(old["directories"])
+                    and all(self.historical_ancestor(a, b) for a, b in zip(old["directories"], new["directories"]))
+                )
         if old.keys() == {"path", "identity", "mount"}:
             return old["path"] == new["path"] and self.pinned_node(
                 {"node": old["identity"], "mount": old["mount"]},
@@ -431,6 +443,20 @@ class _BootScope:
             old[key] == new[key] if key == "origin"
             else self.observations(old[key], new[key])
             for key in old
+        )
+
+    def historical_ancestor(self, old, new):
+        if self.observations(old, new):
+            return True
+        mounts = old["mount"], new["mount"]
+        return (
+            old["path"] == new["path"]
+            and Path(old["path"]).is_relative_to("/run")
+            and all(mount["mountpoint"] == "/run" and mount["filesystem"] == "tmpfs"
+                    and mount["source"] == "tmpfs" for mount in mounts)
+            and self.mount(*mounts)
+            and all(old["identity"][key] == new["identity"][key]
+                    for key in ("uid", "gid", "mode", "acl_digest"))
         )
 
     def compare_approved_foreign_denies(
@@ -911,6 +937,8 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
             old_device = old_root[0]
             old_mount = old_identity["root"]["mount"]
             scope = _BootScope(old_device, new_host[0], old_mount, session.identity["root"]["mount"])
+            if boot_observations is not None:
+                scope.missing_history = boot_observations.missing_history
             old_config = source.config if reobserving else previous
             observes_exact_mount = any(
                 folder.identity.device == old_device
