@@ -131,6 +131,28 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                         RepositoryError, match="repository_root_unavailable"
                     ):
                         server_module._begin_tracked_worktree_use(aliased_source, **caller)
+                else:
+                    local_subdir = live / "repo" / "subdir"
+                    local_subdir.mkdir()
+                    unknown_source = tmp_path / "unknown-source"
+                    unknown_source.mkdir()
+                    resolve = Path.resolve
+                    unreachable = {offline, offline / ".hive" / "worktrees"}
+
+                    def resolve_with_unavailable_project(path, *args, **kwargs):
+                        if path in unreachable:
+                            raise PermissionError(path)
+                        return resolve(path, *args, **kwargs)
+
+                    with monkeypatch.context() as fault:
+                        fault.setattr(Path, "resolve", resolve_with_unavailable_project)
+                        assert server_module._begin_tracked_worktree_use(
+                            local_subdir, **caller
+                        ) is None
+                        with pytest.raises(
+                            server_module.AgentError, match="worktree_origin_unattested"
+                        ):
+                            server_module._begin_tracked_worktree_use(unknown_source, **caller)
             from the_hive.hive.runtime import _standalone_quality_registry
 
             roots = {"online": live / "repo", "offline": offline / "repo"}

@@ -18632,35 +18632,61 @@ def _tracked_temporary_producer(
             yield producer, revalidate
 
 
+def _unbound_worktree_source_location(
+    source: Path, canonical: Path, container: Path,
+) -> Literal["collection", "container", "unresolved"] | None:
+    worktrees = container / ".hive" / "worktrees"
+    if source.is_relative_to(worktrees):
+        return "collection"
+    if canonical.is_relative_to(container):
+        return "container"
+    # A resolved alias identifies a candidate for storage owner's validation.
+    unresolved = False
+    for root in (worktrees, container):
+        try:
+            resolved = root.resolve(strict=True)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, RuntimeError):
+            unresolved = True
+            continue
+        if canonical.is_relative_to(resolved):
+            return "collection" if root == worktrees else "container"
+    return "unresolved" if unresolved else None
+
+
 def _check_unbound_worktree_source(source: Path, runtime: HiveRuntime) -> None:
     canonical = source.resolve(strict=True)
-    for registered in runtime.repositories._bindings.values():
+    repositories = runtime.repositories
+    primary_checkouts: set[str] = set()
+    unresolved = False
+    for registered in repositories._bindings.values():
         container = registered.project_container
         if registered.common_git_identity is None or container is None:
             continue
-        worktrees = container / ".hive" / "worktrees"
-        in_worktrees = source.is_relative_to(worktrees)
-        if not in_worktrees and not canonical.is_relative_to(container):
-            # Check both roots: the project or the collection inside it
-            # may be aliased. The storage owner validates either match.
-            for root in (worktrees, container):
-                try:
-                    resolved = root.resolve(strict=True)
-                except (FileNotFoundError, NotADirectoryError):
-                    continue
-                if canonical.is_relative_to(resolved):
-                    in_worktrees = root == worktrees
-                    break
-            else:
-                continue
-        with runtime.repositories.storage_access(
+        location = _unbound_worktree_source_location(source, canonical, container)
+        if location == "unresolved":
+            unresolved = True
+            continue
+        if location is None:
+            continue
+        with repositories.storage_access(
             registered.repo_id,
             common_git_identity=registered.common_git_identity.key,
-            expected_generation=runtime.repositories.storage_generation,
+            expected_generation=repositories.storage_generation,
         ) as access:
             collection = access.collection("worktrees").canonical_path
-            if in_worktrees or canonical.is_relative_to(collection):
+            if location == "collection" or canonical.is_relative_to(collection):
                 raise AgentError("worktree_origin_unattested")
+            if canonical.is_relative_to(registered.local_root):
+                primary_checkouts.add(str(registered.local_root))
+    # Physical aliases could not all be checked. Only a source positively
+    # identified by the storage owner as part of a primary checkout can proceed.
+    if unresolved and (
+        not primary_checkouts
+        or repositories._git(canonical, "rev-parse", "--show-toplevel") not in primary_checkouts
+    ):
+        raise AgentError("worktree_origin_unattested")
 
 
 def _begin_tracked_worktree_use(
