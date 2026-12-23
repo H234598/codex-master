@@ -5300,6 +5300,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 if confirmation is not None:
                     submit_task = session.submit_worker_task
                 return confirmation
+            except Exception as error:
+                _report_control2_failure(error)
+                raise
             finally:
                 if type(session) is not _RootManagedAgentSession or not session._adopted:
                     try:
@@ -6381,7 +6384,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                     committed = True
                     return _started_dynamic_teamlead_control2_result()
         except Exception as error:
-            if self._activation_binding is not None:
+            if self._activation_binding is not None or (
+                self._managed and self._stdio.worker_project is not None
+            ):
                 _report_control2_failure(error)
             return _unavailable_dynamic_teamlead_control2_result()
         finally:
@@ -10128,7 +10133,12 @@ def _serve_installed_regular_v1(
                     ),
                     prepare=prepare, launch=launch,
                 )
-                if outcome["status"] == "started":
+                # The project-plan cancellation is only authorized before A3.
+                # Once A3 may have taken effect, retain the projection for recovery.
+                if outcome["status"] == "started" or outcome["reason"] in {
+                    "dynamic_worker_a3_outcome_unknown",
+                    "dynamic_worker_running_outcome_unknown",
+                }:
                     project_rollback.pop_all()
                 return outcome
 
