@@ -5321,7 +5321,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             outcome = start_reserved_worker(
                 coordinator, reserved, prepare=prepare_current, execute_project=execute_project,
                 submit_project_task=submit_after_start,
-                report_quarantine_failure=_report_control2_failure,
+                report_quarantine_failure=partial(_report_control2_failure, include_location=True),
             )
             running = outcome["status"] == "started"
             return outcome
@@ -5482,7 +5482,7 @@ _WORKER_PROJECT_DIAGNOSTIC_CODES = frozenset({
 })
 
 
-def _report_control2_failure(error: Exception) -> None:
+def _report_control2_failure(error: Exception, *, include_location: bool = False) -> None:
     code = type(error).__name__
     if type(error) is RootSystemBusError:
         code = error.code
@@ -5495,6 +5495,16 @@ def _report_control2_failure(error: Exception) -> None:
     if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
         try:
             print(f"HIVE_CONTROL2_FAILURE {code}", file=sys.stderr, flush=True)
+            if include_location:
+                frame = error.__traceback__
+                location = None
+                while frame is not None:
+                    module = frame.tb_frame.f_globals.get("__name__")
+                    if type(module) is str and re.fullmatch(r"the_hive(?:\.[a-z0-9_]+){1,6}", module):
+                        location = f"{module}:{frame.tb_lineno}"
+                    frame = frame.tb_next
+                if location is not None:
+                    print(f"HIVE_CONTROL2_FAILURE_LOCATION {location}", file=sys.stderr, flush=True)
         except OSError:
             pass
 
@@ -6388,7 +6398,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                 and stdio is not None
                 and stdio.worker_project is not None
             ):
-                _report_control2_failure(error)
+                _report_control2_failure(
+                    error, include_location=stdio is not None and stdio.worker_project is not None,
+                )
             return _unavailable_dynamic_teamlead_control2_result()
         finally:
             if not committed:
