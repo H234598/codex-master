@@ -1502,7 +1502,6 @@ class StorageAccess:
         self.generation = registry.storage_generation
         if expected_generation is not None and expected_generation != self.generation:
             raise RepositoryError("storage_generation_changed")
-        self._metadata: _PinnedMetadata | None = None
         self._protection_pin = None
         self._directories: list[_OpenedDirectory] = []
         self._open = False
@@ -1532,9 +1531,6 @@ class StorageAccess:
             with lifecycle_source_scope(self._registry._lifecycle_source_lifetime):
                 self._protection_pin = HiveStateStore.open_vault_protection_checkpoint()
             _check_vault_protection_metadata(metadata, self._protection_pin)
-            self._metadata = _PinnedMetadata(
-                metadata, allow_absent_history=self._registry._allow_unavailable_projects
-            ).open()
             self._open = True
             self.revalidate()
             return self
@@ -1584,12 +1580,10 @@ class StorageAccess:
     def _close_owned(self):
         self._open = False
         directories, self._directories = self._directories, []
-        metadata, self._metadata = self._metadata, None
         protection, self._protection_pin = getattr(self, "_protection_pin", None), None
         failure = None
         for item in [
             *directories,
-            *([] if metadata is None else [metadata]),
             *([] if protection is None else [protection]),
         ]:
             try:
@@ -1614,7 +1608,7 @@ class StorageAccess:
 
             if not _execution_borrow_allows(self):
                 raise RepositoryError("storage_access_closed")
-        if not self._open or self._metadata is None:
+        if not self._open:
             raise RepositoryError("storage_access_closed")
         if self._protection_pin is None:
             raise RepositoryError("vault_protection_checkpoint_missing")
@@ -1625,11 +1619,12 @@ class StorageAccess:
         documentation = self._binding.documentation_root
         if container is None or documentation is None:
             raise RepositoryError("storage_mapping_missing")
+        # The registry retains its protected metadata pins while this access
+        # is borrowed. This check also reopens the current canonical paths.
         self._registry._check_storage_vaults(
             container, documentation, expected_generation=self.generation
         )
         self._registry._check_common_git(self._binding)
-        self._metadata.revalidate_held()
         for directory in self._directories:
             directory.revalidate()
 
