@@ -19,7 +19,7 @@ import pytest
 
 from the_hive.hive.state import HiveStateStore
 from the_hive.hive.config import load_agent_class_catalog, load_hive_config
-from the_hive.hive.repositories import RepositoryError
+from the_hive.hive.repositories import RepositoryError, _PinnedMetadata
 from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
@@ -1253,6 +1253,30 @@ def test_empty_scope_cannot_retire_while_the_original_runner_is_live(
         finally:
             if runner.poll() is None:
                 runner.kill()
+
+
+def test_storage_accesses_share_the_registry_metadata_pin(worker_project_owner, monkeypatch):
+    registry = worker_project_owner.runtime.repositories
+    binding = registry.get("repo-one")
+    assert binding.common_git_identity is not None
+    common_key = binding.common_git_identity.key
+    opened = []
+    open_metadata = _PinnedMetadata.open
+
+    def observe_open(metadata):
+        opened.append(metadata)
+        return open_metadata(metadata)
+
+    monkeypatch.setattr(_PinnedMetadata, "open", observe_open)
+    with (
+        registry.storage_access(binding.repo_id, common_git_identity=common_key) as first,
+        registry.storage_access(binding.repo_id, common_git_identity=common_key) as second,
+    ):
+        first.revalidate()
+        second.revalidate()
+        assert opened
+        assert all(pin.source_fd is None for pin in opened)
+        assert registry._metadata_pin.source_fd is not None
 
 
 def _create_registered_temporary_producer(
