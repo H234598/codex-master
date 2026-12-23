@@ -1539,6 +1539,7 @@ def _run_archive_namespace_probe(tmp_path: Path, function: str) -> dict:
     return json.loads(completed.stdout)
 
 
+@pytest.mark.archive_mount_namespace
 def test_archive_share_swap_in_same_namespace_fails_before_claim(
     tmp_path: Path,
 ) -> None:
@@ -1639,6 +1640,7 @@ def _exercise_archive_approval_namespace_change(tmp_path: Path) -> dict:
         }
 
 
+@pytest.mark.archive_mount_namespace
 def test_maintenance_approval_does_not_authorize_another_mount_namespace(
     tmp_path: Path,
 ) -> None:
