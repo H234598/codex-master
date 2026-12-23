@@ -182,8 +182,9 @@ class NativeMcpServiceTests(unittest.TestCase):
 
     def test_managed_worker_owner_serves_home_operations_on_its_existing_socket(self):
         import socket
-        from contextlib import nullcontext
+        from contextlib import nullcontext, redirect_stderr
         from dataclasses import replace
+        from io import StringIO
         from itertools import product
         from struct import pack
         from time import monotonic_ns
@@ -223,6 +224,16 @@ class NativeMcpServiceTests(unittest.TestCase):
                 (replace(order, deadline_ns=maximum_deadline + 1), maximum_deadline),
             )
         ]
+
+        def verify_failed_authorization(handler, sender, receiver, frame, authorize):
+            authorize.side_effect = wire.WorkerProjectHandoffError("worker_assignment_owner_unverified")
+            sender.send(frame)
+            with redirect_stderr(StringIO()) as stderr, self.assertRaises(wire.WorkerProjectHandoffError):
+                handler(receiver)
+            self.assertEqual(stderr.getvalue(), "HIVE_CONTROL2_FAILURE worker_assignment_owner_unverified\n")
+            with self.assertRaises(BlockingIOError):
+                sender.recv(32, socket.MSG_DONTWAIT)
+
         for (operation, payload, expected_deadline), with_descriptor in product(requests, (False, True)):
             sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with (
@@ -290,6 +301,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                         self.assertEqual(authorize.call_args.kwargs["image"], Path("/host-image"))
                         commit.assert_not_called()
                         cleanup.assert_not_called()
+                        verify_failed_authorization(handler, sender, receiver, frame, authorize)
                     elif operation == wire.WORKER_PLAN_PROJECT_FRAME:
                         self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(8))
                         self.assertEqual(sender.recv(32), b"reserved")

@@ -268,18 +268,14 @@ def _managed_worker_project_owner(
         TEAMLEAD_RUNNER_PREPARE_FRAME: prepare_teamlead_runner_once,
     }
 
-    def serve(connection: socket.socket) -> None:
+    def serve_operation(connection: socket.socket) -> None:
         received_at = monotonic_ns()
         deadline = received_at + _REGULAR_REQUEST_BUDGET_NS
         with lease_worker_owner_peer(connection, _NativeEnforcement(), deadline_ns=deadline) as (
             broker_pidfd, credentials, operation,
         ):
             if operation not in _OWNER_REQUEST_FRAMES:
-                try:
-                    prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
-                except (OSError, RootSystemBusError, ValueError, RuntimeError) as error:
-                    _report_control2_failure(error)
-                    raise
+                prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
                 return
             order = receive_worker_owner_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
             require_broker = partial(_require_live, broker_pidfd)
@@ -349,6 +345,13 @@ def _managed_worker_project_owner(
             else:
                 reply = preparation_handlers[operation](order, require_broker=require_broker, deadline_ns=deadline)
             send_worker_project_prepared(connection, reply, deadline_ns=deadline)
+
+    def serve(connection: socket.socket) -> None:
+        try:
+            serve_operation(connection)
+        except (OSError, RootSystemBusError, ValueError, RuntimeError) as error:
+            _report_control2_failure(error)
+            raise
 
     return serve
 
