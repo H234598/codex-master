@@ -34,6 +34,9 @@ MAX_REMOTE_LENGTH = 512
 MAX_GIT_OUTPUT = 64 * 1024
 GIT_TIMEOUT_SECONDS = 5
 _HIVE_DIRECTORY = ".hive"
+_PROJECT_STORAGE_UNAVAILABLE = frozenset({
+    "storage_root_unavailable", "storage_path_untrusted", "storage_common_git_changed",
+})
 _GIT_ENV = {
     "GIT_CONFIG_COUNT": "0",
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -1135,8 +1138,9 @@ def _read_original_registry(fd: int) -> tuple[tuple[str, Path], ...]:
 class _PinnedMetadata:
     """Own no-follow handles for one immutable metadata observation."""
 
-    def __init__(self, metadata: RegisteredMetadata) -> None:
+    def __init__(self, metadata: RegisteredMetadata, *, allow_absent_history: bool = False) -> None:
         self.metadata = metadata
+        self.allow_absent_history = allow_absent_history
         self.directories: dict[Path, int] = {}
         self.source_fd: int | None = None
         self.history: _PinnedHistoricalBoundaries | None = None
@@ -1159,7 +1163,9 @@ class _PinnedMetadata:
                 os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC,
                 dir_fd=parent,
             )
-            self.history = _PinnedHistoricalBoundaries(self.metadata).open()
+            self.history = _PinnedHistoricalBoundaries(
+                self.metadata, allow_absent=self.allow_absent_history
+            ).open()
             self.revalidate_held()
             return self
         except BaseException as error:
@@ -1526,7 +1532,9 @@ class StorageAccess:
             with lifecycle_source_scope(self._registry._lifecycle_source_lifetime):
                 self._protection_pin = HiveStateStore.open_vault_protection_checkpoint()
             _check_vault_protection_metadata(metadata, self._protection_pin)
-            self._metadata = _PinnedMetadata(metadata).open()
+            self._metadata = _PinnedMetadata(
+                metadata, allow_absent_history=self._registry._allow_unavailable_projects
+            ).open()
             self._open = True
             self.revalidate()
             return self
@@ -1689,10 +1697,13 @@ class RepositoryRegistry:
         vault_roots: Iterable[Path] | None = None,
         vault_metadata: RegisteredMetadata | None = None,
         config_generation: str | None = None,
+        allow_unavailable_projects: bool = False,
     ) -> None:
         self._metadata_pin: _PinnedMetadata | None = None
         self._protection_pin = None
         self._root_pins: dict[str, tuple[_OpenedDirectory, ...]] = {}
+        self._unavailable_bindings: dict[str, str] = {}
+        self._unavailable_witnessed_roots: dict[str, tuple] = {}
         self._closed = False
         self._close_requested = False
         self._storage_borrowers = set()
@@ -1708,6 +1719,7 @@ class RepositoryRegistry:
         self._vault_roots = None if vault_roots is None else tuple(vault_roots)
         self._vault_metadata = vault_metadata
         self._config_generation = config_generation
+        self._allow_unavailable_projects = allow_unavailable_projects
         if vault_metadata is not None and (
             type(vault_metadata) is not RegisteredMetadata
             or vault_roots is not None
@@ -1747,7 +1759,9 @@ class RepositoryRegistry:
                 raise
         if vault_metadata is not None:
             try:
-                self._metadata_pin = _PinnedMetadata(vault_metadata).open()
+                self._metadata_pin = _PinnedMetadata(
+                    vault_metadata, allow_absent_history=allow_unavailable_projects
+                ).open()
                 for binding in values:
                     if binding.project_container is None:
                         continue
@@ -1760,14 +1774,17 @@ class RepositoryRegistry:
                     if common is None:
                         raise RepositoryError("storage_common_git_missing")
                     self._root_pins[binding.repo_id] = ()
-                    for path in (
-                        binding.project_container,
-                        binding.local_root,
-                        common.path,
-                    ):
-                        pin = _open_data_directory(path)
-                        self._root_pins[binding.repo_id] += (pin,)
-                    self._check_common_git(binding)
+                    try:
+                        for path in (binding.project_container, binding.local_root, common.path):
+                            pin = _open_data_directory(path)
+                            self._root_pins[binding.repo_id] += (pin,)
+                        self._check_common_git(binding)
+                    except RepositoryError as error:
+                        if not allow_unavailable_projects or str(error) not in _PROJECT_STORAGE_UNAVAILABLE:
+                            raise
+                        for pin in self._root_pins.pop(binding.repo_id):
+                            pin.close()
+                        self._unavailable_bindings[binding.repo_id] = str(error)
             except BaseException:
                 try:
                     self.close()
@@ -1794,15 +1811,17 @@ class RepositoryRegistry:
         return self._storage_generation(record_digest)
 
     def _storage_generation(self, record_digest: str | None) -> str:
+        root_values = {
+            key: tuple((pin.path, pin.identity, pin.mount) for pin in pins)
+            for key, pins in self._root_pins.items()
+        }
+        root_values.update(self._unavailable_witnessed_roots)
         return _metadata_digest(
             (
                 self._config_generation,
                 self._vault_metadata,
                 record_digest,
-                tuple(
-                    (key, tuple((pin.path, pin.identity, pin.mount) for pin in value))
-                    for key, value in sorted(self._root_pins.items())
-                ),
+                tuple(sorted(root_values.items())),
             )
         )
 
@@ -1915,10 +1934,13 @@ class RepositoryRegistry:
         ):
             raise RepositoryError("storage_generation_changed")
         self._metadata_pin.revalidate_held()
-        fresh = _PinnedMetadata(self._vault_metadata).open()
+        fresh = _PinnedMetadata(
+            self._vault_metadata, allow_absent_history=self._allow_unavailable_projects
+        ).open()
         fresh.close()
 
     def _check_common_git(self, binding: RepositoryBinding) -> None:
+        self._require_project_storage(binding.repo_id)
         common = binding.common_git_identity
         if common is None or binding.repo_id not in self._root_pins:
             raise RepositoryError("storage_common_git_missing")
@@ -1936,6 +1958,10 @@ class RepositoryRegistry:
         if (identity.device, identity.inode) != (common.device, common.inode):
             raise RepositoryError("storage_common_git_changed")
 
+    def _require_project_storage(self, repo_id: str) -> None:
+        if repo_id in self._unavailable_bindings:
+            raise RepositoryError("repository_root_unavailable")
+
     def storage_access(
         self,
         repo_id: str,
@@ -1943,6 +1969,7 @@ class RepositoryRegistry:
         common_git_identity: str,
         expected_generation: str | None = None,
     ) -> StorageAccess:
+        self._require_project_storage(repo_id)
         return StorageAccess(self, repo_id, common_git_identity, expected_generation)
 
     def metadata_status(self) -> tuple[MetadataStatus, ...]:
@@ -2026,6 +2053,7 @@ class RepositoryRegistry:
     ) -> Path:
         """Check a registered storage path without granting mutation authority."""
         binding = self.get(repo_id)
+        self._require_project_storage(repo_id)
         container = binding.project_container
         documentation = binding.documentation_root
         if container is None or documentation is None:
@@ -2050,6 +2078,8 @@ class RepositoryRegistry:
 
     def validate(self, repo_id: str) -> RepositoryValidation:
         binding = self.get(repo_id)
+        if repo_id in self._unavailable_bindings:
+            return RepositoryValidation(repo_id, False, self._unavailable_bindings[repo_id])
         root = binding.local_root
         try:
             root_stat = root.lstat()
@@ -2096,6 +2126,7 @@ class RepositoryRegistry:
 
     def resolve_path(self, repo_id: str, value: str) -> Path:
         binding = self.get(repo_id)
+        self._require_project_storage(repo_id)
         if (
             not isinstance(value, str)
             or not value
@@ -2380,8 +2411,9 @@ def qualify_registered_metadata(
 
 
 class _PinnedHistoricalBoundaries:
-    def __init__(self, metadata: RegisteredMetadata) -> None:
+    def __init__(self, metadata: RegisteredMetadata, *, allow_absent: bool = False) -> None:
         self.metadata = metadata
+        self.allow_absent = allow_absent
         self.boundaries: list[
             tuple[HistoricalPathBoundary, Path | None, dict[Path, int]]
         ] = []
@@ -2401,14 +2433,33 @@ class _PinnedHistoricalBoundaries:
                     actual, opened = _observe_historical_boundary(
                         expected.path, self.metadata.owner_uid, alias_target=target
                     )
-                    self.boundaries.append((expected, target, opened))
-                    if actual != expected:
+                    self.boundaries.append((actual, target, opened))
+                    if actual != expected and not self._qualified_absence(expected, actual):
                         raise RepositoryError("historical_boundary_changed")
             self.revalidate_held()
             return self
         except BaseException:
             self.close()
             raise
+
+    def _qualified_absence(
+        self, expected: HistoricalPathBoundary, actual: HistoricalPathBoundary
+    ) -> bool:
+        """Keep the registered deny path while its previously pinned suffix is absent."""
+        missing = actual.first_missing_component
+        present_count = len(actual.directories)
+        expected_paths = expected.directories + (
+            (expected.terminal_directory,) if expected.terminal_directory is not None else ()
+        )
+        return (
+            self.allow_absent
+            and expected.terminal_directory is not None
+            and actual.path == expected.path
+            and missing is not None
+            and present_count < len(expected_paths)
+            and missing == expected_paths[present_count].path
+            and actual.directories == expected_paths[:present_count]
+        )
 
     def revalidate_held(self) -> None:
         try:

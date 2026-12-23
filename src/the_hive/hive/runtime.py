@@ -996,7 +996,7 @@ def read_hive_runtime_evidence(
                         baseline, snapshot.classes, maintenance=maintenance
                     )
                     if registration is not None:
-                        with _open_runtime_protection(config):
+                        with _open_runtime_protection(config, allow_unavailable_projects=True):
                             pass
                 except VaultProtectionError as error:
                     if str(
@@ -1075,12 +1075,16 @@ def read_hive_runtime_evidence(
         repository_kind = "ready"
     elif config.repositories and repository_roots is not None:
         try:
-            repositories = _build_repositories(config, dict(repository_roots))
+            repositories = _build_repositories(
+                config, dict(repository_roots), allow_unavailable_projects=True,
+            )
             with repositories:
-                for binding in config.repositories:
-                    validation = repositories.validate(binding["repo_id"])
-                    if not validation.allowed:
-                        raise HiveRuntimeError("hive_repository_invalid")
+                available = [
+                    binding["repo_id"] for binding in config.repositories
+                    if binding["repo_id"] not in repositories._unavailable_bindings
+                ]
+                if not available or not all(repositories.validate(repo_id).allowed for repo_id in available):
+                    raise HiveRuntimeError("hive_repository_invalid")
             repository_kind = "ready"
         except (HiveRuntimeError, OSError, TypeError, ValueError):
             repository_kind = "invalid"
@@ -1202,7 +1206,7 @@ class HiveRuntime:
         }
 
     @contextlib.contextmanager
-    def hold_lifecycle_project_accesses(self):
+    def hold_lifecycle_project_accesses(self, *, allow_unavailable: bool = False):
         """Hold the configured project's existing StorageAccess owners together.
 
         This is not a freshness lease or lifecycle admission capability.
@@ -1218,13 +1222,17 @@ class HiveRuntime:
         ):
             raise HiveRuntimeError("lifecycle_project_set_unavailable")
         generation = registry.storage_generation
+        live = tuple(
+            repo_id for repo_id in expected
+            if not allow_unavailable or repo_id not in registry._unavailable_bindings
+        )
         with contextlib.ExitStack() as stack:
             accesses = {}
             locations = {}
             bindings = {}
             # Finish this mount observation before the caller can change state.
             with _hold_mount_observation():
-                for repo_id in expected:
+                for repo_id in live:
                     binding = registry.get(repo_id)
                     if binding.common_git_identity is None:
                         raise HiveRuntimeError("lifecycle_project_binding_unavailable")
@@ -1248,11 +1256,11 @@ class HiveRuntime:
 
             yield MappingProxyType(accesses)
             if set(expected) != set(registry._bindings) or any(
-                registry._bindings[repo_id] != bindings[repo_id] for repo_id in expected
+                registry._bindings[repo_id] != bindings[repo_id] for repo_id in live
             ):
                 raise HiveRuntimeError("lifecycle_project_set_changed")
             with _hold_mount_observation():
-                for repo_id in expected:
+                for repo_id in live:
                     locations[repo_id].revalidate()
             self.config.revalidate_digest()
             if registry.storage_generation != generation:
@@ -1282,6 +1290,7 @@ class HiveRuntime:
             raise HiveRuntimeError("lifecycle_source_binding_changed")
         source.revalidate()
         coordinator = LifecycleCoordinator(self, source)
+        coordinator.bind_unavailable_projects()
         self.state._lifecycle_coordinator = coordinator
         return coordinator
 
@@ -1400,7 +1409,9 @@ def _build_hive_runtime_unbound(
         raise HiveRuntimeError("invalid_hive_runtime_mode")
     if read_only and materialize_principals:
         raise HiveRuntimeError("read_only_runtime_materialization_forbidden")
-    repositories = _build_repositories(config, repository_roots)
+    repositories = _build_repositories(
+        config, repository_roots, allow_unavailable_projects=not materialize_principals
+    )
     try:
         try:
             state = HiveStateStore(state_root, read_only=read_only)
@@ -1472,7 +1483,7 @@ def _compose_hive_runtime_from_catalog_snapshot(
     return replace(runtime, classes=snapshot.classes, catalog_digest=snapshot.digest)
 
 
-def _open_runtime_protection(config: HiveConfig):
+def _open_runtime_protection(config: HiveConfig, *, allow_unavailable_projects: bool = False):
     """Mandatory fixed-owner entry, before productive state or usable handles."""
     if config.schema_version != 3:
         # Legacy payloads remain readable for explicit migration. No bound
@@ -1482,7 +1493,7 @@ def _open_runtime_protection(config: HiveConfig):
     try:
         config.revalidate_digest()
         _check_vault_protection_metadata(config.vault_metadata, lease)
-        _validate_protection_current(config)
+        _validate_protection_current(config, allow_unavailable_projects=allow_unavailable_projects)
         lease.revalidate()
         return lease
     except BaseException:
@@ -1494,11 +1505,11 @@ def _open_runtime_protection(config: HiveConfig):
 
 
 def _build_repositories(
-    config: HiveConfig, roots: Mapping[str, Path]
+    config: HiveConfig, roots: Mapping[str, Path], *, allow_unavailable_projects: bool = False
 ) -> RepositoryRegistry:
     # Validate explicit host policy before any state can be materialized. The
     # provider builder rechecks this same configured digest at use/publication.
-    with _open_runtime_protection(config):
+    with _open_runtime_protection(config, allow_unavailable_projects=allow_unavailable_projects):
         config.revalidate_digest()
         if config.host_instructions is not None:
             try:
@@ -1551,10 +1562,11 @@ def _build_repositories(
                 vault_roots=config.vault_roots,
                 vault_metadata=config.vault_metadata,
                 config_generation=config.digest,
+                allow_unavailable_projects=allow_unavailable_projects,
             )
             with _hold_mount_observation():
                 for binding in bindings:
-                    if binding.project_container is not None:
+                    if binding.project_container is not None and binding.repo_id not in registry._unavailable_bindings:
                         # Check each mapping before Hive state is materialized.
                         registry.resolve_storage_path(binding.repo_id, "repo")
             return registry
@@ -2348,6 +2360,26 @@ class QualityProducerAuthority:
 
 
 @contextmanager
+def _standalone_quality_registry(config: HiveConfig, roots: Mapping[str, Path]):
+    registry = _build_repositories(config, roots, allow_unavailable_projects=True)
+    try:
+        if not registry._unavailable_bindings:
+            yield registry
+            return
+    finally:
+        registry.close()
+
+    # A standalone registry lacks the witnessed root bindings needed to
+    # compute the same generation as the lifecycle writer during an outage.
+    from the_hive.server import build_current_hive_runtime
+
+    with build_current_hive_runtime(repository_roots=roots) as runtime:
+        if runtime.config.digest != config.digest:
+            raise HiveRuntimeError("quality_runtime_config_mismatch")
+        yield runtime.repositories
+
+
+@contextmanager
 def source_quality_context(
     source: Path,
     *,
@@ -2414,7 +2446,7 @@ def source_quality_context(
         _check_vault_protection_metadata(canonical_config.vault_metadata, protection)
         if canonical_config.digest != protection.record["config_generation"]:
             raise HiveRuntimeError("vault_protection_generation_mismatch")
-        _validate_protection_current(canonical_config)
+        _validate_protection_current(canonical_config, allow_unavailable_projects=True)
         if (
             canonical_config.schema_version != 3
             or canonical_config.vault_metadata is None
@@ -2470,31 +2502,23 @@ def source_quality_context(
                 if matches
                 else "source_repository_unregistered"
             )
-        roots = {}
-        for row in config.repositories:
-            registered = row.get("common_git_identity")
-            if type(registered) is not CommonGitIdentity:
-                raise HiveRuntimeError("source_repository_root_unbound")
-            observed = pin(registered.path)
-            if (observed.identity.device, observed.identity.inode) != (
-                registered.device,
-                registered.inode,
-            ):
-                raise HiveRuntimeError("source_common_changed")
-            main = _source_worktrees(registered.path)[0]
-            main_pin = pin(main)
-            if (
-                _source_git_path(main, "rev-parse", "--show-toplevel") != main
-                or _source_git_path(main, "rev-parse", "--absolute-git-dir")
-                != registered.path
-                or main / ".git" != registered.path
-            ):
-                raise HiveRuntimeError("source_main_binding_invalid")
-            main_pin.revalidate()
-            roots[str(row["repo_id"])] = main
+        roots = {
+            str(row["repo_id"]): Path(str(row["project_container"])) / "repo"
+            for row in config.repositories
+        }
+        target_repo_id = str(matches[0]["repo_id"])
+        main = _source_worktrees(common.path)[0]
+        main_pin = pin(main)
+        if (
+            main != roots[target_repo_id]
+            or _source_git_path(main, "rev-parse", "--show-toplevel") != main
+            or _source_git_path(main, "rev-parse", "--absolute-git-dir") != common.path
+            or main / ".git" != common.path
+        ):
+            raise HiveRuntimeError("source_main_binding_invalid")
+        main_pin.revalidate()
         if runtime is None and project_registry is None:
-            registry = _build_repositories(config, roots)
-            stack.callback(registry.close)
+            registry = stack.enter_context(_standalone_quality_registry(config, roots))
         else:
             if project_registry is not None:
                 registry = project_registry
@@ -2523,8 +2547,7 @@ def source_quality_context(
                     != Path(str(row["documentation_root"]))
                 ):
                     raise HiveRuntimeError("quality_runtime_registry_mismatch")
-                registry.resolve_storage_path(registered.repo_id, "repo")
-        binding = registry.get(str(matches[0]["repo_id"]))
+        binding = registry.get(target_repo_id)
         git_directory = _source_git_path(source, "rev-parse", "--absolute-git-dir")
         pin(git_directory)
         if source != binding.local_root:

@@ -1469,7 +1469,7 @@ class WorktreeLifecycleStore:
             return session.commit(self._owner_validate_bytes(raw), kind="REBIND")
 
     def recover_lifecycle(self, transaction_id):
-        with self._coordinator().enter(self, recovery=True) as session:
+        with self._coordinator().enter(self, recovery=True, recover_update=True) as session:
             return session.recover(transaction_id)
 
     def _owner_active(self):
@@ -1949,7 +1949,7 @@ class WorktreeLifecycleStore:
             return ProducerState(run, cast(int, row['revision']), cast(str, row['phase']), cast(dict[str, object] | None, row['runtime']), cast(dict[str, object] | None, row['results']), cast(int | None, row['ended_at']), cast(str | None, row['teardown']))
 
     def recover_producer_commit(self, run: ProducerRun, *, transaction_id: str) -> ProducerState:
-        with self._coordinator().enter(self, recovery=True) as session:
+        with self._coordinator().enter(self, recovery=True, recover_update=True) as session:
             session.recover(transaction_id)
             self._producer_match(self._read_locked(), run)
         return self.producer_state(run)

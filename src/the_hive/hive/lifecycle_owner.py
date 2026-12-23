@@ -961,7 +961,9 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                 principal_state = HiveStateStore(self.state_root, read_only=True, create=False)
                 boot_observations.bind_principals(principal_state, classes.classes, digest(classes_raw))
             else:
-                self.metadata = _PinnedMetadata(self.config.vault_metadata).open()
+                self.metadata = _PinnedMetadata(
+                    self.config.vault_metadata, allow_absent_history=checkpoint is None
+                ).open()
                 stack.callback(self.metadata.close)
             self.projects = tuple(sorted(row["repo_id"] for row in self.config.repositories))
             if not self.projects or len(set(self.projects)) != len(self.projects):
@@ -1978,13 +1980,92 @@ class LifecycleCoordinator:
         self._active = ContextVar(f"lifecycle-owner-{id(self)}", default=None)
         self._prefix = ContextVar(f"lifecycle-inputs-{id(self)}", default=None)
 
+    def bind_unavailable_projects(self):
+        """Keep the last witnessed root identities without granting offline access."""
+        registry = self.runtime.repositories
+        if not registry._unavailable_bindings:
+            return
+        with self.source.hold() as (fresh, origin):
+            revalidate_sources(fresh, origin)
+            with ExitStack() as stack:
+                if type(origin) is HostLifecycleSource:
+                    stack.enter_context(origin.host.locked())
+                root, _lock = stack.enter_context(self.witness.read_existing_locked(witness=True))
+                rows = self.witnessed_unavailable_rows(
+                    origin, self.witness._lifecycle_witness_records(root),
+                )
+                for row in rows:
+                    binding = registry.get(row["repo_id"])
+                    paths = binding.project_container, binding.local_root, binding.common_git_identity.path
+                    registry._unavailable_witnessed_roots[binding.repo_id] = tuple(
+                        (path, entry["node"], entry["mount"])
+                        for path, entry in zip(paths, row["roots"], strict=True)
+                    )
+                if any(row["generation"] != registry.storage_generation for row in rows):
+                    raise HiveStateError("lifecycle_project_binding_invalid")
+            revalidate_sources(fresh, origin)
+
+    def witnessed_unavailable_rows(self, origin, records):
+        confirmed = next((record for record in reversed(records) if record[0].phase == "committed"), None)
+        if confirmed is None:
+            raise HiveStateError("lifecycle_project_coverage_missing")
+        head, witness_digest = confirmed
+        raw = self.witness._lifecycle_witness_read_evidence(
+            kind="transaction", transaction_id=head.transaction_id, expected_digest=head.transition_digest,
+        )
+        evidence = json.loads(raw)
+        identity = evidence["identity"]
+        if raw != encode(evidence) or digest(identity) != head.project_binding_digest:
+            raise HiveStateError("lifecycle_project_binding_invalid")
+        if type(origin) is HostLifecycleSource:
+            identity = origin.witnessed_boot_identity(witness_digest) or identity
+        registry = self.runtime.repositories
+        missing = registry._unavailable_bindings
+        rows = [row for row in identity["projects"] if row["repo_id"] in missing]
+        live_common_paths = {
+            str(binding.common_git_identity.path)
+            for key, binding in registry._bindings.items()
+            if key not in missing and binding.common_git_identity is not None
+        }
+        if sorted(row["repo_id"] for row in rows) != sorted(missing) or any(
+            len(row["roots"]) != 3
+            or row["common"]["path"] in live_common_paths
+            or registry.get(row["repo_id"]).common_git_identity.to_payload() != row["common"]
+            for row in rows
+        ):
+            raise HiveStateError("lifecycle_project_binding_invalid")
+        return rows
+
+    def _check_project_coverage(self, origin, accesses, *, allow_unavailable):
+        covered = set(accesses)
+        if allow_unavailable:
+            covered.update(self.runtime.repositories._unavailable_bindings)
+        if project_ids(origin) != tuple(sorted(covered)):
+            raise HiveStateError("lifecycle_project_coverage_missing")
+
+    def _hold_project_sets(self, stack, previous, origin, *, allow_unavailable):
+        runtimes = [self.runtime]
+        if previous is not None and previous is not self.runtime:
+            runtimes.append(previous)
+        project_sets = {
+            id(runtime): stack.enter_context(
+                runtime.hold_lifecycle_project_accesses(allow_unavailable=True)
+                if allow_unavailable else runtime.hold_lifecycle_project_accesses()
+            )
+            for runtime in sorted(runtimes, key=lambda runtime: runtime.config.digest)
+        }
+        self._check_project_coverage(origin, project_sets[id(self.runtime)], allow_unavailable=allow_unavailable)
+        return project_sets
+
     @contextmanager
-    def hold_inputs(self, *, previous=None):
+    def hold_inputs(self, *, previous=None, allow_unavailable=True):
+        allow_unavailable = allow_unavailable and previous is None
         current = self._prefix.get()
         if current is not None:
             pid, prior, fresh, origin, project_sets = current
             if pid != os.getpid() or (previous is not None and prior is not previous):
                 raise HiveStateError("lifecycle_input_order_violation")
+            self._check_project_coverage(origin, project_sets[id(self.runtime)], allow_unavailable=allow_unavailable)
             revalidate_sources(fresh, origin)
             yield fresh, origin, project_sets
             return
@@ -2001,15 +2082,7 @@ class LifecycleCoordinator:
             if not isinstance(fresh, LifecycleFreshnessLease) or not isinstance(origin, LifecycleOriginLease):
                 raise HiveStateError("lifecycle_source_invalid")
             revalidate_sources(fresh, origin)
-            runtimes = [self.runtime]
-            if previous is not None and previous is not self.runtime:
-                runtimes.append(previous)
-            runtimes.sort(key=lambda runtime: runtime.config.digest)
-            project_sets = {}
-            for runtime in runtimes:
-                project_sets[id(runtime)] = stack.enter_context(runtime.hold_lifecycle_project_accesses())
-            if project_ids(origin) != tuple(sorted(project_sets[id(self.runtime)])):
-                raise HiveStateError("lifecycle_project_coverage_missing")
+            project_sets = self._hold_project_sets(stack, previous, origin, allow_unavailable=allow_unavailable)
             token = self._prefix.set((os.getpid(), previous, fresh, origin, project_sets))
             try:
                 yield fresh, origin, project_sets
@@ -2027,6 +2100,7 @@ class LifecycleCoordinator:
         *,
         host=None,
         recovery=False,
+        recover_update=False,
         initial=False,
         previous=None,
         rebind=False,
@@ -2036,6 +2110,8 @@ class LifecycleCoordinator:
             host is not None or recovery or initial or previous is not None or rebind
         ):
             raise HiveStateError("lifecycle_read_transition_forbidden")
+        if recover_update and not recovery:
+            raise HiveStateError("lifecycle_transition_invalid")
         underlying = self.source.source if type(self.source) is LifecycleSourceLifetime else self.source
         if type(underlying) is HostLifecycleSource:
             canonical = underlying.host
@@ -2060,8 +2136,11 @@ class LifecycleCoordinator:
             yield current
             return
         with ExitStack() as stack:
-            fresh, origin, project_sets = stack.enter_context(self.hold_inputs(previous=previous))
+            fresh, origin, project_sets = stack.enter_context(self.hold_inputs(
+                previous=previous, allow_unavailable=not (initial or rebind) and (not recovery or recover_update),
+            ))
             accesses = project_sets[id(self.runtime)]
+            unavailable = frozenset(project_ids(origin)) - accesses.keys()
             if host is not None:
                 stack.enter_context(host.locked())
             witness_root, _lock = stack.enter_context(
@@ -2075,7 +2154,8 @@ class LifecycleCoordinator:
                 else store._state.locked()
             )
             session = _Session(
-                self, store, fresh, origin, accesses, host, witness_root, _lock
+                self, store, fresh, origin, accesses, host, witness_root, _lock,
+                unavailable_projects=unavailable,
             )
             session.read_only = read_only
             if previous is not None:
@@ -2130,6 +2210,7 @@ class _Session:
         *,
         boot_lineage=None,
         boot_observations=None,
+        unavailable_projects=frozenset(),
     ):
         self.coordinator = coordinator
         self.store = store
@@ -2145,8 +2226,12 @@ class _Session:
         self.previous_identity = None
         self.protected_legacy = None
         self._locations = {}
+        self.unavailable_projects = unavailable_projects
+        self.unavailable_project_rows = (
+            coordinator.witnessed_unavailable_rows(origin, self.records()) if self.unavailable_projects else []
+        )
         self.projects = (
-            self.project_rows(coordinator.runtime, accesses)
+            self._current_project_rows()
             if boot_observations is None else boot_observations.project_rows()
         )
         state = store._state
@@ -2203,14 +2288,18 @@ class _Session:
             )
         return json.loads(encode(rows))
 
+    def _current_project_rows(self):
+        live_rows = self.project_rows(self.coordinator.runtime, self.accesses)
+        return sorted(live_rows + self.unavailable_project_rows, key=lambda row: row["repo_id"])
+
     @_hold_mount_observation()
     def revalidate(self):
         if self.pid != os.getpid():
             raise HiveStateError("lifecycle_context_inherited")
         revalidate_sources(self.fresh, self.origin)
-        if project_ids(self.origin) != tuple(sorted(self.accesses)):
+        if project_ids(self.origin) != tuple(sorted(self.accesses.keys() | self.unavailable_projects)):
             raise HiveStateError("lifecycle_project_coverage_missing")
-        actual = self.project_rows(self.coordinator.runtime, self.accesses)
+        actual = self._current_project_rows()
         if actual != self.projects:
             raise HiveStateError("lifecycle_project_generation_changed")
         self.store._state._held_root_descriptor()
@@ -2277,8 +2366,42 @@ class _Session:
             ):
                 raise HiveStateError("lifecycle_historical_lease_unwitnessed")
 
-    def check_project_membership(self, document, *, previous_projects=(), boot_binding=None):
+    def _offline_project_records(self, document):
+        common_paths = {row["common"]["path"] for row in self.unavailable_project_rows}
+        common_keys = {self._project_common_key(row) for row in self.unavailable_project_rows}
+        return {
+            "worktrees": {key: row for key, row in document.get("worktrees", {}).items()
+                          if row["binding"]["git_common_directory"] in common_paths},
+            "ram_runs": {key: row for key, row in document.get("ram_runs", {}).items()
+                         if row["run"]["project_id"] in self.unavailable_projects},
+            "producer_runs": {key: row for key, row in document.get("producer_runs", {}).items()
+                              if row["run"]["project_id"] in self.unavailable_projects},
+            "quality_runs": {key: row for key, row in document.get("quality_runs", {}).items()
+                             if row["run"]["common_key"] in common_keys},
+            "native_associations": {key: row for key, row in document.get("native_associations", {}).items()
+                                    if row["lease"]["binding"]["git_common_directory"] in common_paths},
+        }
+
+    def _project_validation_document(self, document, committed_document, previous_projects):
+        if not self.unavailable_projects:
+            return document
+        if committed_document is None or previous_projects:
+            raise HiveStateError("lifecycle_project_coverage_missing")
+        retained = self._offline_project_records(committed_document)
+        if self._offline_project_records(document) != retained:
+            raise HiveStateError("lifecycle_unavailable_project_changed")
+        # The committed rows remain in the journal. Only the live
+        # validation projection omits rows with no available handles.
+        return document | {
+            category: {key: row for key, row in document.get(category, {}).items() if key not in rows}
+            for category, rows in retained.items()
+        }
+
+    def check_project_membership(
+        self, document, *, previous_projects=(), boot_binding=None, committed_document=None,
+    ):
         """Carry only exact ended rows from an authenticated project binding."""
+        document = self._project_validation_document(document, committed_document, previous_projects)
         previous = {row["repo_id"]: row for row in previous_projects}
         current = {row["repo_id"]: row for row in self.projects}
         anchored = {
@@ -2602,6 +2725,8 @@ class _Session:
         return document
 
     def verify_stable(self, *, allow_previous=False):
+        if allow_previous and self.unavailable_projects:
+            raise HiveStateError("lifecycle_project_coverage_missing")
         committed, pending = self.fresh_state()
         records = self.records()
         payload, anchor = self.local()
@@ -2642,9 +2767,10 @@ class _Session:
             self.previous_identity = self.identity
         if allow_previous and type(self.origin) is HostLifecycleSource:
             self.origin._verify_boot_registration_session(self, head_digest)
-        self.check_project_membership(document, boot_binding=(
-            self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None
-        ))
+        self.check_project_membership(
+            document, committed_document=document,
+            boot_binding=self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None,
+        )
         return payload, head, head_digest, committed
 
     def _ensure_evidence(self, kind, transaction, raw):
@@ -2689,9 +2815,6 @@ class _Session:
         self.revalidate()
         raw = original if kind == "ADOPT_PROTECTED_LEGACY" else encode(document)
         self.store._owner_validate_bytes(raw)
-        self.check_project_membership(document, boot_binding=(
-            self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None
-        ))
         committed, pending = self.fresh_state()
         if pending is not None:
             raise HiveStateError("lifecycle_recovery_required")
@@ -2726,6 +2849,11 @@ class _Session:
                 # Protected adoption can retain noncanonical original JSON.
                 # Rebinding changes identity only and must retain those bytes.
                 raw = old
+        self.check_project_membership(
+            document,
+            committed_document=self.store._owner_validate_bytes(old) if self.unavailable_projects and old is not None else None,
+            boot_binding=self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None,
+        )
         proof = None
         protection = self.protected_legacy
         if kind == "ADOPT_PROTECTED_LEGACY":
@@ -2892,6 +3020,8 @@ class _Session:
             if committed.witness_digest != records[-1][1]:
                 raise HiveStateError("lifecycle_freshness_mismatch")
             return self._receipt(meta, committed, records[-1][1], existing_only=True)
+        if self.unavailable_projects:
+            self._verify_unavailable_project_recovery(meta, records)
         if type(self.origin) is HostLifecycleSource and self.origin._continuation_boot_binding is not None:
             staged = self.coordinator.witness._lifecycle_witness_read_evidence(
                 kind="staging", transaction_id=transaction, expected_digest=meta["payload"],
@@ -2906,6 +3036,24 @@ class _Session:
         ):
             raise HiveStateError("lifecycle_freshness_refence_invalid")
         return self._forward(meta, rebound)
+
+    def _verify_unavailable_project_recovery(self, meta, records):
+        if meta["kind"] != "UPDATE":
+            raise HiveStateError("lifecycle_project_coverage_missing")
+        previous = next((head for head, recorded_digest in records
+                         if head.phase == "committed" and recorded_digest == meta["previous"]), None)
+        if previous is None or previous.payload_digest != meta["old_payload"]:
+            raise HiveStateError("lifecycle_transaction_binding_changed")
+        old = self.coordinator.witness._lifecycle_witness_read_evidence(
+            kind="staging", transaction_id=previous.transaction_id, expected_digest=previous.payload_digest,
+        )
+        staged = self.coordinator.witness._lifecycle_witness_read_evidence(
+            kind="staging", transaction_id=meta["transaction"], expected_digest=meta["payload"],
+        )
+        self.check_project_membership(
+            self.store._owner_validate_bytes(staged), committed_document=self.store._owner_validate_bytes(old),
+            boot_binding=self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None,
+        )
 
     def _forward(self, meta, token):
         self.revalidate()

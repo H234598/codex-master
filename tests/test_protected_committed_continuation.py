@@ -185,10 +185,10 @@ def _prepared_source(
     # that observed boundary. The continuation itself uses the real checks.
     pinned_boundaries = repositories._PinnedHistoricalBoundaries
 
-    def observe_predecessor(metadata):
+    def observe_predecessor(metadata, *, allow_absent=False):
         if metadata.historical_protections == previous_config.vault_metadata.historical_protections:
             metadata = replace(metadata, historical_protections=fixture.config.vault_metadata.historical_protections)
-        return pinned_boundaries(metadata)
+        return pinned_boundaries(metadata, allow_absent=allow_absent)
 
     with monkeypatch.context() as prior_scope:
         prior_scope.setattr(repositories, "_PinnedHistoricalBoundaries", observe_predecessor)

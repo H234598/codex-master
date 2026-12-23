@@ -544,6 +544,54 @@ def _worker_assignment_authority(tmp_path: Path) -> tuple[AuthorityEngine, Repos
     return _real_assignment_authority(tmp_path, role_capabilities=capabilities)
 
 
+def test_worker_order_publication_continues_with_an_unavailable_other_project(tmp_path):
+    from types import SimpleNamespace
+
+    from lifecycle_owner_fixture import create_owner_fixture, project
+    from the_hive import server
+
+    live, _, _ = project(tmp_path, name="codex-master")
+    offline, _, _ = project(tmp_path, name="offline")
+    declarations = [
+        {"repo_id": path.name, "remote_identity": "https://github.com/example/repo.git",
+         "default_branch": "main", "project_container": str(path), "config_digest": DIGEST}
+        for path in (live, offline)
+    ]
+    fixture = create_owner_fixture(tmp_path, repositories=declarations)
+    auth_root = tmp_path / "worker-authority"
+    auth_root.mkdir()
+    template, template_registry = _worker_assignment_authority(auth_root)
+    try:
+        fixture.close()
+        offline.rename(tmp_path / "disconnected")
+        fixture.open(allow_unavailable_projects=True)
+        with fixture.bindings():
+            registry = fixture.runtime.repositories
+            authority = AuthorityEngine(
+                replace(template.context, repositories=registry), state=fixture.runtime.state, now=lambda: NOW,
+            )
+            hive = SimpleNamespace(
+                state=fixture.runtime.state, repositories=registry,
+                principals=authority.context.principals, authority=authority,
+            )
+            args = {
+                "request_id": "1" * 32, "repo_id": "codex-master", "teamlead_id": "tl-" + "2" * 32,
+                "task": "Read baseline", "scope": ["baseline.txt"], "write_paths": ["baseline.txt"],
+            }
+            ready = server._publish_pool_worker_order(hive, "queen-codex-master", args, lambda: None)
+            assert ready["status"] == "ready"
+            control = HiveControlPlaneStore(hive.state)
+            revision = control.load_task9()["revision"]
+            with pytest.raises(server.AgentError, match="repository_not_eligible"):
+                server._publish_pool_worker_order(
+                    hive, "queen-codex-master", args | {"repo_id": "offline", "request_id": "3" * 32}, lambda: None,
+                )
+            assert control.load_task9()["revision"] == revision
+    finally:
+        fixture.close()
+        template_registry.close()
+
+
 def test_worker_assignment_requires_the_catalog_workpackage_capability(tmp_path):
     control = HiveControlPlaneStore(HiveStateStore(tmp_path / "state"))
     dispatcher = HiveWorkDispatcher(control)

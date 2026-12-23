@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import multiprocessing
 from collections.abc import Iterator
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, replace
 import fcntl
 import hashlib
@@ -19,6 +19,7 @@ import pytest
 
 from the_hive.hive.state import HiveStateStore
 from the_hive.hive.config import load_agent_class_catalog, load_hive_config
+from the_hive.hive.repositories import RepositoryError
 from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
@@ -36,7 +37,7 @@ from the_hive.worktree_lifecycle import (
 from the_hive import worktree_lifecycle as lifecycle_module
 from the_hive.hook_session_pin_store import HookSessionPinStoreV1
 from the_hive.native_original import NativeBindingError, NativeOriginal
-from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture
+from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture, project
 
 
 def _binding(root: Path) -> WorktreeBinding:
@@ -67,6 +68,96 @@ def worker_project_owner(tmp_path):
     try:
         with fixture.bindings():
             yield fixture
+    finally:
+        fixture.close()
+
+
+def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(tmp_path, monkeypatch):
+    live, live_binding, live_attestation = project(tmp_path, name="online")
+    offline, offline_binding, offline_attestation = project(tmp_path, name="offline")
+    declarations = [
+        {"repo_id": path.name, "remote_identity": "https://github.com/example/repo.git",
+         "default_branch": "main", "project_container": str(path),
+         "config_digest": "sha256:" + "a" * 64}
+        for path in (live, offline)
+    ]
+    fixture = create_owner_fixture(tmp_path, repositories=declarations)
+    parked = tmp_path / "unmounted-project"
+    try:
+        with fixture.bindings():
+            fixture.store._record_created_worktree(live_binding, live_attestation)
+            fixture.store._record_created_worktree(offline_binding, offline_attestation)
+            offline_use = fixture.store.begin_use(
+                offline_binding, principal_id="worker", session_id="retained-offline", assignment_id="retained-offline", now=1,
+            )
+        fixture.close()
+        offline.rename(parked)
+        store = fixture.open(allow_unavailable_projects=True)
+        with fixture.bindings():
+            registry = fixture.runtime.repositories
+            assert registry.validate("online").allowed
+            assert not registry.validate("offline").allowed
+            with pytest.raises(RepositoryError, match="repository_root_unavailable"):
+                registry.resolve_storage_path("offline", "repo")
+            with pytest.raises(RepositoryError, match="repository_root_unavailable"):
+                registry.scope_digest("offline", "read", ["baseline.txt"])
+            from the_hive.hive.runtime import _standalone_quality_registry
+
+            roots = {"online": live / "repo", "offline": offline / "repo"}
+
+            @contextmanager
+            def bound_quality_runtime(*, repository_roots):
+                assert repository_roots == roots
+                yield fixture.runtime
+
+            monkeypatch.setattr(server_module, "build_current_hive_runtime", bound_quality_runtime)
+            with _standalone_quality_registry(fixture.config, roots) as standalone:
+                common = registry.get("online").common_git_identity
+                with standalone.storage_access("online", common_git_identity=common.key) as quality_access:
+                    assert quality_access.generation == registry.storage_generation
+            online_use = store.begin_use(
+                live_binding, principal_id="worker", session_id="online-worker", assignment_id="online-worker", now=2,
+            )
+            assert set(store.snapshot().active_uses) == {offline_use, online_use}
+            with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unavailable"):
+                store.begin_use(
+                    offline_binding, principal_id="worker", session_id="offline-worker", assignment_id="offline-worker", now=3,
+                )
+            with pytest.raises(WorktreeLifecycleError, match="lifecycle_unavailable_project_changed"):
+                with store._owner_entry() as owner:
+                    payload, _, _, _ = owner.verify_stable()
+                    proposal = store._owner_validate_bytes(payload)
+                    del proposal["worktrees"][lifecycle_module._binding_key(offline_binding)]
+                    proposal["revision"] += 1
+                    owner.commit(proposal)
+            assert set(store.snapshot().active_uses) == {offline_use, online_use}
+            with monkeypatch.context() as fault:
+                def interrupt_local_write(_payload):
+                    raise OSError("fixture interrupts the local lifecycle write")
+
+                fault.setattr(store, "_owner_write_payload_bytes", interrupt_local_write)
+                with pytest.raises(OSError, match="fixture interrupts the local lifecycle write"):
+                    store.begin_use(
+                        live_binding, principal_id="worker", session_id="interrupted-online",
+                        assignment_id="interrupted-online", now=4,
+                    )
+            with store._coordinator().source.hold() as (freshness, _origin):
+                transaction = freshness.read_pending().transition.transaction_id
+        fixture.close()
+        recovered = fixture.open(allow_unavailable_projects=True)
+        with fixture.bindings():
+            recovered.recover_lifecycle(transaction)
+            recovered_uses = set(recovered.snapshot().active_uses)
+            assert {use.session_id for use in recovered_uses} == {
+                "retained-offline", "online-worker", "interrupted-online",
+            }
+            assert offline_use in recovered_uses
+        fixture.close()
+        parked.rename(offline)
+        fixture.open()
+        with fixture.bindings():
+            assert fixture.runtime.repositories.validate("offline").allowed
+            assert set(fixture.store.snapshot().active_uses) == recovered_uses
     finally:
         fixture.close()
 
