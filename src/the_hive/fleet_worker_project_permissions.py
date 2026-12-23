@@ -410,8 +410,10 @@ def plan_worker_project_permissions(
         raise WorkerProjectPermissionError("worker_project_permissions_input_invalid")
     mount = LocalFleetHomeV2Filesystem.mount_id(root)
     remaining = set(approved)
+    ancestors = {parent for path in approved for parent in path.parents}
     observed: list[WorkerProjectPermission] = []
-    pending = [PurePosixPath(".")]
+    project_root = PurePosixPath(".")
+    pending = [project_root]
     read_label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode()
     write_label, file_write_label = worker_project_write_labels(mcs_pair)
     while pending:
@@ -435,10 +437,15 @@ def plan_worker_project_permissions(
             writable = path in approved or in_writable_directory
             acl = _read_acl(fd)
             mode = stat.S_IMODE(info.st_mode)
-            grant = 7 if directory or mode & stat.S_IXUSR else 6
-            prepared_acl, prepared_mode = (
-                _broker_acl(acl, mode, broker_gid, grant) if writable else (acl, mode)
-            )
+            prepared_acl, prepared_mode = acl, mode
+            if writable:
+                grant = 7 if directory or mode & stat.S_IXUSR else 6
+                prepared_acl, prepared_mode = _broker_acl(acl, mode, broker_gid, grant)
+            elif directory and path in ancestors:
+                # The broker opens the mount root for readback and only needs
+                # search permission on the directories leading to write roots.
+                grant = 5 if path == project_root else 1
+                prepared_acl, prepared_mode = _broker_acl(acl, mode, broker_gid, grant)
             label = read_label
             if writable:
                 label = file_write_label if kind == "file" and not in_writable_directory else write_label

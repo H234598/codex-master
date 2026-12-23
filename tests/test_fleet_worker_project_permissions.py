@@ -40,9 +40,9 @@ def test_broker_acl_preserves_previously_effective_named_permissions():
 def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatch, tmp_path, kind):
     monkeypatch.setattr(permissions, "_LABEL", "user.hive_test_label")
     root = tmp_path / "source"
-    root.mkdir()
+    root.mkdir(mode=0o700)
     editable = root / "editable"
-    editable.mkdir()
+    editable.mkdir(mode=0o700)
     child = editable / "file"
     child.write_text("unchanged")
     private = root / "private"
@@ -65,10 +65,16 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
 
         permissions.apply_worker_project_permissions(descriptor, plan)
         permissions.apply_worker_project_permissions(descriptor, plan)
+        root_acl = os.getxattr(root, permissions._ACL)
+        assert _entry(permissions._GROUP, 5, 10012) in root_acl[4:]
+        assert stat.S_IMODE(root.stat().st_mode) == 0o750
+        assert os.getxattr(root, permissions._LABEL) == b"system_u:object_r:the_hive_review_project_t:s0:c1,c9\0"
         child_label = "the_hive_agent_home_t" if kind == "directory" else "the_hive_worker_project_file_t"
         assert os.getxattr(child, permissions._LABEL) == f"system_u:object_r:{child_label}:s0:c1,c9\0".encode()
         if kind == "file":
             assert os.getxattr(editable, permissions._LABEL) == b"system_u:object_r:the_hive_review_project_t:s0:c1,c9\0"
+            assert _entry(permissions._GROUP, 1, 10012) in os.getxattr(editable, permissions._ACL)[4:]
+            assert stat.S_IMODE(editable.stat().st_mode) == 0o710
         assert os.getxattr(private, permissions._LABEL) == b"system_u:object_r:the_hive_review_project_t:s0:c1,c9\0"
         assert os.getxattr(child, permissions._ACL) == next(entry.acl for entry in plan if entry.path.name == "file")
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
@@ -102,6 +108,9 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
         else:
             permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
         permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
+        assert permissions._read_acl(descriptor) is None
+        assert stat.S_IMODE(root.stat().st_mode) == 0o700
+        assert stat.S_IMODE(editable.stat().st_mode) == 0o700
         assert os.getxattr(child, permissions._LABEL) == b"old-label\0"
         assert child.read_text() == "unchanged"
         assert stat.S_IMODE(child.stat().st_mode) == next(
