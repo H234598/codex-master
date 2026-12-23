@@ -18652,12 +18652,17 @@ def _begin_tracked_worktree_use(
             for registered in runtime.repositories._bindings.values():
                 # Only this source's project can own the protected collection.
                 container = registered.project_container
-                if (
-                    registered.common_git_identity is None
-                    or container is None
-                    or not canonical.is_relative_to(container)
-                ):
+                if registered.common_git_identity is None or container is None:
                     continue
+                if not canonical.is_relative_to(container):
+                    try:
+                        physical_container = container.resolve(strict=True)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    if not canonical.is_relative_to(physical_container):
+                        continue
+                # A resolved alias can identify what must be protected. It
+                # does not replace the storage owner's no-symlink validation.
                 with runtime.repositories.storage_access(
                     registered.repo_id,
                     common_git_identity=registered.common_git_identity.key,

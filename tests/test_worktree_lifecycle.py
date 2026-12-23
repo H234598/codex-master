@@ -72,7 +72,10 @@ def worker_project_owner(tmp_path):
         fixture.close()
 
 
-def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_alias", [False, True])
+def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(
+    tmp_path, monkeypatch, with_alias
+):
     live, live_binding, live_attestation = project(tmp_path, name="online")
     offline, offline_binding, offline_attestation = project(tmp_path, name="offline")
     declarations = [
@@ -92,6 +95,8 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
             )
         fixture.close()
         offline.rename(parked)
+        if with_alias:
+            offline.symlink_to(parked, target_is_directory=True)
         store = fixture.open(allow_unavailable_projects=True)
         with fixture.bindings():
             registry = fixture.runtime.repositories
@@ -119,6 +124,13 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                     server_module.AgentError, match="worktree_origin_unattested"
                 ):
                     server_module._begin_tracked_worktree_use(unregistered_source, **caller)
+                if with_alias:
+                    aliased_source = parked / ".hive" / "worktrees" / "unregistered"
+                    aliased_source.mkdir()
+                    with pytest.raises(
+                        RepositoryError, match="repository_root_unavailable"
+                    ):
+                        server_module._begin_tracked_worktree_use(aliased_source, **caller)
             from the_hive.hive.runtime import _standalone_quality_registry
 
             roots = {"online": live / "repo", "offline": offline / "repo"}
@@ -137,7 +149,10 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                 live_binding, principal_id="worker", session_id="online-worker", assignment_id="online-worker", now=2,
             )
             assert set(store.snapshot().active_uses) == {offline_use, online_use}
-            with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unavailable"):
+            offline_binding_error = (
+                "worktree_binding_changed" if with_alias else "worktree_binding_unavailable"
+            )
+            with pytest.raises(WorktreeLifecycleError, match=offline_binding_error):
                 store.begin_use(
                     offline_binding, principal_id="worker", session_id="offline-worker", assignment_id="offline-worker", now=3,
                 )
@@ -171,6 +186,8 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
             }
             assert offline_use in recovered_uses
         fixture.close()
+        if with_alias:
+            offline.unlink()
         parked.rename(offline)
         fixture.open()
         with fixture.bindings():
