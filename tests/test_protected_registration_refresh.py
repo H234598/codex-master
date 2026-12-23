@@ -267,8 +267,14 @@ def test_refresh_entry_point_allows_the_normal_source_to_reopen(tmp_path, monkey
     monkeypatch.setattr(config, "select_protected_runtime_config",
                         lambda *a, **k: (target, (str(source.config_path), target.digest)))
     metadata = SimpleNamespace(close=lambda: None, revalidate_held=lambda: None)
-    monkeypatch.setattr(repositories, "_PinnedMetadata",
-                        lambda value: SimpleNamespace(open=lambda: metadata))
+    metadata_modes = []
+
+    def pinned_metadata(value, *, allow_absent_history=False):
+        assert value is target.vault_metadata
+        metadata_modes.append(allow_absent_history)
+        return SimpleNamespace(open=lambda: metadata)
+
+    monkeypatch.setattr(repositories, "_PinnedMetadata", pinned_metadata)
     monkeypatch.setattr(server, "native_agent_registry_lock", nullcontext)
     monkeypatch.setattr(server, "repo_root", lambda: tmp_path)
     monkeypatch.setattr(server, "STATE_ROOT", source.state_root.parent)
@@ -317,6 +323,7 @@ def test_refresh_entry_point_allows_the_normal_source_to_reopen(tmp_path, monkey
                     else "fixture project binding changed")
         with pytest.raises(HiveStateError, match=f"^{expected}$"):
             source.refresh_protected_legacy_registration()
+        assert metadata_modes == [True, False]
         with host.locked():
             assert host.read_host_authority_locked(ledger_path) == fixture_ledger
         return
@@ -331,6 +338,7 @@ def test_refresh_entry_point_allows_the_normal_source_to_reopen(tmp_path, monkey
         )
         assert ("registration", str(source.config_path), target.digest.removeprefix("sha256:")) \
             in proof.current_source_heads
+    assert metadata_modes == [True, False, True]
     with host.locked():
         verified = host.read_host_authority_locked(ledger_path)
     fixture_ledger["revision"] += 1
