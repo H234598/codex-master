@@ -746,7 +746,9 @@ def valid_probe_record(payload: object) -> bool:
     return False
 
 
-def _service_spawn_readiness(payload: Mapping[str, Any]) -> str:
+def _service_spawn_readiness(
+    payload: Mapping[str, Any], *, worker_capacity: bool = False,
+) -> str:
     if any(value is not True for value in payload["commands"].values()) or any(
         not _valid_diagnostic(payload["diagnostics"][name], command_ready=True)
         for name in _PROBE_COMMAND_KEYS
@@ -755,13 +757,21 @@ def _service_spawn_readiness(payload: Mapping[str, Any]) -> str:
     failed_checks = {
         name for name, ready in payload["service_checks"].items() if ready is not True
     }
-    if failed_checks == {"usage"} and payload["global_pilot_readiness"][
-        "reason_codes"
-    ] in (
+    pilot_reasons = payload["global_pilot_readiness"]["reason_codes"]
+    if failed_checks == {"usage"} and pilot_reasons in (
         ["model_capability_missing"],
         ["model_capability_stale"],
     ):
         return "probe_model_evidence_required"
+    if (
+        worker_capacity
+        and failed_checks == {"usage"}
+        and pilot_reasons
+        and set(pilot_reasons) <= {"model_policy_mismatch", "pool_authority_unready"}
+    ):
+        # These checks describe the leadership pilot. The Worker broker
+        # verifies the chosen account, quota, model and reasoning separately.
+        return "probe_worker_usage_checked_by_broker"
     if failed_checks or payload["service_alarm"].get("status") != "cleared":
         return "probe_red"
     return "probe_ready"
@@ -771,6 +781,7 @@ def probe_spawn_gate(
     payload: Mapping[str, Any],
     *,
     now: datetime | Callable[[], datetime] | None = None,
+    worker_capacity: bool = False,
 ) -> dict[str, object]:
     """Accept only fresh, complete service-green v4; keep v3 as legacy HOLD."""
     if (
@@ -794,7 +805,7 @@ def probe_spawn_gate(
             "reason_code": "probe_red",
             "raw_output": "not_returned",
         }
-    readiness = _service_spawn_readiness(payload)
+    readiness = _service_spawn_readiness(payload, worker_capacity=worker_capacity)
     if readiness == "probe_red":
         return {
             "allowed": False,
@@ -902,6 +913,7 @@ def read_probe_gate(
     *,
     state_file: Path | None = None,
     now: datetime | Callable[[], datetime] | None = None,
+    worker_capacity: bool = False,
 ) -> dict[str, object]:
     """Read the private versioned record without creating or changing state."""
 
@@ -921,7 +933,7 @@ def read_probe_gate(
             "reason_code": "probe_invalid",
             "raw_output": "not_returned",
         }
-    return probe_spawn_gate(payload, now=now)
+    return probe_spawn_gate(payload, now=now, worker_capacity=worker_capacity)
 
 
 def _probe_gate_lock_path(state_file: Path) -> Path:
@@ -1012,8 +1024,9 @@ def probe_capacity_guard(
     *,
     state_file: Path | None = None,
     now: datetime | Callable[[], datetime] | None = None,
+    worker_capacity: bool = False,
 ) -> object:
-    """Read a canonical v3 record while holding the shared publication lock."""
+    """Read the hourly record while holding the shared publication lock."""
 
     capacity_lock = probe_capacity_lock(state_file=state_file)
     try:
@@ -1026,7 +1039,7 @@ def probe_capacity_guard(
         }
         return
     try:
-        yield read_probe_gate(state_file=state_file, now=now)
+        yield read_probe_gate(state_file=state_file, now=now, worker_capacity=worker_capacity)
     finally:
         capacity_lock.__exit__(*sys.exc_info())
 
