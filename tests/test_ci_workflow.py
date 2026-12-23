@@ -1,9 +1,11 @@
+from collections.abc import Iterator
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 import tomllib
 
 import pytest
@@ -124,8 +126,25 @@ def test_external_actions_remain_full_sha_pinned_with_read_only_permissions() ->
     )
 
 
+@pytest.fixture
+def installer_source_checkout(tmp_path: Path) -> Iterator[Path]:
+    with TemporaryDirectory(prefix="installer-source-", dir=tmp_path) as directory:
+        checkout = Path(directory)
+        shutil.copytree(
+            ROOT / "src",
+            checkout / "src",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        scripts = checkout / "scripts"
+        scripts.mkdir()
+        installer_name = "the-hive-hive-hourly-probe-install"
+        shutil.copy2(ROOT / "scripts" / installer_name, scripts / installer_name)
+        yield checkout
+
+
 def test_agent_pool_installer_gate_reports_the_runtime_lifecycle_boundary(
     tmp_path: Path,
+    installer_source_checkout: Path,
 ) -> None:
     """The source-only wrapper must preserve its explicit lifecycle boundary."""
 
@@ -133,39 +152,6 @@ def test_agent_pool_installer_gate_reports_the_runtime_lifecycle_boundary(
     runner_temp.mkdir(mode=0o700)
     home = tmp_path / "fresh-home"
     home.mkdir(mode=0o700)
-    checkout = tmp_path / "clean-checkout"
-    subprocess.run(
-        ["git", "clone", "--no-hardlinks", "--quiet", str(ROOT), str(checkout)],
-        check=True,
-    )
-    shutil.copytree(
-        ROOT,
-        checkout,
-        dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns(".git", ".local", ".pytest_cache", "__pycache__"),
-    )
-    subprocess.run(
-        ["git", "-C", str(checkout), "add", "--all"],
-        check=True,
-    )
-    subprocess.run(
-        [
-            "git",
-            "-C",
-            str(checkout),
-            "-c",
-            "user.name=CI workflow test",
-            "-c",
-            "user.email=ci-workflow-test@example.invalid",
-            "commit",
-            "--no-gpg-sign",
-            "--allow-empty",
-            "--quiet",
-            "-m",
-            "test fixture",
-        ],
-        check=True,
-    )
     completed = subprocess.run(
         [
             "bash",
@@ -174,7 +160,7 @@ def test_agent_pool_installer_gate_reports_the_runtime_lifecycle_boundary(
             "-c",
             workflow_step_run("Check agent pool installer"),
         ],
-        cwd=checkout,
+        cwd=installer_source_checkout,
         env={
             **os.environ,
             "HOME": str(home),
