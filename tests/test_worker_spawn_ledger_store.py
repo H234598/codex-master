@@ -3335,7 +3335,20 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
             monkeypatch.setattr(worker_spawn_ledger, "datetime", ExpiredClock)
         return grant_outcome != "prepare_denied"
 
-    outcome = start_reserved_worker(port, receipt, prepare=prepare, execute=execute)
+    reported = []
+
+    def report_quarantine_failure(error):
+        reported.append(error)
+        if grant_outcome == "lost_acknowledgement":
+            raise OSError("diagnostic transport unavailable")
+
+    outcome = start_reserved_worker(
+        port,
+        receipt,
+        prepare=prepare,
+        execute=execute,
+        report_quarantine_failure=report_quarantine_failure,
+    )
     if grant_outcome == "prepare_denied":
         assert outcome["status"] == "not_started"
         assert observer.read(ticket.request_id).phase is SpawnPhase.ROLLED_BACK
@@ -3350,6 +3363,8 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         assert outcome["status"] == "started"
         assert observer.read(ticket.request_id).phase is SpawnPhase.RUNNING
         assert calls == ["start"]
+
+    assert len(reported) == int(outcome["status"] == "quarantined")
 
     assert replay()["reason"] == "dynamic_worker_start_replay_denied"
     with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):

@@ -5300,9 +5300,6 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 if confirmation is not None:
                     submit_task = session.submit_worker_task
                 return confirmation
-            except Exception as error:
-                _report_control2_failure(error)
-                raise
             finally:
                 if type(session) is not _RootManagedAgentSession or not session._adopted:
                     try:
@@ -5324,6 +5321,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             outcome = start_reserved_worker(
                 coordinator, reserved, prepare=prepare_current, execute_project=execute_project,
                 submit_project_task=submit_after_start,
+                report_quarantine_failure=_report_control2_failure,
             )
             running = outcome["status"] == "started"
             return outcome
@@ -10136,8 +10134,9 @@ def _serve_installed_regular_v1(
                     prepare=prepare, launch=launch,
                 )
                 # The project-plan cancellation is only authorized before A3.
-                # Retain the projection if the start grant or its effects are uncertain.
+                # Retain the projection when quarantine owns an uncertain start.
                 if outcome["status"] == "started" or outcome["reason"] in {
+                    "dynamic_worker_prepare_outcome_unknown",
                     "dynamic_worker_start_grant_outcome_unknown",
                     "dynamic_worker_a3_outcome_unknown",
                     "dynamic_worker_running_outcome_unknown",
