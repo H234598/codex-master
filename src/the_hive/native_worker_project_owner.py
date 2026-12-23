@@ -211,7 +211,12 @@ def _worker_capacity_ready(gate: dict) -> bool:
         (gate.get("allowed") is True and gate.get("reason_code") == "probe_ready")
         # The broker independently requires fresh evidence for the selected
         # model and account before it can consume this resource admission.
-        or (gate.get("allowed") is False and gate.get("reason_code") == "probe_model_evidence_required")
+        or (
+            gate.get("allowed") is False
+            and gate.get("reason_code") in (
+                "probe_model_evidence_required", "probe_worker_usage_checked_by_broker",
+            )
+        )
     )
 
 
@@ -335,7 +340,7 @@ def serve_capacity_child() -> int:
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 2:
         raise WorkerProjectHandoffError("worker_capacity_owner_unverified")
-    with socket.socket(fileno=int(sys.argv[1])) as channel, probe_capacity_guard() as gate:
+    with socket.socket(fileno=int(sys.argv[1])) as channel, probe_capacity_guard(worker_capacity=True) as gate:
         if not _worker_capacity_ready(gate):
             channel.sendall(WORKER_CAPACITY_UNAVAILABLE)
             return 0

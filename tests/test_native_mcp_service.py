@@ -41,6 +41,7 @@ class NativeMcpServiceTests(unittest.TestCase):
         for allowed, reason, expected in (
             (True, "probe_ready", True),
             (False, "probe_model_evidence_required", True),
+            (False, "probe_worker_usage_checked_by_broker", True),
             (False, "probe_stale", False),
             (False, "probe_red", False),
             (True, "probe_model_evidence_required", False),

@@ -743,6 +743,32 @@ def test_spawn_gate_reports_only_current_model_evidence_block(
     }
 
 
+def test_worker_capacity_uses_its_broker_evidence_when_only_the_pilot_is_blocked():
+    record = service_probe(NOW.isoformat())
+    record["global_pilot_readiness"].update(
+        pilot="blocked",
+        candidate_count=0,
+        reason_codes=["pool_authority_unready", "model_policy_mismatch"],
+    )
+    record["service_checks"]["usage"] = False
+    record["service_alarm"].update(status="active", reason_codes=["usage"])
+
+    assert valid_probe_record(record)
+    assert probe_spawn_gate(record, now=NOW)["reason_code"] == "probe_red"
+    assert probe_spawn_gate(record, now=NOW, worker_capacity=True) == {
+        "allowed": False,
+        "reason_code": "probe_worker_usage_checked_by_broker",
+        "raw_output": "not_returned",
+    }
+    later = NOW + timedelta(seconds=MAX_PROBE_AGE_SECONDS + 1)
+    assert probe_spawn_gate(record, now=later, worker_capacity=True)["reason_code"] == "probe_stale"
+
+    record["service_checks"]["state"] = False
+    record["service_alarm"]["reason_codes"] = ["state", "usage"]
+    assert valid_probe_record(record)
+    assert probe_spawn_gate(record, now=NOW, worker_capacity=True)["reason_code"] == "probe_red"
+
+
 def test_probe_record_validation_accepts_consistent_green_and_red_records() -> None:
     green = green_probe(NOW.isoformat())
     red = dict(green)
