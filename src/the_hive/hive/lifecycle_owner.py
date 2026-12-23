@@ -2364,25 +2364,26 @@ class _Session:
                                     if row["lease"]["binding"]["git_common_directory"] in common_paths},
         }
 
+    def _project_validation_document(self, document, committed_document, previous_projects):
+        if not self.unavailable_projects:
+            return document
+        if committed_document is None or previous_projects:
+            raise HiveStateError("lifecycle_project_coverage_missing")
+        retained = self._offline_project_records(committed_document)
+        if self._offline_project_records(document) != retained:
+            raise HiveStateError("lifecycle_unavailable_project_changed")
+        # The committed rows remain in the journal. Only the live
+        # validation projection omits rows with no available handles.
+        return document | {
+            category: {key: row for key, row in document.get(category, {}).items() if key not in rows}
+            for category, rows in retained.items()
+        }
+
     def check_project_membership(
         self, document, *, previous_projects=(), boot_binding=None, committed_document=None,
     ):
         """Carry only exact ended rows from an authenticated project binding."""
-        if self.unavailable_projects:
-            if committed_document is None or previous_projects:
-                raise HiveStateError("lifecycle_project_coverage_missing")
-            retained = self._offline_project_records(committed_document)
-            if self._offline_project_records(document) != retained:
-                raise HiveStateError("lifecycle_unavailable_project_changed")
-            # The committed rows remain in the journal. Only the live
-            # validation projection omits rows with no available handles.
-            document = {
-                **document,
-                **{
-                    category: {key: row for key, row in document.get(category, {}).items() if key not in rows}
-                    for category, rows in retained.items()
-                },
-            }
+        document = self._project_validation_document(document, committed_document, previous_projects)
         previous = {row["repo_id"]: row for row in previous_projects}
         current = {row["repo_id"]: row for row in self.projects}
         anchored = {
