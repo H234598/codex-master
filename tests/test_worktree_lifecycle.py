@@ -33,6 +33,7 @@ from the_hive.worktree_lifecycle import (
     WorktreeBinding,
     WorktreeLifecycleError,
     WorktreeLifecycleStore,
+    WorktreeUseStatus,
 )
 from the_hive import worktree_lifecycle as lifecycle_module
 from the_hive.hook_session_pin_store import HookSessionPinStoreV1
@@ -1452,12 +1453,24 @@ def test_old_worktree_stays_unclaimable_after_one_observed_use(
 
 def test_lifecycle_exposes_only_recorded_runtime_end_time(
     enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner, binding = enrolled_worktree
 
     assert owner.store.last_use_ended_at(binding) is None
     _complete_use(owner.store, binding, now=10, owner=owner)
     assert owner.store.last_use_ended_at(binding) == 12
+    reads = []
+    read_locked = WorktreeLifecycleStore._read_locked
+
+    def observe_read(store):
+        reads.append(store)
+        return read_locked(store)
+
+    monkeypatch.setattr(WorktreeLifecycleStore, "_read_locked", observe_read)
+    store = owner.store
+    assert store.use_status(binding) == WorktreeUseStatus(12, False, False)
+    assert reads == [store]
 
 
 def test_runtime_leader_exit_does_not_release_use_with_child_in_new_session(
@@ -1654,6 +1667,7 @@ def test_active_use_excludes_maintenance_claim(
         assignment_id="assignment.start",
         now=1,
     )
+    assert store.use_status(binding) == WorktreeUseStatus(None, True, False)
     with pytest.raises(WorktreeLifecycleError, match="worktree_in_use"):
         store.claim_maintenance(binding, now=2)
 
@@ -1665,6 +1679,7 @@ def test_active_maintenance_claim_excludes_use(
     _complete_use(owner.store, binding, owner=owner)
     store = owner.store
     store.claim_maintenance(binding, now=5)
+    assert store.use_status(binding) == WorktreeUseStatus(None, False, True)
     with pytest.raises(WorktreeLifecycleError, match="maintenance_claim_active"):
         store.begin_use(
             binding,

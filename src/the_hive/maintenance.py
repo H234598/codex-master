@@ -2331,15 +2331,13 @@ def scan_candidates(
                 reasons.append("worktree_repository_mismatch")
                 binding = None
             else:
-                ended_at = lifecycle.last_use_ended_at(binding)
+                use = lifecycle.use_status(binding)
+                ended_at = use.last_use_ended_at
                 if ended_at is None:
                     reasons.append("runtime_end_evidence_unavailable")
-                snapshot = lifecycle.snapshot()
-                if any(use.binding == binding for use in snapshot.active_uses):
+                if use.in_use:
                     reasons.append("worktree_in_use")
-                if any(
-                    claim.candidate == binding for claim in snapshot.maintenance_claims
-                ):
+                if use.claimed:
                     reasons.append("maintenance_claim_active")
                 if ended_at is not None and ended_at > now:
                     reasons.append("runtime_end_time_in_future")
