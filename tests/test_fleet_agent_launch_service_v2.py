@@ -80,19 +80,23 @@ def test_teamlead_launcher_binds_the_same_principal_profile_and_slot(prepared):
 @pytest.mark.parametrize(
     "drift", [None, "missing", "inode", "label", "write_inode", "write_label", "readonly", "unsolicited"],
 )
-def test_worker_workspace_requires_the_prepared_mount(prepared, tmp_path, monkeypatch, drift):
+@pytest.mark.parametrize("kind", ["directory", "file"])
+def test_worker_workspace_requires_the_prepared_mount(prepared, tmp_path, monkeypatch, drift, kind):
     workspace = tmp_path / "worker-project"
     monkeypatch.setattr(launcher, "WORKER_WORKSPACE_PATH", str(workspace))
     if drift != "missing":
         workspace.mkdir()
-        (workspace / "editable").mkdir()
+        if kind == "file":
+            (workspace / "editable").touch()
+        else:
+            (workspace / "editable").mkdir()
     observed = workspace.stat() if workspace.exists() else tmp_path.stat()
     identity = DirectoryIdentity(observed.st_dev, observed.st_ino + (drift == "inode"), observed.st_mode)
     if drift != "unsolicited":
         leaf = (workspace / "editable").stat() if workspace.exists() else observed
         prepared = replace(
             prepared, worker_view=identity, worker_principal_id="dw-" + "7" * 32,
-            worker_write_roots=((str(workspace / "editable"), leaf.st_dev, leaf.st_ino + (drift == "write_inode"), "directory"),),
+            worker_write_roots=((str(workspace / "editable"), leaf.st_dev, leaf.st_ino + (drift == "write_inode"), kind),),
         )
         raw = launcher.encode_agent_launcher_preparation(prepared)
         assert json.loads(raw)["schema_version"] == 3
@@ -103,7 +107,12 @@ def test_worker_workspace_requires_the_prepared_mount(prepared, tmp_path, monkey
     )
     categories = "c1,c5" if drift == "label" else prepared.mcs_pair
     def label(target, _name):
-        object_type = "the_hive_agent_home_t" if type(target) is str and drift != "write_label" else "the_hive_review_project_t"
+        object_type = "the_hive_review_project_t"
+        if type(target) is str:
+            if kind == "file":
+                object_type = "the_hive_agent_home_t" if drift == "write_label" else "the_hive_worker_project_file_t"
+            elif drift != "write_label":
+                object_type = "the_hive_agent_home_t"
         return f"system_u:object_r:{object_type}:s0:{categories}".encode()
 
     monkeypatch.setattr(launcher.os, "getxattr", label)

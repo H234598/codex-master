@@ -36,7 +36,8 @@ def test_broker_acl_preserves_previously_effective_named_permissions():
     assert entries[(permissions._MASK, permissions._NO_ID)] == 6
 
 
-def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatch, tmp_path):
+@pytest.mark.parametrize("kind", ["directory", "file"])
+def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatch, tmp_path, kind):
     monkeypatch.setattr(permissions, "_LABEL", "user.hive_test_label")
     root = tmp_path / "source"
     root.mkdir()
@@ -50,9 +51,11 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
         os.setxattr(path, permissions._LABEL, b"old-label\0")
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        scope, current = editable.stat(), root.stat()
+        writable = editable if kind == "directory" else child
+        scope, current = writable.stat(), root.stat()
+        write_root = writable.relative_to(root)
         workspace = NativeWorkerWorkspace(
-            "/run/hive-project", (("/run/hive-project/editable", scope.st_dev, scope.st_ino, "directory"),),
+            "/run/hive-project", ((f"/run/hive-project/{write_root}", scope.st_dev, scope.st_ino, kind),),
             root, (current.st_dev, current.st_ino), source_fd=descriptor,
         )
         plan = workspace.permission_plan(10012, "c1,c9")
@@ -62,7 +65,10 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
 
         permissions.apply_worker_project_permissions(descriptor, plan)
         permissions.apply_worker_project_permissions(descriptor, plan)
-        assert os.getxattr(child, permissions._LABEL) == b"system_u:object_r:the_hive_agent_home_t:s0:c1,c9\0"
+        child_label = "the_hive_agent_home_t" if kind == "directory" else "the_hive_worker_project_file_t"
+        assert os.getxattr(child, permissions._LABEL) == f"system_u:object_r:{child_label}:s0:c1,c9\0".encode()
+        if kind == "file":
+            assert os.getxattr(editable, permissions._LABEL) == b"system_u:object_r:the_hive_review_project_t:s0:c1,c9\0"
         assert os.getxattr(private, permissions._LABEL) == b"system_u:object_r:the_hive_review_project_t:s0:c1,c9\0"
         assert os.getxattr(child, permissions._ACL) == next(entry.acl for entry in plan if entry.path.name == "file")
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
@@ -86,10 +92,15 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
         with monkeypatch.context() as scoped:
             scoped.setattr(os, "getxattr", test_xattr)
             resumed = NativeWorkerWorkspace.from_project_view(lease, plan, "c1,c9", descriptor)
-        assert resumed.write_roots == ((f"{WORKER_WORKSPACE_PATH}/editable", scope.st_dev, scope.st_ino, "directory"),)
+        assert resumed.write_roots == ((f"{WORKER_WORKSPACE_PATH}/{write_root}", scope.st_dev, scope.st_ino, kind),)
         assert resumed.source_fd is None
 
-        permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
+        if kind == "file":
+            permissions._return_worker_files(
+                descriptor, plan, permissions.worker_project_write_labels("c1,c9"), (61798, 61798),
+            )
+        else:
+            permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
         permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
         assert os.getxattr(child, permissions._LABEL) == b"old-label\0"
         assert child.read_text() == "unchanged"
@@ -196,12 +207,12 @@ def test_worker_returns_moved_deleted_and_created_files_in_the_write_scope(tmp_p
         moved_protected = editable / "invalid-move"
         protected.rename(moved_protected)
         with pytest.raises(permissions.WorkerProjectPermissionError, match="return_scope_unverified"):
-            permissions._return_worker_files(descriptor, plan, label, worker_owner)
+            permissions._return_worker_files(descriptor, plan, permissions.worker_project_write_labels("c1,c9"), worker_owner)
         assert not transfers
         moved_protected.rename(protected)
 
-        permissions._return_worker_files(descriptor, plan, label, worker_owner)
-        permissions._return_worker_files(descriptor, plan, label, worker_owner)
+        permissions._return_worker_files(descriptor, plan, permissions.worker_project_write_labels("c1,c9"), worker_owner)
+        permissions._return_worker_files(descriptor, plan, permissions.worker_project_write_labels("c1,c9"), worker_owner)
         assert transfers == [(root.stat().st_uid, root.stat().st_gid)]
         assert child.read_text() == "new content"
         assert moved.read_text() == "original"

@@ -59,11 +59,20 @@ def encode_native_frame(message: dict[str, Any]) -> bytes:
     return raw
 
 
+def worker_project_write_labels(mcs_pair: str) -> tuple[bytes, bytes]:
+    """Return labels for writable directories and for directly granted files."""
+    return (
+        f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii"),
+        f"system_u:object_r:the_hive_worker_project_file_t:s0:{mcs_pair}".encode("ascii"),
+    )
+
+
 def resolve_native_write_roots(
     cwd: Path, declared_paths: tuple[str, ...], *,
     project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
     require_same_mount: bool = False,
     expected_label: bytes | None = None,
+    expected_file_label: bytes | None = None,
 ) -> tuple[tuple[str, int, int, str], ...]:
     """Resolve exact write roots relative to one opened, verified worktree.
 
@@ -106,9 +115,12 @@ def resolve_native_write_roots(
                         kind = "file"
                     else:
                         raise NativeBindingError("native_assignment_filesystem_target_type")
+                    label = expected_label
+                    if kind == "file" and expected_file_label is not None:
+                        label = expected_file_label
                     if (
-                        expected_label is not None
-                        and os.getxattr(f"/proc/self/fd/{current}", "security.selinux").rstrip(b"\0") != expected_label
+                        label is not None
+                        and os.getxattr(f"/proc/self/fd/{current}", "security.selinux").rstrip(b"\0") != label
                     ):
                         raise NativeBindingError("native_assignment_filesystem_label_mismatch")
                     roots.append((str(path), opened.st_dev, opened.st_ino, kind))

@@ -340,8 +340,10 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
             reserved, raw = native._plan_worker_worktree(runtime, scope_store, request, **owner, **project, now=2)
             assert reserved == lease
             plan = permissions._decode_worker_permission_plan(raw, lease, "c1,c9")
-            editable = {entry.path.as_posix() for entry in plan if b"the_hive_agent_home_t" in entry.label}
+            file_label = b"system_u:object_r:the_hive_worker_project_file_t:s0:c1,c9"
+            editable = {entry.path.as_posix() for entry in plan if entry.label == file_label}
             assert editable == {"baseline.txt"}
+            assert all(b"the_hive_agent_home_t" not in entry.label for entry in plan)
             assert native._plan_worker_worktree(runtime, scope_store, request, **owner, **project, now=3) == (lease, raw)
             with pytest.raises(WorktreeLifecycleError, match="worker_project_use_busy"):
                 lifecycle.begin_use(
