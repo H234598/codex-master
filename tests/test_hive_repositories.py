@@ -1,4 +1,5 @@
 import ctypes
+from dataclasses import replace
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ from the_hive.hive.repositories import (
     RepositoryRegistry,
 )
 import the_hive.hive.repositories as repositories
+from lifecycle_owner_fixture import create_owner_fixture
 
 
 def test_unique_mount_id_reuses_only_libc_binding(monkeypatch):
@@ -82,6 +84,42 @@ def test_mount_identity_observes_generation_and_mount_row_before_reuse(
         assert options_changed.super_options == ("ro",)
     finally:
         os.close(descriptor)
+
+
+def test_absent_historical_mount_retains_the_accepted_deny_boundary(tmp_path):
+    fixture = create_owner_fixture(tmp_path, open_initial=False)
+    metadata = fixture.config.vault_metadata
+    original, = metadata.historical_protections
+    external = tmp_path / "removable"
+    physical_root = external / "retained-vault"
+    physical_root.mkdir(parents=True)
+    alias = tmp_path / "historical-alias"
+    alias.symlink_to(physical_root)
+    logical, logical_fds = repositories._observe_historical_boundary(alias, os.getuid(), alias_target=physical_root)
+    physical, physical_fds = repositories._observe_historical_boundary(physical_root, os.getuid())
+    repositories._close_historical_descriptors(logical_fds.values())
+    repositories._close_historical_descriptors(physical_fds.values())
+    retained = replace(
+        original.origin.retained_vault, logical_root=alias, physical_root=physical_root, alias=logical.alias,
+    )
+    history = replace(original, origin=replace(original.origin, retained_vault=retained),
+                      logical_boundary=logical, physical_boundary=physical)
+    metadata = replace(metadata, historical_protections=(history,))
+    parked = tmp_path / "disconnected"
+    external.rename(parked)
+    with pytest.raises(RepositoryError, match="historical_boundary_changed"):
+        repositories._PinnedMetadata(metadata).open()
+    pinned = repositories._PinnedMetadata(metadata, allow_absent_history=True).open()
+    try:
+        pinned.revalidate_held()
+        assert pinned.metadata.historical_protections == (history,)
+        external.mkdir()
+        with pytest.raises(RepositoryError, match="historical_boundary_changed"):
+            pinned.revalidate_held()
+        with pytest.raises(RepositoryError, match="historical_boundary_changed"):
+            repositories._PinnedMetadata(metadata, allow_absent_history=True).open()
+    finally:
+        pinned.close()
 
 
 def make_repo(tmp_path: Path) -> Path:

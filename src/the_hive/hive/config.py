@@ -859,12 +859,16 @@ def _validate_protection_record_config(
     return config
 
 
-def _validate_protection_current(config: HiveConfig, *, held_metadata=None) -> None:
+def _validate_protection_current(
+    config: HiveConfig, *, held_metadata=None, allow_unavailable_projects: bool = False
+) -> None:
     """Check actual current fences without creating a registry or runtime."""
     from the_hive.hive.repositories import (
         _PinnedMetadata,
+        _PROJECT_STORAGE_UNAVAILABLE,
         _open_data_directory,
         _paths_overlap,
+        RepositoryError,
         RepositoryRegistry,
     )
     from the_hive.hive_policy import _host_instructions_binding
@@ -873,7 +877,10 @@ def _validate_protection_current(config: HiveConfig, *, held_metadata=None) -> N
     metadata = config.vault_metadata
     if metadata is None or metadata.schema_version != 2:
         raise HiveConfigError("vault_protection_history_mismatch")
-    pin = _PinnedMetadata(metadata).open() if held_metadata is None else held_metadata
+    pin = (
+        _PinnedMetadata(metadata, allow_absent_history=allow_unavailable_projects).open()
+        if held_metadata is None else held_metadata
+    )
     opened = []
     try:
         if config.host_instructions is not None:
@@ -905,20 +912,22 @@ def _validate_protection_current(config: HiveConfig, *, held_metadata=None) -> N
                 raise HiveConfigError("storage_common_git_missing")
             if any(_paths_overlap(container, root) for root in roots):
                 raise HiveConfigError("storage_vault_overlap")
-            for path in (container, container / "repo", common.path):
-                opened.append(_open_data_directory(path))
-            if (opened[-1].identity.device, opened[-1].identity.inode) != (
-                common.device,
-                common.inode,
-            ):
-                raise HiveConfigError("storage_common_git_changed")
-            if RepositoryRegistry._git(
-                container / "repo",
-                "rev-parse",
-                "--path-format=absolute",
-                "--git-common-dir",
-            ) != str(common.path):
-                raise HiveConfigError("storage_common_git_changed")
+            start = len(opened)
+            try:
+                for path in (container, container / "repo", common.path):
+                    opened.append(_open_data_directory(path))
+                if (opened[-1].identity.device, opened[-1].identity.inode) != (
+                    common.device, common.inode,
+                ) or RepositoryRegistry._git(
+                    container / "repo", "rev-parse", "--path-format=absolute", "--git-common-dir",
+                ) != str(common.path):
+                    raise HiveConfigError("storage_common_git_changed")
+            except (RepositoryError, HiveConfigError) as error:
+                if not allow_unavailable_projects or str(error) not in _PROJECT_STORAGE_UNAVAILABLE:
+                    raise
+                for directory in opened[start:]:
+                    directory.close()
+                del opened[start:]
         pin.revalidate_held()
         for directory in opened:
             directory.revalidate()

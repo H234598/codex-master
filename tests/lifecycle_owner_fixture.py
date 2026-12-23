@@ -309,10 +309,12 @@ class _TestSource(LifecycleSource):
         empty_digest: str,
         *,
         state_root: Path,
+        allow_unavailable_projects: bool = False,
     ):
         self.root = root
         self.state_root = state_root
         self.projects = projects
+        self.allow_unavailable_projects = allow_unavailable_projects
         self.empty_digest = empty_digest
         self.issuer_path = root / "owner" / "issuer.json"
         self.cas_path = root / "owner" / "issuer.lock"
@@ -336,7 +338,12 @@ class _TestSource(LifecycleSource):
             if hashlib.sha256((self.sources / f"{category}.json").read_bytes()).hexdigest() != expected:
                 raise HiveStateError("test_source_changed")
         for _, common in self.projects.values():
-            info = common.path.stat()
+            try:
+                info = common.path.stat()
+            except FileNotFoundError:
+                if self.allow_unavailable_projects:
+                    continue
+                raise
             if (info.st_dev, info.st_ino) != (common.device, common.inode):
                 raise HiveStateError("test_project_changed")
 
@@ -380,7 +387,7 @@ class OwnerFixture:
         ):
             yield
 
-    def open(self, *, first: bool = False, protected: bool = False):
+    def open(self, *, first: bool = False, protected: bool = False, allow_unavailable_projects: bool = False):
         if self.runtime is not None:
             raise AssertionError("close before reopening")
         projects = {
@@ -393,6 +400,7 @@ class OwnerFixture:
         source = _TestSource(
             self.root, projects, digest(lifecycle_owner.encode(_empty_document())),
             state_root=state_root,
+            allow_unavailable_projects=allow_unavailable_projects,
         )
         with self.bindings():
             self.runtime = build_hive_runtime(

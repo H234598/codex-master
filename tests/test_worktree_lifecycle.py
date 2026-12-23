@@ -19,6 +19,7 @@ import pytest
 
 from the_hive.hive.state import HiveStateStore
 from the_hive.hive.config import load_agent_class_catalog, load_hive_config
+from the_hive.hive.repositories import RepositoryError
 from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
@@ -36,7 +37,7 @@ from the_hive.worktree_lifecycle import (
 from the_hive import worktree_lifecycle as lifecycle_module
 from the_hive.hook_session_pin_store import HookSessionPinStoreV1
 from the_hive.native_original import NativeBindingError, NativeOriginal
-from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture
+from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture, project
 
 
 def _binding(root: Path) -> WorktreeBinding:
@@ -67,6 +68,61 @@ def worker_project_owner(tmp_path):
     try:
         with fixture.bindings():
             yield fixture
+    finally:
+        fixture.close()
+
+
+def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(tmp_path):
+    live, live_binding, live_attestation = project(tmp_path, name="online")
+    offline, offline_binding, offline_attestation = project(tmp_path, name="offline")
+    declarations = [
+        {"repo_id": path.name, "remote_identity": "https://github.com/example/repo.git",
+         "default_branch": "main", "project_container": str(path),
+         "config_digest": "sha256:" + "a" * 64}
+        for path in (live, offline)
+    ]
+    fixture = create_owner_fixture(tmp_path, repositories=declarations)
+    parked = tmp_path / "unmounted-project"
+    try:
+        with fixture.bindings():
+            fixture.store._record_created_worktree(live_binding, live_attestation)
+            fixture.store._record_created_worktree(offline_binding, offline_attestation)
+            offline_use = fixture.store.begin_use(
+                offline_binding, principal_id="worker", session_id="retained-offline", assignment_id="retained-offline", now=1,
+            )
+        fixture.close()
+        offline.rename(parked)
+        store = fixture.open(allow_unavailable_projects=True)
+        with fixture.bindings():
+            registry = fixture.runtime.repositories
+            assert registry.validate("online").allowed
+            assert not registry.validate("offline").allowed
+            with pytest.raises(RepositoryError, match="repository_root_unavailable"):
+                registry.resolve_storage_path("offline", "repo")
+            with pytest.raises(RepositoryError, match="repository_root_unavailable"):
+                registry.scope_digest("offline", "read", ["baseline.txt"])
+            online_use = store.begin_use(
+                live_binding, principal_id="worker", session_id="online-worker", assignment_id="online-worker", now=2,
+            )
+            assert set(store.snapshot().active_uses) == {offline_use, online_use}
+            with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unavailable"):
+                store.begin_use(
+                    offline_binding, principal_id="worker", session_id="offline-worker", assignment_id="offline-worker", now=3,
+                )
+            with pytest.raises(WorktreeLifecycleError, match="lifecycle_unavailable_project_changed"):
+                with store._owner_entry() as owner:
+                    payload, _, _, _ = owner.verify_stable()
+                    proposal = store._owner_validate_bytes(payload)
+                    del proposal["worktrees"][lifecycle_module._binding_key(offline_binding)]
+                    proposal["revision"] += 1
+                    owner.commit(proposal)
+            assert set(store.snapshot().active_uses) == {offline_use, online_use}
+        fixture.close()
+        parked.rename(offline)
+        fixture.open()
+        with fixture.bindings():
+            assert fixture.runtime.repositories.validate("offline").allowed
+            assert set(fixture.store.snapshot().active_uses) == {offline_use, online_use}
     finally:
         fixture.close()
 
