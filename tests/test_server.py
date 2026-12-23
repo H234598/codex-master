@@ -2092,15 +2092,14 @@ class CodegraphProjectionTest(unittest.TestCase):
         lifecycle.binding_for_source.return_value = expected
         lease = SimpleNamespace(binding=dataclass_replace(expected, inode=9))
         lifecycle.begin_use.return_value = lease
-        project_tmp_root = root / ".hive" / "tmp"
-        producer = project_tmp_root / "private-producer"
-        lifecycle.create_temporary_producer.return_value = producer
+        producer = root / ".hive" / "tmp" / "private-producer"
         with (
             patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
             patch.object(
-                server_module, "_managed_worktree_temporary_root",
-                return_value=project_tmp_root,
-            ) as project_root,
+                server_module,
+                "_tracked_temporary_producer",
+                return_value=contextlib.nullcontext((producer, Mock())),
+            ) as tracked_producer,
         ):
             with self.assertRaisesRegex(
                 server_module.AgentError, "codegraph_binding_changed"
@@ -2112,11 +2111,7 @@ class CodegraphProjectionTest(unittest.TestCase):
                     assignment_id="assignment",
                     expected_binding=expected,
                 )
-        project_root.assert_called_once_with(lease.binding)
-        self.assertEqual(
-            lifecycle.create_temporary_producer.call_args.kwargs["project_tmp_root"],
-            project_tmp_root,
-        )
+        tracked_producer.assert_called_once_with(lifecycle, lease, run_id="assignment")
         lifecycle.abort_temporary_producer_before_spawn.assert_called_once()
         self.assertEqual(
             lifecycle.abort_temporary_producer_before_spawn.call_args.args,
@@ -2126,8 +2121,9 @@ class CodegraphProjectionTest(unittest.TestCase):
         with (
             patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
             patch.object(
-                server_module, "_managed_worktree_temporary_root",
-                return_value=project_tmp_root,
+                server_module,
+                "_tracked_temporary_producer",
+                return_value=contextlib.nullcontext((producer, Mock())),
             ),
         ):
             with self.assertRaisesRegex(
