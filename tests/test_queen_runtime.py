@@ -690,8 +690,34 @@ def test_queen_resume_rejects_unknown_catalogs_and_changed_transcript_identity(
         source.revalidate()
     catalog.rename(tmp_path / "foreign")
     catalog.symlink_to(tmp_path / "foreign")
+    shared_date = shared / "2026/12/15"
+    shared_date.mkdir(parents=True)
+    (shared_date / path.name).touch()
     with pytest.raises(QueenRuntimeError, match="queen_resume_catalog_untrusted"):
         find_queen_resume_source(profile, shared, session_id)
+
+
+def test_queen_resume_prefers_the_profile_and_refuses_ambiguous_personal_matches(
+    tmp_path,
+):
+    session = "019b2a1c-2236-7d70-8519-57851144d16c"
+    profile = tmp_path / "GPT1"
+    shared = tmp_path / "personal" / "sessions"
+    profile_date = profile / "sessions/2026/12/15"
+    personal_date = shared / "2026/12/15"
+    for path in (profile_date, personal_date):
+        path.mkdir(parents=True)
+    preferred = profile_date / f"rollout-profile-{session}.jsonl"
+    personal = personal_date / f"rollout-personal-{session}.jsonl"
+    preferred.touch()
+    personal.touch()
+
+    assert find_queen_resume_source(profile, shared, session).path == preferred
+    preferred.unlink()
+    assert find_queen_resume_source(profile, shared, session).path == personal
+    (personal_date / f"rollout-duplicate-{session}.jsonl").touch()
+    with pytest.raises(QueenRuntimeError, match="queen_resume_source_missing_or_ambiguous"):
+        find_queen_resume_source(profile, shared, session)
 
 
 def test_prepared_queen_resume_accepts_a_new_device_only_on_the_registered_volume(
@@ -1439,12 +1465,17 @@ def test_queen_resume_refuses_a_live_codex_holding_a_transcript_alias(
             process.wait(timeout=5)
 
 
+@pytest.mark.parametrize("personal_transcript", [False, True])
 def test_starter_prepares_one_home_for_the_approved_principal_version(
-    tmp_path, monkeypatch, capsys
+    tmp_path, monkeypatch, capsys, personal_transcript,
 ):
     session = "019b2a1c-2236-7d70-8519-57851144d16c"
     profile = tmp_path / "GPT1"
-    catalog = profile / "codex-home/sessions/2026/12/15"
+    personal = tmp_path / "user-home"
+    monkeypatch.setattr(Path, "home", lambda: personal)
+    (profile / "codex-home").mkdir(parents=True)
+    transcript_home = personal / ".codex" if personal_transcript else profile / "codex-home"
+    catalog = transcript_home / "sessions/2026/12/15"
     catalog.mkdir(parents=True)
     source = catalog / f"rollout-fixture-{session}.jsonl"
     source.write_text("fixture session", encoding="utf-8")
@@ -1479,6 +1510,7 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(
     prepared = json.loads(capsys.readouterr().out)
     assert prepared["read_only"] is False
     assert prepared["home_name"] == "Queen1"
+    assert prepared["requested_profile"] == "GPT1"
     assert prepared["principal_version"] == 7
     assert server.main_cli(args) == 0
     assert json.loads(capsys.readouterr().out) == prepared
@@ -1528,7 +1560,7 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(
             principal_id="queen-1", repository_id="another-repo", session_id=session
         )
     resume = find_queen_resume_source(
-        profile / "codex-home", tmp_path / "shared", session
+        profile / "codex-home", personal / ".codex/sessions", session
     )
     reopened = owner.read_prepared_resume(
         prepared["home_name"],
