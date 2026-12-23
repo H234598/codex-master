@@ -392,6 +392,19 @@ def _open_node(root: int, path: PurePosixPath, mount: int) -> Iterator[tuple[int
         os.close(held)
 
 
+def _worker_broker_grant(
+    path: PurePosixPath, mode: int, writable: bool, ancestors: set[PurePosixPath],
+) -> int | None:
+    directory = stat.S_ISDIR(mode)
+    if writable:
+        return 7 if directory or mode & stat.S_IXUSR else 6
+    if not directory or path not in ancestors:
+        return None
+    # The broker opens the mount root for readback and only needs
+    # search permission on the directories leading to write roots.
+    return 1 if path.parts else 5
+
+
 def plan_worker_project_permissions(
     root: int,
     approved_roots: tuple[tuple[str, int, int, str], ...],
@@ -412,8 +425,7 @@ def plan_worker_project_permissions(
     remaining = set(approved)
     ancestors = {parent for path in approved for parent in path.parents}
     observed: list[WorkerProjectPermission] = []
-    project_root = PurePosixPath(".")
-    pending = [project_root]
+    pending = [PurePosixPath(".")]
     read_label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode()
     write_label, file_write_label = worker_project_write_labels(mcs_pair)
     while pending:
@@ -437,15 +449,10 @@ def plan_worker_project_permissions(
             writable = path in approved or in_writable_directory
             acl = _read_acl(fd)
             mode = stat.S_IMODE(info.st_mode)
-            prepared_acl, prepared_mode = acl, mode
-            if writable:
-                grant = 7 if directory or mode & stat.S_IXUSR else 6
-                prepared_acl, prepared_mode = _broker_acl(acl, mode, broker_gid, grant)
-            elif directory and path in ancestors:
-                # The broker opens the mount root for readback and only needs
-                # search permission on the directories leading to write roots.
-                grant = 5 if path == project_root else 1
-                prepared_acl, prepared_mode = _broker_acl(acl, mode, broker_gid, grant)
+            grant = _worker_broker_grant(path, info.st_mode, writable, ancestors)
+            prepared_acl, prepared_mode = (
+                _broker_acl(acl, mode, broker_gid, grant) if grant is not None else (acl, mode)
+            )
             label = read_label
             if writable:
                 label = file_write_label if kind == "file" and not in_writable_directory else write_label
