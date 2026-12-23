@@ -18,6 +18,7 @@ import secrets
 import mmap
 from pathlib import Path, PurePosixPath
 import shutil
+import sysconfig
 import tempfile
 import tarfile
 import time
@@ -1316,258 +1317,311 @@ def test_worktree_maintenance_rejects_archive_root_inode_swap_before_claim(
     assert list(archive_root.iterdir()) == []
 
 
-@pytest.mark.parametrize("scenario", ["new_namespace"])
-def test_maintenance_approval_is_stable_but_share_swap_fails_before_claim(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    scenario: str,
-) -> None:
-    if shutil.which("unshare") is None or shutil.which("mount") is None:
-        pytest.skip("user/mount namespace tools are unavailable")
-    root, _worktree, _worktree_root, lifecycle, binding = _canonical_temp_owner_fixture(
-        tmp_path
-    )
-    state_root = tmp_path / "state"
-    archive_root = root / ".hive-archive"
-    archive_root.mkdir(mode=0o700)
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
-    monkeypatch.setattr(
-        server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
-    )
-    monkeypatch.setattr(
-        server_module,
-        "_maintenance_caller_coverage",
-        lambda: {"complete": True, "protocol": "fixture-only"},
-    )
-    monkeypatch.setattr(
-        maintenance_module, "_assert_no_open_tree_references", lambda _roots: None
-    )
-    preview = server_module._worktree_maintenance_plan()
-    assert preview["caller_coverage"]["complete"] is True
-    approval = server_module._approve_worktree_maintenance(preview["preview_digest"])
-    before = lifecycle.snapshot()
-    parent_namespace = os.stat("/proc/self/ns/mnt").st_ino
+@contextmanager
+def _registered_namespace_archive(tmp_path: Path):
+    with ExitStack() as stack:
+        monkeypatch = stack.enter_context(pytest.MonkeyPatch.context())
+        # User namespaces report each unmapped supplementary group as the same
+        # overflow GID. The synthetic owner records group membership as a set.
+        groups = sorted(set(os.getgroups()))
+        monkeypatch.setattr(os, "getgroups", lambda: groups)
+        owner = create_owner_fixture(tmp_path / "mount-owner")
+        stack.callback(owner.close)
+        stack.enter_context(owner.bindings())
+        lifecycle = owner.store
+        binding = owner.binding
+        assert binding is not None
+        lifecycle._record_created_worktree(binding, owner.attestation)
+        _finish_fixture_use(lifecycle, binding, now=int(time.time()) - 31 * 86400)
+        source = binding.canonical_source_path
+        (source / "worktree-output.txt").write_text("retained mount fixture\n")
+        project = owner.runtime.repositories.get("repo-one")
+        archive_root = project.project_container / ".hive" / "archives"
+        archive_root.mkdir(mode=0o700, exist_ok=True)
 
-    probe = r"""
-import io
-import json
-import os
-import subprocess
-import sys
-from pathlib import Path
-from the_hive import server, maintenance
-from the_hive.hive.state import HiveStateStore
-from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+        _configure_archive_cli(tmp_path, monkeypatch, owner)
+        monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "cli-state")
+        monkeypatch.setattr(
+            server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
+        )
+        monkeypatch.setattr(
+            server_module,
+            "_read_native_agent_registry_read_only",
+            lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
+        )
+        with patch.object(
+            HiveStateStore, "canonical_host", side_effect=FileNotFoundError
+        ):
+            pins = HookSessionPinStoreV1.create_at(tmp_path / "hook-pins")
+        monkeypatch.setattr(
+            server_module, "hold_retained_pin_bindings", pins.hold_bindings
+        )
+        monkeypatch.setattr(
+            maintenance_module, "_REFERENCE_OBSERVER_SOCKET", tmp_path / "observer.sock"
+        )
+        _control_reference_inventory(monkeypatch)
+        with _registered_archive_runtime(owner):
+            yield owner, lifecycle, source, archive_root, monkeypatch
 
-root = Path(sys.argv[1])
-state_root = Path(sys.argv[2])
-scenario = sys.argv[3]
-source = Path(sys.argv[4])
-archive_root = root / ".hive-archive"
-server.repo_root = lambda: root
-server.STATE_ROOT = state_root
-server._worktree_lifecycle_store = lambda **_kwargs: WorktreeLifecycleStore(
-    HiveStateStore(state_root / "hive")
-)
-server._maintenance_caller_coverage = lambda: {"complete": True, "protocol": "fixture-only"}
-maintenance._assert_no_open_tree_references = lambda _roots: None
-original_plan = server._worktree_maintenance_plan
-mount_ids = {}
-preview_rows = []
-capture = io.StringIO()
-previous_stdout = sys.stdout
-sys.stdout = capture
-try:
-    exit_code = server.main_cli(["worktree-maintenance", "run"])
-finally:
-    sys.stdout = previous_stdout
-result = json.loads(capture.getvalue())
-store = WorktreeLifecycleStore(HiveStateStore(state_root / "hive"))
-print(json.dumps({
-    "exit_code": exit_code,
-    "result": result,
-    "claim_count": len(store.snapshot().maintenance_claims),
-    "mount_ids": mount_ids,
-    "preview_rows": preview_rows,
-    "namespace_inode": os.stat("/proc/self/ns/mnt").st_ino,
-    "contract_digest": original_plan()["contract_digest"],
-}, sort_keys=True))
-"""
-    completed = subprocess.run(
-        [
-            "unshare",
-            "--user",
-            "--map-root-user",
-            "--mount",
-            sys.executable,
-            "-c",
-            probe,
-            str(root),
-            str(state_root),
-            scenario,
-            str(binding.canonical_source_path),
-        ],
+
+def _exercise_archive_mount_swap(tmp_path: Path) -> dict:
+    with _registered_namespace_archive(tmp_path) as (
+        _owner,
+        lifecycle,
+        source,
+        archive_root,
+        monkeypatch,
+    ):
+        preview = server_module._worktree_maintenance_plan()
+        assert any(
+            row["source"] == str(source) and row["eligible"]
+            for row in preview["candidates"]
+        ), preview["candidates"]
+        server_module._approve_worktree_maintenance(preview["preview_digest"])
+        before = lifecycle.snapshot()
+        original_plan = server_module._worktree_maintenance_plan
+        mount_ids = {}
+
+        def plan_then_swap():
+            result = original_plan()
+            if not mount_ids:
+                fd, _info, mount_ids["before"] = maintenance_module._open_tree(
+                    archive_root
+                )
+                os.close(fd)
+                subprocess.run(
+                    ["mount", "--bind", str(archive_root), str(archive_root)],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                fd, _info, mount_ids["after"] = maintenance_module._open_tree(
+                    archive_root
+                )
+                os.close(fd)
+            return result
+
+        monkeypatch.setattr(server_module, "_worktree_maintenance_plan", plan_then_swap)
+        captured = io.StringIO()
+        previous_stdout = sys.stdout
+        sys.stdout = captured
+        try:
+            code = server_module.main_cli(
+                [
+                    "worktree-maintenance",
+                    "apply",
+                    "--repository-id",
+                    "repo-one",
+                    "--source",
+                    str(source),
+                ]
+            )
+        finally:
+            sys.stdout = previous_stdout
+        return {
+            "exit_code": code,
+            "result": json.loads(captured.getvalue()),
+            "unchanged_state": lifecycle.snapshot() == before,
+            "mount_ids": mount_ids,
+            "source_retained": source.is_dir(),
+            "archive_empty": not any(archive_root.iterdir()),
+        }
+
+
+def _archive_test_namespace(tmp_path: Path) -> list[str]:
+    bubblewrap = shutil.which("bwrap")
+    if bubblewrap is None or shutil.which("mount") is None:
+        pytest.skip("private mount test tools are unavailable")
+    checkout = Path(__file__).resolve().parents[1]
+    namespace = [
+        bubblewrap,
+        "--unshare-user",
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        "--cap-add",
+        "CAP_SYS_ADMIN",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--ro-bind-try",
+        "/lib",
+        "/lib",
+        "--ro-bind-try",
+        "/lib64",
+        "/lib64",
+        "--ro-bind-try",
+        "/etc/ld.so.cache",
+        "/etc/ld.so.cache",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--tmpfs",
+        "/tmp",
+        "--dir",
+        "/run/user/0",
+        "--ro-bind",
+        str(checkout),
+        "/checkout",
+        "--ro-bind",
+        sysconfig.get_path("purelib"),
+        "/test-deps",
+        "--bind",
+        str(tmp_path),
+        "/case",
+        "--clearenv",
+        "--setenv",
+        "PATH",
+        "/usr/bin:/bin",
+        "--setenv",
+        "HOME",
+        "/case",
+        "--setenv",
+        "PYTHONPATH",
+        "/checkout/tests:/checkout/src:/test-deps",
+        "--chdir",
+        "/checkout",
+    ]
+    base_prefix = Path(sys.base_prefix)
+    if not base_prefix.is_relative_to("/usr"):
+        namespace.extend(["--ro-bind", str(base_prefix), str(base_prefix)])
+    capability = subprocess.run(
+        [*namespace, "/usr/bin/true"],
+        capture_output=True,
         check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
         text=True,
     )
-    if completed.returncode and any(
-        marker in completed.stderr.lower()
-        for marker in ("operation not permitted", "permission denied", "unshare failed")
-    ):
-        pytest.skip("user/mount namespace is unavailable")
-    assert completed.returncode == 0, completed.stderr
-    outcome = json.loads(completed.stdout)
+    if capability.returncode:
+        if "operation not permitted" in capability.stderr.lower():
+            pytest.skip("user/mount namespace is unavailable")
+        pytest.fail(capability.stderr)
+    return namespace
 
-    assert outcome["namespace_inode"] != parent_namespace
-    assert outcome["contract_digest"] == approval["approval"]["contract_digest"]
-    assert outcome["claim_count"] == 0
-    assert lifecycle.snapshot() == before
-    assert outcome["exit_code"] == 0
-    assert outcome["result"]["reason"] == "no_eligible_candidates"
-    assert outcome["mount_ids"] == {}
+
+def _run_archive_namespace_probe(tmp_path: Path, function: str) -> dict:
+    probe = (
+        "import json,sys; from pathlib import Path; import test_maintenance; "
+        "run=getattr(test_maintenance,sys.argv[1]); "
+        "print(json.dumps(run(Path(sys.argv[2]))))"
+    )
+    completed = subprocess.run(
+        [
+            *_archive_test_namespace(tmp_path),
+            sys._base_executable,
+            "-B",
+            "-c",
+            probe,
+            function,
+            "/case",
+        ],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.returncode == 0, completed.stderr
+    return json.loads(completed.stdout)
 
 
 def test_archive_share_swap_in_same_namespace_fails_before_claim(
     tmp_path: Path,
 ) -> None:
-    if shutil.which("unshare") is None or shutil.which("mount") is None:
-        pytest.skip("user/mount namespace tools are unavailable")
-    root, source, _worktree_root, _lifecycle, _binding = _canonical_temp_owner_fixture(
-        tmp_path
-    )
-    archive_root = root / ".hive-archive"
-    archive_root.mkdir(mode=0o700)
-    state_root = tmp_path / "same-namespace-state"
-    probe = r"""
-import io
-import json
-import os
-import secrets
-import subprocess
-import sys
-import time
-from pathlib import Path
-from unittest.mock import patch
-from the_hive import server, maintenance, runtime_process
-from the_hive.headless_write_scope import HeadlessWriteScopeStore
-from the_hive.hive.state import HiveStateStore
-from the_hive.resource_cgroup import PreparedAgentScope
-from the_hive.worktree_lifecycle import (
-    G5ScopeBindingEvidence, RuntimeEndEvidence, WorktreeBinding,
-    WorktreeLifecycleStore,
-)
-
-root, source, state_root = map(Path, sys.argv[1:4])
-archive_root = root / ".hive-archive"
-server.repo_root = lambda: root
-server.STATE_ROOT = state_root
-server._maintenance_caller_coverage = lambda: {"complete": True, "protocol": "fixture-only"}
-server._read_native_agent_registry_read_only = lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready")
-server.retained_pin_session_ids = lambda _now: set()
-maintenance._assert_no_open_tree_references = lambda _roots: None
-lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root / "hive"))
-server._worktree_lifecycle_store = lambda **_kwargs: lifecycle
-attestation = HeadlessWriteScopeStore(state_root / "origin").create(
-    "fixture", root, source, base_ref=None
-)
-binding = WorktreeBinding.from_creation_attestation(attestation)
-lifecycle._record_created_worktree(binding, attestation)
-now = int(time.time()) - 31 * 86400
-lease = lifecycle.begin_use(
-    binding, principal_id="principal.fixture", session_id="session.fixture",
-    assignment_id="assignment.fixture", now=now,
-)
-unit = f"the-hive-resource-{secrets.token_hex(16)}.scope"
-group = f"/the-hive.slice/{unit}"
-cgroup_root = source.parent / "fixture-cgroups"
-cgroup_runtime = state_root / "runtime"
-cgroup_runtime.mkdir(parents=True, mode=0o700)
-cgroup = cgroup_root / "the-hive.slice" / unit
-cgroup.mkdir(parents=True)
-(cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="ascii")
-(cgroup / "cgroup.procs").write_text("777\n", encoding="ascii")
-invocation = secrets.token_hex(16)
-def fake_systemctl(_args, *, environment, deadline):
-    del environment, deadline
-    return f"ControlGroup={group}\nInvocationID={invocation}\nLoadState=loaded\n".encode()
-scope = PreparedAgentScope(
-    unit_name=unit, socket_name=f"g5-{secrets.token_hex(8)}",
-    session_name=f"worktree-{secrets.token_hex(5)}", control_group=group,
-    gate_pid=os.getpid(), challenge=secrets.token_hex(32),
-)
-with patch.object(runtime_process, "_CGROUP_ROOT", cgroup_root), patch.object(runtime_process, "_systemctl", fake_systemctl), patch.object(runtime_process, "_runtime_directory", lambda **_kwargs: cgroup_runtime):
-    evidence = G5ScopeBindingEvidence.capture(lease, scope, now=now + 1)
-    lease = lifecycle.bind_g5_runtime(lease, evidence, now=now + 1)
-    (cgroup / "cgroup.events").write_text("populated 0\nfrozen 0\n", encoding="ascii")
-    (cgroup / "cgroup.procs").write_text("", encoding="ascii")
-    lifecycle.end_use(lease, RuntimeEndEvidence.observe(lease, now=now + 2), now=now + 3)
-
-preview = server._worktree_maintenance_plan()
-assert any(item.get("source") == str(source) and item.get("eligible") for item in preview["candidates"]), preview["candidates"]
-server._approve_worktree_maintenance(preview["preview_digest"])
-before = lifecycle.snapshot()
-original_plan = server._worktree_maintenance_plan
-mount_ids = {}
-def plan_then_swap():
-    result = original_plan()
-    if not mount_ids:
-        fd, _info, before_mount = maintenance._open_tree(archive_root)
-        os.close(fd)
-        subprocess.run(["mount", "--bind", str(archive_root), str(archive_root)], check=True)
-        fd, _info, after_mount = maintenance._open_tree(archive_root)
-        os.close(fd)
-        mount_ids.update(before=before_mount, after=after_mount)
-    return result
-server._worktree_maintenance_plan = plan_then_swap
-capture = io.StringIO()
-old_stdout = sys.stdout
-sys.stdout = capture
-try:
-    exit_code = server.main_cli(["worktree-maintenance", "apply", "--repository-id", "codex-master", "--source", str(source)])
-finally:
-    sys.stdout = old_stdout
-result = json.loads(capture.getvalue())
-print(json.dumps({
-    "exit_code": exit_code, "result": result,
-    "claim_count": len(lifecycle.snapshot().maintenance_claims),
-    "unchanged_state": lifecycle.snapshot() == before,
-    "mount_ids": mount_ids,
-    "namespace_inode": os.stat("/proc/self/ns/mnt").st_ino,
-}, sort_keys=True))
-"""
-    completed = subprocess.run(
-        [
-            "unshare",
-            "--user",
-            "--map-root-user",
-            "--mount",
-            sys.executable,
-            "-c",
-            probe,
-            str(root),
-            str(source),
-            str(state_root),
-        ],
-        check=False,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    if completed.returncode and any(
-        marker in completed.stderr.lower()
-        for marker in ("operation not permitted", "permission denied", "unshare failed")
-    ):
-        pytest.skip("user/mount namespace is unavailable")
-    assert completed.returncode == 0, completed.stderr
-    outcome = json.loads(completed.stdout)
+    outcome = _run_archive_namespace_probe(tmp_path, "_exercise_archive_mount_swap")
     assert outcome["exit_code"] == 1
     assert outcome["result"]["error"] == "maintenance_archive_filesystem_mismatch"
-    assert outcome["claim_count"] == 0
     assert outcome["unchanged_state"] is True
     assert outcome["mount_ids"]["before"] != outcome["mount_ids"]["after"]
+    assert outcome["source_retained"] and outcome["archive_empty"]
+
+
+def _read_archive_metadata_from_new_mount_namespace(config: Path) -> dict:
+    from the_hive.hive.repositories import (
+        RegisteredMetadata,
+        RepositoryError,
+        _PinnedMetadata,
+    )
+
+    metadata = RegisteredMetadata.from_payload(
+        json.loads(config.read_bytes())["vault_metadata"]
+    )
+    groups = sorted(set(os.getgroups()))
+    with patch.object(os, "getgroups", return_value=groups):
+        try:
+            with _PinnedMetadata(metadata).open():
+                outcome = "accepted"
+        except RepositoryError as error:
+            outcome = str(error)
+    return {
+        "result": outcome,
+        "namespace_inode": os.stat("/proc/self/ns/mnt").st_ino,
+    }
+
+
+def _exercise_archive_approval_namespace_change(tmp_path: Path) -> dict:
+    with _registered_namespace_archive(tmp_path) as (
+        owner,
+        lifecycle,
+        source,
+        archive_root,
+        _monkeypatch,
+    ):
+        preview = server_module._worktree_maintenance_plan()
+        assert any(
+            row["source"] == str(source) and row["eligible"]
+            for row in preview["candidates"]
+        ), preview["candidates"]
+        approval = server_module._approve_worktree_maintenance(
+            preview["preview_digest"]
+        )
+        before = lifecycle.snapshot()
+        namespace_inode = os.stat("/proc/self/ns/mnt").st_ino
+        probe = (
+            "import json,sys; from pathlib import Path; "
+            "from test_maintenance import _read_archive_metadata_from_new_mount_namespace; "
+            "print(json.dumps(_read_archive_metadata_from_new_mount_namespace(Path(sys.argv[1]))))"
+        )
+        child = subprocess.run(
+            [
+                "unshare",
+                "--mount",
+                "--propagation",
+                "private",
+                sys.executable,
+                "-B",
+                "-c",
+                probe,
+                str(owner.root / "config.json"),
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        assert child.returncode == 0, child.stderr
+        observed = json.loads(child.stdout)
+        return {
+            "observed": observed,
+            "parent_namespace_inode": namespace_inode,
+            "approval_retained": (
+                server_module._read_worktree_maintenance_approval()
+                == approval["approval"]
+            ),
+            "unchanged_state": lifecycle.snapshot() == before,
+            "archive_empty": not any(archive_root.iterdir()),
+        }
+
+
+def test_maintenance_approval_does_not_authorize_another_mount_namespace(
+    tmp_path: Path,
+) -> None:
+    outcome = _run_archive_namespace_probe(
+        tmp_path, "_exercise_archive_approval_namespace_change"
+    )
+    observed = outcome["observed"]
+    assert observed["namespace_inode"] != outcome["parent_namespace_inode"]
+    assert observed["result"] == "metadata_directory_changed"
+    assert outcome["approval_retained"]
+    assert outcome["unchanged_state"] and outcome["archive_empty"]
 
 
 def test_worktree_maintenance_approval_gate_requires_same_contract_and_coverage() -> (
@@ -2013,21 +2067,24 @@ def registered_archive_worktree(registered_archive_producer):
     return candidate, policy, lifecycle
 
 
-@pytest.fixture
-def registered_archive_cli_setup(
+def _configure_archive_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    registered_archive_owner: OwnerFixture,
-    registered_archive_producer,
+    owner: OwnerFixture,
 ):
-    owner = registered_archive_owner
     runtime = tmp_path / "runtime-image"
     runtime.mkdir()
     checkout = Path(server_module.__file__).resolve().parents[2]
     for name in ("codex-hive.json", "codex-agent-classes.json"):
         shutil.copy2(checkout / name, runtime / name)
     maintenance_config = json.loads((runtime / "codex-hive.json").read_bytes())
-    fields = ("repo_id", "remote_identity", "default_branch", "config_digest", "project_container")
+    fields = (
+        "repo_id",
+        "remote_identity",
+        "default_branch",
+        "config_digest",
+        "project_container",
+    )
     maintenance_config["repositories"] = [
         {key: entry[key] for key in fields} for entry in owner.config.repositories
     ]
@@ -2037,18 +2094,25 @@ def registered_archive_cli_setup(
     )
     monkeypatch.setattr(server_module, "repo_root", lambda: runtime)
     monkeypatch.setattr(
-        server_module, "_maintenance_caller_coverage",
+        server_module,
+        "_maintenance_caller_coverage",
         lambda: {"complete": True, "protocol": "fixture-only"},
     )
-    return registered_archive_producer
 
 
 @pytest.fixture
-def registered_archive_cli(
+def registered_archive_cli_setup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     registered_archive_owner: OwnerFixture,
-    registered_archive_cli_setup,
+    registered_archive_producer,
 ):
-    owner = registered_archive_owner
+    _configure_archive_cli(tmp_path, monkeypatch, registered_archive_owner)
+    return registered_archive_producer
+
+
+@contextmanager
+def _registered_archive_runtime(owner: OwnerFixture):
     gate = server_module.ResourceGateRuntime(
         state=owner.runtime.state,
         expected_boot_id=server_module.read_current_resource_boot_id(),
@@ -2059,6 +2123,15 @@ def registered_archive_cli(
         hive_runtime=owner.runtime,
     )
     with server_module._resource_gate_runtime_scope(gate):
+        yield
+
+
+@pytest.fixture
+def registered_archive_cli(
+    registered_archive_owner: OwnerFixture,
+    registered_archive_cli_setup,
+):
+    with _registered_archive_runtime(registered_archive_owner):
         yield registered_archive_cli_setup
 
 
