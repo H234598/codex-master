@@ -4126,16 +4126,13 @@ class ServerHelpersTest(unittest.TestCase):
                 self.assertEqual(events, ["enter", "exit"])
 
     def test_g5_direct_assign_and_applet_start_keep_composer_scope(self) -> None:
-        """Removing either direct product scope must bypass the shared G5 composer."""
-        events: list[str] = []
+        """Each product call opens one G5 runtime and holds it through dispatch."""
+        state_dir = self.enterContext(tempfile.TemporaryDirectory())
+        runtime = resource_runtime_for_test(Path(state_dir), typed_g5=False)
 
-        @contextlib.contextmanager
-        def composer() -> Any:
-            events.append("enter")
-            try:
-                yield
-            finally:
-                events.append("exit")
+        def result_in_runtime(status: str) -> dict[str, str]:
+            self.assertIs(server_module._RESOURCE_GATE_RUNTIME.get(), runtime)
+            return {"status": status}
 
         descriptor = SimpleNamespace(provider=server_module.Provider.OLLAMA_LOCAL)
         with (
@@ -4149,11 +4146,11 @@ class ServerHelpersTest(unittest.TestCase):
             ),
             patch(
                 "the_hive.server._assign_agent_unlocked",
-                return_value={"status": "assigned"},
+                side_effect=lambda *_args, **_kwargs: result_in_runtime("assigned"),
             ),
             patch(
-                "the_hive.server._resource_gate_composer_scope", side_effect=composer
-            ),
+                "the_hive.server._compose_resource_gate_runtime", return_value=runtime
+            ) as compose,
         ):
             result = assign_agent(
                 "o1",
@@ -4164,9 +4161,9 @@ class ServerHelpersTest(unittest.TestCase):
             )
 
         self.assertEqual(result["status"], "assigned")
-        self.assertEqual(events, ["enter", "exit"])
+        compose.assert_called_once_with()
+        self.assertIsNone(server_module._RESOURCE_GATE_RUNTIME.get())
 
-        events.clear()
         row = {
             "agent": "o1",
             "activity_state": "sleeping",
@@ -4207,27 +4204,42 @@ class ServerHelpersTest(unittest.TestCase):
             patch("the_hive.server.read_meta", return_value={}),
             patch(
                 "the_hive.server._start_agent_with_lease_unlocked",
-                return_value={"status": "started"},
+                side_effect=lambda *_args, **_kwargs: result_in_runtime("started"),
             ),
             patch(
-                "the_hive.server._resource_gate_composer_scope", side_effect=composer
-            ),
+                "the_hive.server._compose_resource_gate_runtime", return_value=runtime
+            ) as compose,
         ):
             applet_result = server_module.applet_action("start", "o1", token)
 
         self.assertEqual(applet_result["state"], "running")
-        self.assertEqual(events, ["enter", "exit"])
+        compose.assert_called_once_with()
+        self.assertIsNone(server_module._RESOURCE_GATE_RUNTIME.get())
 
     def test_g5_product_start_reads_facts_then_denies_missing_h2_before_tmux(
         self,
     ) -> None:
+        from lifecycle_owner_fixture import create_owner_fixture
+        from the_hive import fleet_legacy_admission_fence as fence
+
         facts = resource_evidence_v2_for_test(ResourceEvidenceStateV2.READY)
-        with tempfile.TemporaryDirectory() as directory:
+        with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as cleanup:
             root = Path(directory)
+            owner = create_owner_fixture(root / "owner")
+            cleanup.callback(owner.close)
+            state = owner.runtime.state
+            package = root / "broker-package"
+            package.mkdir(mode=0o755)
+            package_identity = (package.stat().st_dev, package.stat().st_ino)
+
+            def verify_fixture_package(fd: int) -> tuple[int, int]:
+                opened = os.fstat(fd)
+                self.assertEqual((opened.st_dev, opened.st_ino), package_identity)
+                return package_identity
+
             runner = root / "codex"
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
             runner.chmod(0o700)
-            state = HiveStateStore(root / "hive")
             config = {
                 "label": "A",
                 "runner": runner,
@@ -4235,11 +4247,14 @@ class ServerHelpersTest(unittest.TestCase):
                 "session": "g5session",
             }
             with (
+                owner.bindings(),
                 patch.dict("the_hive.server.AGENTS", {"a": config}, clear=True),
+                patch.object(fence, "_PACKAGE_ROOT", package),
+                patch.object(fence, "_verify_package_directory", verify_fixture_package),
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=owner.runtime,
                 ),
                 patch(
                     "the_hive.server.read_current_resource_boot_id",
