@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import pwd
 from pathlib import Path
 
 from the_hive.runtime_layout import (
@@ -24,6 +26,7 @@ _MAX_MCP_OUTPUT_BYTES = 256 * 1024
 RUNTIME_STATUS_MCP_TIMEOUT_SECONDS = 30.0
 AUTONOMOUS_RUNTIME_STATUS_MCP_ARGUMENT = "--runtime-status-mcp"
 _REQUIRED_AUTONOMOUS_TOOL = "runtime_status"
+_NATIVE_RUNTIME_ROOT = Path("/var/lib/the-hive-native-runtime")
 
 
 def _probe_payload() -> bytes:
@@ -74,6 +77,31 @@ def _current_release_binding(layout: RuntimeLayout) -> tuple[RuntimeLayout, Path
     ):
         raise RuntimeError("mcp_release_binding_invalid")
     return current_layout, release_root, generation
+
+
+def _probe_layout_and_home(
+    layout: RuntimeLayout, home: Path
+) -> tuple[RuntimeLayout, Path]:
+    generation = layout.root.name
+    view = _NATIVE_RUNTIME_ROOT / generation / "view" / "generations" / generation
+    if layout.root != view:
+        return layout, home
+
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    registrar = current_native_owner().registrar
+    if registrar is None or registrar.hook_manifest != layout.manifest_digest:
+        raise RuntimeError("mcp_release_binding_invalid")
+    try:
+        owner_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        paired = RuntimeLayout.from_current_release(
+            owner_home / ".local" / "lib" / "the-hive-runtime",
+            generation,
+            layout.manifest_digest,
+        )
+    except (KeyError, LayoutError) as exc:
+        raise RuntimeError("mcp_release_binding_invalid") from exc
+    return paired, owner_home
 
 
 def _run_direct_mcp(
@@ -255,9 +283,12 @@ def runtime_status(
             "raw_output": "not_returned",
         }
     try:
+        probe_layout, probe_home = _probe_layout_and_home(
+            active_layout, Path.home() if home is None else home
+        )
         returncode, output = _run_direct_mcp(
-            layout=active_layout,
-            home=Path.home() if home is None else home,
+            layout=probe_layout,
+            home=probe_home,
             bound_runtime_directory=(
                 _PROTECTED_HOME_RUNTIME_DIRECTORY if protected_home_runtime else None
             ),
