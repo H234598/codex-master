@@ -144,17 +144,57 @@ def _boot_unavailable_projects(boot):
     )
 
 
+def _hold_boot_project_observations(stack, boot, repositories, owner_uid):
+    from the_hive.hive.lifecycle_boot_observations import _BootProject, _MissingBootProject
+    from the_hive.hive.lifecycle_owner import _node, encode
+    from the_hive.hive.repositories import RepositoryError, _open_data_directory
+
+    projects = {item["repo_id"]: item for item in repositories}
+    anchored = boot["identity"]["projects"]
+    unavailable = _boot_unavailable_projects(boot)
+    _require(sorted(projects) == [item["repo_id"] for item in anchored], "vault_host_projects_changed")
+    project_pins = []
+    missing_projects = {}
+    for item in anchored:
+        repo_id = item["repo_id"]
+        project = projects[repo_id]
+        container = Path(project["project_container"])
+        common = project["common_git_identity"]
+        _require(common.to_payload() == item["common"], "vault_host_projects_changed")
+        retained = repo_id in unavailable
+        pins = []
+        for path in (container, container / "repo", common.path):
+            try:
+                opened = _open_data_directory(path)
+            except RepositoryError as error:
+                if not retained or str(error) != "storage_root_unavailable":
+                    raise
+                missing_projects[repo_id] = _MissingBootProject.open(stack, path, owner_uid, pins)
+                break
+            stack.callback(opened.close)
+            pins.append(opened)
+        else:
+            _require(
+                not retained
+                and [json.loads(encode(_node(opened.fd))) for opened in pins] == item["roots"]
+                and json.loads(encode(_node(pins[1].fd))) == item["source"],
+                "vault_host_projects_changed",
+            )
+            project_pins.append(_BootProject(tuple(pins)))
+    return project_pins, missing_projects
+
+
 def _open_vault_boot_predecessor(
     stack, record_digest, previous, successor, successor_raw, *, historical_remount=None,
 ):
     from the_hive import server
     from the_hive.hive.config import _validate_protection_current, load_agent_class_catalog_snapshot_bytes
     from the_hive.hive.lifecycle_boot_observations import (
-        _BootProject, _HeldApprovedForeignDenies, _MissingBootProject, _verify_historical_deny_remount_volume,
+        _HeldApprovedForeignDenies, _verify_historical_deny_remount_volume,
     )
     from the_hive.hive.lifecycle_owner import HostLifecycleSource, _node, digest, encode
     from the_hive.hive.principals import PrincipalRegistry
-    from the_hive.hive.repositories import RepositoryError, _PinnedMetadata, _open_data_directory
+    from the_hive.hive.repositories import _PinnedMetadata, _open_data_directory
     from the_hive.hive.runtime import _SourceInput, _expected_principals, _verify_principal_parity
     from the_hive.hive.state import HiveStateStore, _vault_root_path
     from the_hive.worktree_lifecycle import _HOST_RAM_PATH, _STATE_PATH, _ram_host_document
@@ -233,37 +273,9 @@ def _open_vault_boot_predecessor(
     project_pins = []
     missing_projects = {}
     if needs_bridge:
-        projects = {item["repo_id"]: item for item in successor.repositories}
-        anchored = boot["identity"]["projects"]
-        unavailable = _boot_unavailable_projects(boot)
-        _require(sorted(projects) == [item["repo_id"] for item in anchored], "vault_host_projects_changed")
-        for item in anchored:
-            project = projects[item["repo_id"]]
-            container = Path(project["project_container"])
-            common = project["common_git_identity"]
-            _require(common.to_payload() == item["common"], "vault_host_projects_changed")
-            retained = item["repo_id"] in unavailable
-            pins = []
-            for path in (container, container / "repo", common.path):
-                try:
-                    opened = _open_data_directory(path)
-                except RepositoryError as error:
-                    if not retained or str(error) != "storage_root_unavailable":
-                        raise
-                    missing_projects[item["repo_id"]] = _MissingBootProject.open(
-                        stack, path, current_config.vault_metadata.owner_uid, pins,
-                    )
-                    break
-                stack.callback(opened.close)
-                pins.append(opened)
-            else:
-                _require(
-                    not retained
-                    and [json.loads(encode(_node(opened.fd))) for opened in pins] == item["roots"]
-                    and json.loads(encode(_node(pins[1].fd))) == item["source"],
-                    "vault_host_projects_changed",
-                )
-                project_pins.append(_BootProject(tuple(pins)))
+        project_pins, missing_projects = _hold_boot_project_observations(
+            stack, boot, successor.repositories, current_config.vault_metadata.owner_uid,
+        )
 
     def verify():
         _require(
