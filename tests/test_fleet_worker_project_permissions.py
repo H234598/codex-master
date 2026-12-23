@@ -51,6 +51,7 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
         os.setxattr(path, permissions._LABEL, b"old-label\0")
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        original_root_acl = permissions._read_acl(descriptor)
         writable = editable if kind == "directory" else child
         scope, current = writable.stat(), root.stat()
         write_root = writable.relative_to(root)
@@ -108,7 +109,7 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
         else:
             permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
         permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
-        assert permissions._read_acl(descriptor) is None
+        assert permissions._read_acl(descriptor) == original_root_acl
         assert stat.S_IMODE(root.stat().st_mode) == 0o700
         assert stat.S_IMODE(editable.stat().st_mode) == 0o700
         assert os.getxattr(child, permissions._LABEL) == b"old-label\0"
