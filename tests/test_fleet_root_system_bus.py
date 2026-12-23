@@ -176,8 +176,7 @@ def test_worker_start_diagnostic_reports_source_location_without_exception_text(
         exec(compile('raise ValueError("private path")', "/private/source.py", "exec"), namespace)
     system_bus._report_control2_failure(raised.value, include_location=True)
     assert capsys.readouterr().err.splitlines() == [
-        "HIVE_CONTROL2_FAILURE ValueError",
-        "HIVE_CONTROL2_FAILURE_LOCATION the_hive.fleet_v1_admission_mount:1",
+        "HIVE_CONTROL2_FAILURE ValueError location=the_hive.fleet_v1_admission_mount:1",
     ]
 
 
@@ -211,9 +210,10 @@ def test_managed_worker_start_reports_primary_failure(capsys, worker_project):
     if worker_project is None:
         assert reported == []
     else:
-        failure, location = reported
-        assert failure == "HIVE_CONTROL2_FAILURE root_worker_project_start_unverified"
-        assert location.startswith("HIVE_CONTROL2_FAILURE_LOCATION the_hive.fleet_root_system_bus:")
+        failure, = reported
+        assert failure.startswith(
+            "HIVE_CONTROL2_FAILURE root_worker_project_start_unverified location=the_hive.fleet_root_system_bus:"
+        )
 
 
 def test_runner_executor_requires_factory_and_linux_labels_use_bounded_fds(

@@ -5493,18 +5493,18 @@ def _report_control2_failure(error: Exception, *, include_location: bool = False
         if type(detail) is str and detail in _WORKER_PROJECT_DIAGNOSTIC_CODES:
             code = detail
     if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
+        location = None
+        if include_location:
+            frame = error.__traceback__
+            while frame is not None:
+                module = frame.tb_frame.f_globals.get("__name__")
+                if type(module) is str and re.fullmatch(r"the_hive(?:\.[a-z0-9_]{1,48}){1,6}", module):
+                    location = f"{module}:{frame.tb_lineno}"
+                frame = frame.tb_next
+        suffix = f" location={location}" if location else ""
         try:
-            print(f"HIVE_CONTROL2_FAILURE {code}", file=sys.stderr, flush=True)
-            if include_location:
-                frame = error.__traceback__
-                location = None
-                while frame is not None:
-                    module = frame.tb_frame.f_globals.get("__name__")
-                    if type(module) is str and re.fullmatch(r"the_hive(?:\.[a-z0-9_]+){1,6}", module):
-                        location = f"{module}:{frame.tb_lineno}"
-                    frame = frame.tb_next
-                if location is not None:
-                    print(f"HIVE_CONTROL2_FAILURE_LOCATION {location}", file=sys.stderr, flush=True)
+            sys.stderr.write(f"HIVE_CONTROL2_FAILURE {code}{suffix}\n")
+            sys.stderr.flush()
         except OSError:
             pass
 
