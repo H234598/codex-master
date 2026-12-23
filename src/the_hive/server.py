@@ -18650,7 +18650,13 @@ def _begin_tracked_worktree_use(
         if isinstance(runtime, HiveRuntime):
             canonical = source.resolve(strict=True)
             for registered in runtime.repositories._bindings.values():
-                if registered.common_git_identity is None:
+                # Only this source's project can own the protected collection.
+                container = registered.project_container
+                if (
+                    registered.common_git_identity is None
+                    or container is None
+                    or not canonical.is_relative_to(container)
+                ):
                     continue
                 with runtime.repositories.storage_access(
                     registered.repo_id,

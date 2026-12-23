@@ -101,6 +101,24 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                 registry.resolve_storage_path("offline", "repo")
             with pytest.raises(RepositoryError, match="repository_root_unavailable"):
                 registry.scope_digest("offline", "read", ["baseline.txt"])
+            unregistered_source = live / ".hive" / "worktrees" / "unregistered"
+            unregistered_source.mkdir()
+            gate = server_module._resource_gate_inputs(
+                fixture.runtime.state, hive_runtime=fixture.runtime, probe_cgroup=False
+            )
+            caller = {
+                "principal_id": "worker",
+                "session_id": "online-start",
+                "assignment_id": "online-start",
+            }
+            with server_module._resource_gate_runtime_scope(gate):
+                assert server_module._begin_tracked_worktree_use(
+                    live / "repo", **caller
+                ) is None
+                with pytest.raises(
+                    server_module.AgentError, match="worktree_origin_unattested"
+                ):
+                    server_module._begin_tracked_worktree_use(unregistered_source, **caller)
             from the_hive.hive.runtime import _standalone_quality_registry
 
             roots = {"online": live / "repo", "offline": offline / "repo"}
