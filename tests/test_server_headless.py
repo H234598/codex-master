@@ -3565,6 +3565,139 @@ def test_worktree_create_rejects_legacy_unregistered_location(
     assert not (project.repository / ".codex-master-worktrees").exists()
 
 
+def test_worktree_create_rejects_symlink_parent_in_registered_project(
+    tmp_path, monkeypatch, registered_headless_project
+) -> None:
+    project = registered_headless_project
+    alias = tmp_path / "worktree-alias"
+    alias.symlink_to(project.worktrees, target_is_directory=True)
+    git = Mock(side_effect=AssertionError("unexpected Git call"))
+    monkeypatch.setattr(server, "run_command", git)
+
+    with pytest.raises(server.AgentError, match="parent directories must be real directories") as error:
+        server.worktree_create_for_agent("d1", path=str(alias / "agent-d1"), repository_id=project.repo_id)
+
+    git.assert_not_called()
+    assert str(alias) not in str(error.value)
+    assert not (project.worktrees / "agent-d1").exists()
+
+
+def test_worktree_create_rejects_broken_symlink_at_registered_target(
+    monkeypatch, registered_headless_project
+) -> None:
+    project = registered_headless_project
+    target = project.worktrees / "agent-d1"
+    target.symlink_to(project.worktrees / "missing")
+    git = Mock(side_effect=AssertionError("unexpected Git call"))
+    monkeypatch.setattr(server, "run_command", git)
+
+    with pytest.raises(server.AgentError, match="worktree path already exists") as error:
+        server.worktree_create_for_agent("d1", path="agent-d1")
+
+    git.assert_not_called()
+    assert str(target) not in str(error.value)
+    assert target.is_symlink()
+
+
+@pytest.mark.parametrize("base_ref", ("--detach", "main with space", "main\nfixture-value"))
+def test_worktree_create_rejects_unsafe_base_ref_before_git(
+    monkeypatch, registered_headless_project, base_ref
+) -> None:
+    git = Mock(side_effect=AssertionError("unexpected Git call"))
+    monkeypatch.setattr(server, "run_command", git)
+
+    with pytest.raises(server.AgentError, match="base_ref contains unsupported characters") as error:
+        server.worktree_create_for_agent("d1", path="agent-d1", base_ref=base_ref)
+
+    git.assert_not_called()
+    assert base_ref not in str(error.value)
+    assert not (registered_headless_project.worktrees / "agent-d1").exists()
+
+
+@pytest.mark.parametrize(
+    ("target", "message"),
+    [
+        ("--detach", "worktree path basename is not a supported git branch name"),
+        ("../outside/agent-d1", "worktree path must stay inside the registered collection"),
+    ],
+)
+def test_worktree_create_rejects_invalid_relative_target_before_git(
+    monkeypatch, registered_headless_project, target, message
+) -> None:
+    git = Mock(side_effect=AssertionError("unexpected Git call"))
+    monkeypatch.setattr(server, "run_command", git)
+    project = registered_headless_project
+
+    with pytest.raises(server.AgentError, match=message) as error:
+        server.worktree_create_for_agent("d1", path=target)
+
+    git.assert_not_called()
+    assert str(project.repository.parent) not in str(error.value)
+    assert not (project.worktrees / "--detach").exists()
+    assert not (project.worktrees.parent / "outside").exists()
+
+
+@pytest.mark.parametrize("base_ref", (None, "origin/main"))
+def test_worktree_create_uses_held_common_git_for_registered_relative_target(
+    monkeypatch, registered_headless_project, base_ref
+) -> None:
+    project = registered_headless_project
+    relative = ".hive/worktrees/agent-d1"
+    target = project.worktrees / "agent-d1"
+    if base_ref:
+        subprocess.run(
+            ["git", "update-ref", f"refs/remotes/{base_ref}", "HEAD"],
+            cwd=project.repository,
+            check=True,
+        )
+    calls = []
+    actual_run_command = server.run_command
+
+    def observe_git(args, **kwargs):
+        if args[:3] == ["git", "worktree", "add"]:
+            source_fd, = kwargs["pass_fds"]
+            assert kwargs["cwd"] == Path(f"/proc/self/fd/{source_fd}")
+            assert os.path.samestat(os.fstat(source_fd), project.repository.stat())
+            calls.append(args)
+        return actual_run_command(args, **kwargs)
+
+    monkeypatch.setattr(server, "run_command", observe_git)
+    result = server.worktree_create_for_agent("d1", path=relative, base_ref=base_ref)
+
+    expected_args = [str(target), base_ref] if base_ref else ["-b", "agent-d1", str(target)]
+    assert calls == [["git", "worktree", "add", *expected_args]]
+    assert result["status"] == "created"
+    assert result["path"] == relative
+    assert result["path_state"] == "set"
+    assert result["path_kind"] == "project_relative"
+    assert result["base_ref"] == ("not_returned" if base_ref else None)
+    assert result["base_ref_state"] == ("set" if base_ref else "not_set")
+    assert str(target) not in repr(result)
+    if base_ref:
+        assert base_ref not in repr(result)
+
+
+def test_worktree_create_git_failure_does_not_expose_raw_output(
+    monkeypatch, registered_headless_project
+) -> None:
+    project = registered_headless_project
+    target = project.worktrees / "agent-d1"
+    actual_run_command = server.run_command
+
+    def reject_git_add(args, **kwargs):
+        if args[:3] == ["git", "worktree", "add"]:
+            return subprocess.CompletedProcess(args, 128, "", f"fixture output at {target}")
+        return actual_run_command(args, **kwargs)
+
+    monkeypatch.setattr(server, "run_command", reject_git_add)
+    with pytest.raises(server.AgentError, match="git worktree add failed") as error:
+        server.worktree_create_for_agent("d1", path="agent-d1")
+
+    assert "fixture output" not in str(error.value)
+    assert str(target) not in str(error.value)
+    assert not target.exists()
+
+
 def test_worktree_create_registers_public_attestation_without_path_leak(
     registered_headless_project,
 ) -> None:
