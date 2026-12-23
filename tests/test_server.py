@@ -452,6 +452,26 @@ def hive_runtime_for_resource_facts(state: HiveStateStore) -> HiveRuntime:
     )
 
 
+@contextlib.contextmanager
+def legacy_install_directory_for_test(package: Path) -> Any:
+    from the_hive import fleet_legacy_admission_fence as fence
+
+    package.mkdir(mode=0o755)
+    info = package.stat()
+    expected = (info.st_dev, info.st_ino)
+
+    def verify_fixture_package(fd: int) -> tuple[int, int]:
+        opened = os.fstat(fd)
+        assert (opened.st_dev, opened.st_ino) == expected
+        return expected
+
+    with (
+        patch.object(fence, "_PACKAGE_ROOT", package),
+        patch.object(fence, "_verify_package_directory", verify_fixture_package),
+    ):
+        yield
+
+
 def resource_runtime_for_test(
     root: Path, *, typed_g5: bool = True
 ) -> server_module.ResourceGateRuntime:
@@ -1072,8 +1092,9 @@ class HeldScopeControl:
 
 
 class ScopeSystemdRunner:
-    def __init__(self, cgroup_root: Path) -> None:
+    def __init__(self, cgroup_root: Path, *, pane_pid: int = 4242) -> None:
         self.cgroup_root = cgroup_root
+        self.pane_pid = pane_pid
         self.calls: list[tuple[str, ...]] = []
         self.started: list[tuple[str, ...]] = []
         self.stopped: list[str] = []
@@ -1126,7 +1147,8 @@ class ScopeSystemdRunner:
             self.stopped.append(argv[4])
             return self._result(0)
         if argv[0] == "/usr/bin/tmux":
-            return self._result(0, stdout=b"4242\n")
+            pid = self.pane_pid if argv[-1] == "#{pane_pid}" else 4242
+            return self._result(0, stdout=f"{pid}\n".encode("ascii"))
         raise AssertionError(f"unexpected command {argv!r}")
 
     def start_held(
@@ -1148,6 +1170,7 @@ class ScopeSystemdRunner:
         )
         scope_root = self.cgroup_root / "user.slice" / "the-hive.slice" / self.unit_name
         scope_root.mkdir()
+        members = sorted({4241, 4242, 4243, self.pane_pid})
         documents = {
             "cpuset.cpus.effective": b"4-11\n",
             "cpu.max": b"750000 100000\n",
@@ -1155,7 +1178,7 @@ class ScopeSystemdRunner:
             "memory.max": f"{12 * 1024**3}\n".encode(),
             "memory.swap.max": f"{8 * 1024**3}\n".encode(),
             "io.weight": b"default 50\n",
-            "cgroup.procs": b"4241\n4242\n4243\n",
+            "cgroup.procs": "".join(f"{pid}\n" for pid in members).encode("ascii"),
         }
         for name, payload in documents.items():
             (scope_root / name).write_bytes(payload)
@@ -4220,7 +4243,6 @@ class ServerHelpersTest(unittest.TestCase):
         self,
     ) -> None:
         from lifecycle_owner_fixture import create_owner_fixture
-        from the_hive import fleet_legacy_admission_fence as fence
 
         facts = resource_evidence_v2_for_test(ResourceEvidenceStateV2.READY)
         with tempfile.TemporaryDirectory() as directory, contextlib.ExitStack() as cleanup:
@@ -4228,15 +4250,6 @@ class ServerHelpersTest(unittest.TestCase):
             owner = create_owner_fixture(root / "owner")
             cleanup.callback(owner.close)
             state = owner.runtime.state
-            package = root / "broker-package"
-            package.mkdir(mode=0o755)
-            package_identity = (package.stat().st_dev, package.stat().st_ino)
-
-            def verify_fixture_package(fd: int) -> tuple[int, int]:
-                opened = os.fstat(fd)
-                self.assertEqual((opened.st_dev, opened.st_ino), package_identity)
-                return package_identity
-
             runner = root / "codex"
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
             runner.chmod(0o700)
@@ -4248,9 +4261,8 @@ class ServerHelpersTest(unittest.TestCase):
             }
             with (
                 owner.bindings(),
+                legacy_install_directory_for_test(root / "broker-package"),
                 patch.dict("the_hive.server.AGENTS", {"a": config}, clear=True),
-                patch.object(fence, "_PACKAGE_ROOT", package),
-                patch.object(fence, "_verify_package_directory", verify_fixture_package),
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
@@ -5093,6 +5105,8 @@ class ServerHelpersTest(unittest.TestCase):
     def test_g5_replacement_reads_fresh_facts_once_then_confirms_scope_before_warmup(
         self,
     ) -> None:
+        from lifecycle_owner_fixture import create_owner_fixture
+
         facts = resource_evidence_v2_for_test(ResourceEvidenceStateV2.READY)
         process_summary = {
             "process_count": 0,
@@ -5135,13 +5149,19 @@ class ServerHelpersTest(unittest.TestCase):
         previous = server_module._SPAWN_WARMUP_UNTIL_NS
         try:
             server_module._SPAWN_WARMUP_UNTIL_NS = 0
-            with tempfile.TemporaryDirectory() as directory:
+            with contextlib.ExitStack() as cleanup:
+                directory = cleanup.enter_context(tempfile.TemporaryDirectory())
                 root = Path(directory)
+                owner = create_owner_fixture(root / "owner")
+                cleanup.callback(owner.close)
+                cleanup.enter_context(owner.bindings())
+                cleanup.enter_context(legacy_install_directory_for_test(root / "broker-package"))
                 runner = root / "codex"
                 runner.write_text("#!/bin/sh\n", encoding="utf-8")
                 runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
                 HeldScopeControl.instances.clear()
-                scope_runner = ScopeSystemdRunner(root / "cgroup")
+                runner_pid = os.getpid()
+                scope_runner = ScopeSystemdRunner(root / "cgroup", pane_pid=runner_pid)
                 approved, adapter, scope_runner = approved_cgroup_runtime_for_test(
                     root,
                     runner=scope_runner,
@@ -5149,10 +5169,11 @@ class ServerHelpersTest(unittest.TestCase):
                 proc_root = root / "proc"
                 children = proc_root / "4242" / "task" / "4242" / "children"
                 children.parent.mkdir(parents=True)
-                children.write_bytes(b"4243 ")
+                children.write_text(f"{runner_pid} ", encoding="ascii")
+                runner_proc = proc_root / str(runner_pid)
+                runner_proc.mkdir(exist_ok=True)
+                (runner_proc / "exe").symlink_to(runner)
                 state = root / "state"
-                hive_state = HiveStateStore(root / "hive-state")
-
                 provider = Mock(return_value=approved)
 
                 @contextlib.contextmanager
@@ -5162,7 +5183,7 @@ class ServerHelpersTest(unittest.TestCase):
                             patch.object(
                                 server_module,
                                 "build_current_hive_runtime",
-                                return_value=SimpleNamespace(state=hive_state),
+                                return_value=owner.runtime,
                             )
                         )
                         stack.enter_context(
