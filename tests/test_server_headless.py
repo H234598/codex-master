@@ -3698,6 +3698,82 @@ def test_worktree_create_git_failure_does_not_expose_raw_output(
     assert not target.exists()
 
 
+def test_worktree_create_revalidates_held_storage_after_branch_lookup(
+    monkeypatch, registered_headless_project
+) -> None:
+    from the_hive.hive.repositories import RepositoryError, StorageAccess
+
+    project = registered_headless_project
+    target = project.worktrees / "agent-d1"
+    before = project.lifecycle.snapshot()
+    actual_run_command = server.run_command
+    actual_revalidate = StorageAccess.revalidate
+    checked_branch = False
+    attempted_add = []
+
+    def observe_git(args, **kwargs):
+        nonlocal checked_branch
+        if args[:3] == ["git", "worktree", "add"]:
+            attempted_add.append(args)
+        result = actual_run_command(args, **kwargs)
+        if args[:3] == ["git", "show-ref", "--verify"]:
+            checked_branch = True
+        return result
+
+    def report_changed_storage(access):
+        nonlocal checked_branch
+        if checked_branch:
+            checked_branch = False
+            raise RepositoryError("storage_directory_changed")
+        return actual_revalidate(access)
+
+    monkeypatch.setattr(server, "run_command", observe_git)
+    monkeypatch.setattr(StorageAccess, "revalidate", report_changed_storage)
+    with pytest.raises(RepositoryError, match="storage_directory_changed"):
+        server.worktree_create_for_agent("d1", path="agent-d1")
+
+    assert not attempted_add
+    assert not target.exists()
+    assert project.lifecycle.snapshot() == before
+
+
+def test_worktree_create_holds_unverified_target_before_git(
+    tmp_path, monkeypatch, registered_headless_project
+) -> None:
+    project = registered_headless_project
+    target = project.worktrees / "agent-d1"
+    before = project.lifecycle.snapshot()
+    actual_open = server.open_directory_no_follow_matching
+    actual_matches = server.source_identity_matches
+    git = Mock(side_effect=AssertionError("unexpected Git call"))
+
+    def fail_target_open(path, *args, **kwargs):
+        if path == target.name and kwargs.get("dir_fd") is not None:
+            target_stat = target.lstat()
+
+            def matches(current, expected):
+                if os.path.samestat(expected, target_stat):
+                    return False
+                return actual_matches(current, expected)
+
+            fault.setattr(server, "source_identity_matches", matches)
+            raise server.AgentError("worktree path changed unexpectedly")
+        return actual_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(server, "run_command", git)
+    recovery_root = tmp_path / "state"
+    monkeypatch.setattr(server, "STATE_ROOT", recovery_root)
+    with monkeypatch.context() as fault:
+        fault.setattr(server, "open_directory_no_follow_matching", fail_target_open)
+        with pytest.raises(server.AgentError, match="headless_attestation_rollback_incomplete"):
+            server.worktree_create_for_agent("d1", path="agent-d1")
+
+    git.assert_not_called()
+    assert target.is_dir()
+    assert len(list((recovery_root / "headless-write-scope-rollback").iterdir())) == 1
+    assert project.lifecycle.snapshot() == before
+
+
 def test_worktree_create_registers_public_attestation_without_path_leak(
     registered_headless_project,
 ) -> None:

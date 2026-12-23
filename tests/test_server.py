@@ -218,7 +218,6 @@ from the_hive.server import (
     WRITE_AGENT_MODEL_EFFORT,
     write_bounded_raw_log,
     write_meta,
-    worktree_create_for_agent,
     worktree_status,
     codex_home_context,
     codex_client_mcp_config_status,
@@ -236,7 +235,6 @@ from the_hive.server import (
     mcp_tools_list_probe_result,
     master_namespace_status,
     master_release_status,
-    open_directory_no_follow_matching,
     plugin_cache_status,
     plugin_manifest_version,
     watchdog_effective_idle,
@@ -37919,96 +37917,6 @@ google_accounts:
         self.assertNotIn(str(target), str(raised.exception))
         self.assertEqual(target_content, "external\n")
         self.assertTrue(link_is_symlink)
-
-    @patch("the_hive.server._run_bounded_command")
-    def test_worktree_create_pins_parent_before_git_call(
-        self, mock_subprocess_run
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            repo = tmp_path / "repo"
-            checked_parent = repo / "checked-parent"
-            outside = tmp_path / "outside"
-            repo.mkdir()
-            checked_parent.mkdir()
-            outside.mkdir()
-            target = checked_parent / "agent-a"
-            observed: list[Path] = []
-            raced = [False]
-
-            def race_before_git(args, **kwargs):
-                if args[:3] == ["git", "show-ref", "--verify"] and not raced[0]:
-                    checked_parent.rmdir()
-                    checked_parent.symlink_to(outside, target_is_directory=True)
-                    raced[0] = True
-                    return subprocess.CompletedProcess(args, 1, "", "")
-                if args[:3] == ["git", "worktree", "add"]:
-                    observed.append(Path(kwargs["cwd"]).resolve())
-                    (Path(kwargs["cwd"]) / ".git").write_text(
-                        "gitdir: /mock\n", encoding="utf-8"
-                    )
-                return subprocess.CompletedProcess(args, 0, "", "")
-
-            mock_subprocess_run.side_effect = race_before_git
-            scope_store = SimpleNamespace(
-                create=Mock(return_value=SimpleNamespace(attestation_id="test-scope"))
-            )
-
-            with (
-                patch("the_hive.server.repo_root", return_value=repo),
-                patch(
-                    "the_hive.server._headless_write_scope_store",
-                    return_value=scope_store,
-                ),
-            ):
-                result = worktree_create_for_agent("a", path=str(target))
-
-        self.assertEqual(result["status"], "created")
-        self.assertEqual(len(observed), 1)
-        self.assertNotEqual(observed[0].parent, outside)
-        self.assertEqual(
-            mock_subprocess_run.call_args.args[0],
-            ["git", "worktree", "add", "-b", "agent-a", "."],
-        )
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_refuses_target_swap_before_git_call(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            repo = tmp_path / "repo"
-            parent = repo / "parent"
-            outside = tmp_path / "outside"
-            repo.mkdir()
-            parent.mkdir()
-            outside.mkdir()
-            target = parent / "agent-a"
-
-            original_open = open_directory_no_follow_matching
-
-            def race_target_open(path, *args, **kwargs):
-                if kwargs.get("dir_fd") is not None and path == target.name:
-                    target.rmdir()
-                    target.symlink_to(outside, target_is_directory=True)
-                return original_open(path, *args, **kwargs)
-
-            with patch(
-                "the_hive.server.open_directory_no_follow_matching",
-                side_effect=race_target_open,
-            ):
-                with patch("the_hive.server.repo_root", return_value=repo):
-                    with self.assertRaisesRegex(
-                        AgentError, "headless_attestation_rollback_incomplete"
-                    ):
-                        worktree_create_for_agent("a", path=str(target))
-
-            target_is_symlink = target.is_symlink()
-            outside_empty = list(outside.iterdir()) == []
-
-        mock_run_command.assert_not_called()
-        self.assertTrue(target_is_symlink)
-        self.assertTrue(outside_empty)
 
     @patch("the_hive.server.run_command")
     def test_worktree_status_refuses_symlink_path_without_git_call(
