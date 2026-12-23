@@ -10136,8 +10136,9 @@ def _serve_installed_regular_v1(
                     prepare=prepare, launch=launch,
                 )
                 # The project-plan cancellation is only authorized before A3.
-                # Once A3 may have taken effect, retain the projection for recovery.
+                # Retain the projection if the start grant or its effects are uncertain.
                 if outcome["status"] == "started" or outcome["reason"] in {
+                    "dynamic_worker_start_grant_outcome_unknown",
                     "dynamic_worker_a3_outcome_unknown",
                     "dynamic_worker_running_outcome_unknown",
                 }:
