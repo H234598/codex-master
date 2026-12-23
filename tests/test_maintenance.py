@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import subprocess
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
 from dataclasses import replace
 from datetime import datetime, timezone
 import os
@@ -1325,7 +1325,11 @@ def _registered_namespace_archive(tmp_path: Path):
         # overflow GID. The synthetic owner records group membership as a set.
         groups = sorted(set(os.getgroups()))
         monkeypatch.setattr(os, "getgroups", lambda: groups)
-        owner = create_owner_fixture(tmp_path / "mount-owner")
+        state_root = tmp_path / "cli-state"
+        state_root.mkdir(mode=0o700)
+        owner = create_owner_fixture(tmp_path / "mount-owner", open_initial=False)
+        owner.state_root = state_root / "hive"
+        owner.open(first=True)
         stack.callback(owner.close)
         stack.enter_context(owner.bindings())
         lifecycle = owner.store
@@ -1340,7 +1344,7 @@ def _registered_namespace_archive(tmp_path: Path):
         archive_root.mkdir(mode=0o700, exist_ok=True)
 
         _configure_archive_cli(tmp_path, monkeypatch, owner)
-        monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "cli-state")
+        monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
         monkeypatch.setattr(
             server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
         )
@@ -1431,6 +1435,8 @@ def _exercise_archive_mount_swap(tmp_path: Path) -> dict:
 def _archive_test_namespace(tmp_path: Path) -> list[str]:
     bubblewrap = shutil.which("bwrap")
     if bubblewrap is None or shutil.which("mount") is None:
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            pytest.fail("private mount test tools are required in GitHub CI")
         pytest.skip("private mount test tools are unavailable")
     checkout = Path(__file__).resolve().parents[1]
     namespace = [
@@ -1442,6 +1448,9 @@ def _archive_test_namespace(tmp_path: Path) -> list[str]:
         "0",
         "--cap-add",
         "CAP_SYS_ADMIN",
+        # setns also requires CAP_SYS_CHROOT to restore the saved test namespace.
+        "--cap-add",
+        "CAP_SYS_CHROOT",
         "--ro-bind",
         "/usr",
         "/usr",
@@ -1495,7 +1504,10 @@ def _archive_test_namespace(tmp_path: Path) -> list[str]:
         text=True,
     )
     if capability.returncode:
-        if "operation not permitted" in capability.stderr.lower():
+        denied = ("operation not permitted", "permission denied", "unshare failed")
+        if os.environ.get("GITHUB_ACTIONS") != "true" and any(
+            detail in capability.stderr.lower() for detail in denied
+        ):
             pytest.skip("user/mount namespace is unavailable")
         pytest.fail(capability.stderr)
     return namespace
@@ -1520,6 +1532,7 @@ def _run_archive_namespace_probe(tmp_path: Path, function: str) -> dict:
         check=False,
         capture_output=True,
         text=True,
+        timeout=60,
     )
     assert completed.returncode == 0, completed.stderr
     return json.loads(completed.stdout)
@@ -1536,7 +1549,7 @@ def test_archive_share_swap_in_same_namespace_fails_before_claim(
     assert outcome["source_retained"] and outcome["archive_empty"]
 
 
-def _read_archive_metadata_from_new_mount_namespace(config: Path) -> dict:
+def _run_archive_maintenance_after_namespace_change(config: Path) -> dict:
     from the_hive.hive.repositories import (
         RegisteredMetadata,
         RepositoryError,
@@ -1553,19 +1566,35 @@ def _read_archive_metadata_from_new_mount_namespace(config: Path) -> dict:
                 outcome = "accepted"
         except RepositoryError as error:
             outcome = str(error)
+    output = io.StringIO()
+    with (
+        patch.object(
+            server_module,
+            "_claim_worktree_maintenance",
+            wraps=server_module._claim_worktree_maintenance,
+        ) as claim,
+        redirect_stdout(output),
+    ):
+        exit_code = server_module.main_cli(["worktree-maintenance", "run"])
     return {
-        "result": outcome,
+        "metadata_result": outcome,
+        "maintenance_result": json.loads(output.getvalue()),
+        "exit_code": exit_code,
+        "claim_count": claim.call_count,
         "namespace_inode": os.stat("/proc/self/ns/mnt").st_ino,
     }
 
 
 def _exercise_archive_approval_namespace_change(tmp_path: Path) -> dict:
+    # Create the approval namespace under the test process's user namespace so
+    # that it can return there after the check in the second mount namespace.
+    os.unshare(os.CLONE_NEWNS)
     with _registered_namespace_archive(tmp_path) as (
         owner,
         lifecycle,
         source,
         archive_root,
-        _monkeypatch,
+        monkeypatch,
     ):
         preview = server_module._worktree_maintenance_plan()
         assert any(
@@ -1575,31 +1604,19 @@ def _exercise_archive_approval_namespace_change(tmp_path: Path) -> dict:
         approval = server_module._approve_worktree_maintenance(
             preview["preview_digest"]
         )
+        _make_full_maintenance_due(monkeypatch)
         before = lifecycle.snapshot()
         namespace_inode = os.stat("/proc/self/ns/mnt").st_ino
-        probe = (
-            "import json,sys; from pathlib import Path; "
-            "from test_maintenance import _read_archive_metadata_from_new_mount_namespace; "
-            "print(json.dumps(_read_archive_metadata_from_new_mount_namespace(Path(sys.argv[1]))))"
-        )
-        child = subprocess.run(
-            [
-                "unshare",
-                "--mount",
-                "--propagation",
-                "private",
-                sys.executable,
-                "-B",
-                "-c",
-                probe,
-                str(owner.root / "config.json"),
-            ],
-            check=False,
-            capture_output=True,
-            text=True,
-        )
-        assert child.returncode == 0, child.stderr
-        observed = json.loads(child.stdout)
+        # Keep the owner process and thread bound while changing only its
+        # already-private mount namespace. Restore it for the post-run checks.
+        with open("/proc/self/ns/mnt", "rb") as original_namespace:
+            os.unshare(os.CLONE_NEWNS)
+            try:
+                observed = _run_archive_maintenance_after_namespace_change(
+                    owner.root / "config.json"
+                )
+            finally:
+                os.setns(original_namespace.fileno(), os.CLONE_NEWNS)
         return {
             "observed": observed,
             "parent_namespace_inode": namespace_inode,
@@ -1620,7 +1637,14 @@ def test_maintenance_approval_does_not_authorize_another_mount_namespace(
     )
     observed = outcome["observed"]
     assert observed["namespace_inode"] != outcome["parent_namespace_inode"]
-    assert observed["result"] == "metadata_directory_changed"
+    assert observed["metadata_result"] == "metadata_directory_changed"
+    assert observed["exit_code"] == 0
+    assert observed["claim_count"] == 0
+    assert observed["maintenance_result"] == {
+        "operation": "run",
+        "started": False,
+        "reason": "metadata_directory_changed",
+    }
     assert outcome["approval_retained"]
     assert outcome["unchanged_state"] and outcome["archive_empty"]
 
