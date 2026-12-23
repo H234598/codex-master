@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 import hashlib
 import json
+import os
 
 
 class StorageClass(str, Enum):
@@ -74,6 +75,21 @@ class StoragePolicy:
             _byte_count(filesystem_bytes) * self.disk_reserve_percent + 99
         ) // 100
         return max(percentage, self.disk_reserve_min_bytes)
+
+    def disk_headroom_bytes(
+        self, filesystem: os.statvfs_result, *, requested_bytes: int = 0
+    ) -> tuple[int, int]:
+        """Return available data bytes and the headroom above the reserve."""
+        requested = _byte_count(requested_bytes)
+        if (
+            filesystem.f_blocks <= 0
+            or filesystem.f_frsize <= 0
+            or not 0 <= filesystem.f_bavail <= filesystem.f_blocks
+        ):
+            raise ValueError("disk_evidence_invalid")
+        free = filesystem.f_bavail * filesystem.f_frsize
+        reserve = self.disk_reserve_bytes(filesystem.f_blocks * filesystem.f_frsize)
+        return free, free - requested - reserve
 
     def canonical_bytes(self) -> bytes:
         payload = {

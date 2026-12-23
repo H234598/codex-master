@@ -3582,6 +3582,35 @@ def test_worktree_create_registers_public_attestation_without_path_leak(
     assert binding is not None
 
 
+def test_worktree_create_does_not_make_checkout_at_disk_reserve(
+    monkeypatch,
+    registered_headless_project,
+) -> None:
+    project = registered_headless_project
+    target = project.worktrees / "agent-d1"
+    parent = project.worktrees.stat()
+    before = project.lifecycle.snapshot()
+    git_worktrees = project.repository / ".git" / "worktrees"
+    git_admin_before = set(git_worktrees.glob("*"))
+    real_fstatvfs = os.fstatvfs
+    disk_observations = []
+
+    def constrained_space(fd: int):
+        opened = os.fstat(fd)
+        if (opened.st_dev, opened.st_ino) != (parent.st_dev, parent.st_ino):
+            return real_fstatvfs(fd)
+        disk_observations.append(fd)
+        return SimpleNamespace(f_blocks=1000, f_frsize=1024**3, f_bavail=100)
+
+    monkeypatch.setattr(server.os, "fstatvfs", constrained_space)
+    with pytest.raises(server.AgentError, match="^worktree_disk_reserve_unavailable$"):
+        server.worktree_create_for_agent("d1", path=str(target))
+    assert len(disk_observations) == 1
+    assert not target.exists()
+    assert project.lifecycle.snapshot() == before
+    assert set(git_worktrees.glob("*")) == git_admin_before
+
+
 def test_worktree_create_rejects_success_without_git_metadata(
     monkeypatch, registered_headless_project
 ) -> None:

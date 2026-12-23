@@ -2057,6 +2057,79 @@ def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
         lifecycle.assert_claim(claim)
 
 
+def test_archive_tar_entry_budget_covers_small_files_and_pax_attributes(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    for index in range(64):
+        (source / f"small-{index}").write_bytes(b"x")
+    extended = source / ("long-" + "x" * 150)
+    extended.write_bytes(b"x")
+    os.setxattr(extended, "user.hive_test", b"value" * 700)
+
+    entries = _tree_manifest(source)
+    archive = tmp_path / "fixture.tar"
+    fd = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        maintenance_module._tar_create(fd, archive, exclude_git=False)
+    finally:
+        os.close(fd)
+
+    entry_budget = sum(
+        maintenance_module._archive_tar_entry_space(entry) for entry in entries
+    )
+    tar_record_bytes = 20 * 512
+    assert archive.stat().st_size <= entry_budget + tar_record_bytes
+    assert entry_budget > 2 * 1024 * len(entries)
+
+
+def test_archive_restore_estimate_uses_destination_allocation_unit() -> None:
+    entries = [
+        {"kind": "directory", "xattrs": {}},
+        {"kind": "file", "xattrs": {}, "sparse_extents": [[0, 1]]},
+        {"kind": "file", "xattrs": {}, "sparse_extents": [[65535, 2]]},
+    ]
+    estimate = maintenance_module._archive_space_estimate
+    small_unit, large_unit = 4096, 65536
+    assert estimate(entries, allocation_unit=large_unit) - estimate(
+        entries, allocation_unit=small_unit
+    ) == 6 * (large_unit - small_unit)
+
+
+def test_temporary_archive_rechecks_disk_reserve_under_archive_lock(
+    registered_archive_producer,
+) -> None:
+    from the_hive.storage_policy import STORAGE_POLICY
+
+    producer, candidate, policy, lifecycle = registered_archive_producer
+    before = _file_snapshot(producer)
+    filesystem_bytes = 100 * 1024**3
+    reserve = STORAGE_POLICY.disk_reserve_bytes(filesystem_bytes)
+    observations = []
+
+    def statvfs(target):
+        observations.append(target)
+        unit = 65536 if isinstance(target, int) else 4096
+        free = reserve if isinstance(target, int) else filesystem_bytes
+        return SimpleNamespace(
+            f_blocks=filesystem_bytes // unit,
+            f_bavail=free // unit,
+            f_frsize=unit,
+        )
+
+    with patch("the_hive.maintenance.os.statvfs", side_effect=statvfs):
+        with pytest.raises(MaintenanceError, match="archive_space_unavailable"):
+            maintenance_module.archive_temporary_candidate(
+                candidate, policy=policy, lifecycle=lifecycle
+            )
+
+    assert observations[0] == policy.archive_root.parent
+    assert len(observations) == 2 and isinstance(observations[1], int)
+    assert list(policy.archive_root.iterdir()) == []
+    assert _file_snapshot(producer) == before
+
+
 def test_net_reclaim_rejects_shared_extents(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
@@ -3992,8 +4065,8 @@ def test_linked_worktree_archive_restores_after_original_cross_fs_fixture_is_rem
         candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
         assert candidate.eligible
         with patch(
-            "the_hive.maintenance.shutil.disk_usage",
-            return_value=SimpleNamespace(total=1, used=1, free=0),
+            "the_hive.maintenance.os.statvfs",
+            return_value=SimpleNamespace(f_blocks=1, f_frsize=4096, f_bavail=0),
         ):
             with pytest.raises(MaintenanceError, match="archive_space_unavailable"):
                 _archive_candidate(candidate, policy=policy, lifecycle=lifecycle)
