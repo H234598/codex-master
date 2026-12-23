@@ -18650,26 +18650,31 @@ def _begin_tracked_worktree_use(
         if isinstance(runtime, HiveRuntime):
             canonical = source.resolve(strict=True)
             for registered in runtime.repositories._bindings.values():
-                # Only this source's project can own the protected collection.
                 container = registered.project_container
                 if registered.common_git_identity is None or container is None:
                     continue
-                if not canonical.is_relative_to(container):
-                    try:
-                        physical_container = container.resolve(strict=True)
-                    except (FileNotFoundError, NotADirectoryError):
+                worktrees = container / ".hive" / "worktrees"
+                in_worktrees = source.is_relative_to(worktrees)
+                if not in_worktrees and not canonical.is_relative_to(container):
+                    # Check both roots: the project or the collection inside it
+                    # may be aliased. The storage owner validates either match.
+                    for root in (worktrees, container):
+                        try:
+                            resolved = root.resolve(strict=True)
+                        except (FileNotFoundError, NotADirectoryError):
+                            continue
+                        if canonical.is_relative_to(resolved):
+                            in_worktrees = root == worktrees
+                            break
+                    else:
                         continue
-                    if not canonical.is_relative_to(physical_container):
-                        continue
-                # A resolved alias can identify what must be protected. It
-                # does not replace the storage owner's no-symlink validation.
                 with runtime.repositories.storage_access(
                     registered.repo_id,
                     common_git_identity=registered.common_git_identity.key,
                     expected_generation=runtime.repositories.storage_generation,
                 ) as access:
                     collection = access.collection("worktrees").canonical_path
-                    if canonical.is_relative_to(collection):
+                    if in_worktrees or canonical.is_relative_to(collection):
                         raise AgentError("worktree_origin_unattested")
         return None
     lease = lifecycle.begin_use(

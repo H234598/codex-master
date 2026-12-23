@@ -197,6 +197,35 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
         fixture.close()
 
 
+@pytest.mark.parametrize("redirect", [".hive", ".hive/worktrees"])
+def test_worktree_origin_check_keeps_storage_owner_for_collection_alias(
+    worker_project_owner, tmp_path, redirect
+):
+    fixture = worker_project_owner
+    project_container = fixture.runtime.repositories.get(
+        fixture.config.repositories[0]["repo_id"]
+    ).project_container
+    assert project_container is not None
+    collection_parent = project_container / redirect
+    relocated = tmp_path / "relocated"
+    collection_parent.rename(relocated)
+    collection_parent.symlink_to(relocated, target_is_directory=True)
+    worktrees = (project_container / ".hive" / "worktrees").resolve(strict=True)
+    candidate = worktrees / "candidate"
+    candidate.mkdir()
+    gate = server_module._resource_gate_inputs(
+        fixture.runtime.state, hive_runtime=fixture.runtime, probe_cgroup=False
+    )
+    with server_module._resource_gate_runtime_scope(gate):
+        with pytest.raises(RepositoryError, match="storage_path_untrusted"):
+            server_module._begin_tracked_worktree_use(
+                candidate,
+                principal_id="worker",
+                session_id="checked-source",
+                assignment_id="checked-source",
+            )
+
+
 def test_unstarted_headless_abort_releases_only_the_exact_assignment(
     worker_project_owner,
 ):
