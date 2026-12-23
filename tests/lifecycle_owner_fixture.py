@@ -178,7 +178,7 @@ class _TestOrigin(LifecycleOriginLease):
         projects = identity.get("projects")
         if (type(projects) is not list
                 or tuple(project.get("repo_id") for project in projects) != self.project_ids()
-                or not _matches_node(identity.get("root"), self.owner.root / "state")
+                or not _matches_node(identity.get("root"), self.owner.state_root)
                 or not _matches_node(identity.get("witness_root"), self.owner.root / "witness")
                 or proposed_digest != self.owner.empty_digest):
             raise HiveStateError("test_origin_mismatch")
@@ -303,9 +303,15 @@ class _TestFreshness(LifecycleFreshnessLease):
 
 class _TestSource(LifecycleSource):
     def __init__(
-        self, root: Path, projects: dict[str, tuple[Path, CommonGitIdentity]], empty_digest: str
+        self,
+        root: Path,
+        projects: dict[str, tuple[Path, CommonGitIdentity]],
+        empty_digest: str,
+        *,
+        state_root: Path,
     ):
         self.root = root
+        self.state_root = state_root
         self.projects = projects
         self.empty_digest = empty_digest
         self.issuer_path = root / "owner" / "issuer.json"
@@ -356,6 +362,7 @@ class OwnerFixture:
     classes: object
     checkpoint_record: dict
     runtime: object | None = None
+    state_root: Path | None = None
 
     @property
     def store(self) -> WorktreeLifecycleStore:
@@ -382,14 +389,16 @@ class OwnerFixture:
             )
             for row in self.config.repositories
         }
+        state_root = self.state_root or self.root / "state"
         source = _TestSource(
-            self.root, projects, digest(lifecycle_owner.encode(_empty_document()))
+            self.root, projects, digest(lifecycle_owner.encode(_empty_document())),
+            state_root=state_root,
         )
         with self.bindings():
             self.runtime = build_hive_runtime(
                 self.config, self.classes,
                 repository_roots={repo_id: checkout for repo_id, (checkout, _) in projects.items()},
-                state_root=self.root / "state", materialize_principals=first,
+                state_root=state_root, materialize_principals=first,
                 lifecycle_source=source,
             )
             if first:

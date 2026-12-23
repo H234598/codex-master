@@ -8,11 +8,44 @@ permissions:
   contents: read
 
 jobs:
+  archive-mount-namespace:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+
+      - name: Set up test Python
+        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
+        with:
+          python-version: "3.12.14"
+
+      - name: Install mount test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes bubblewrap shellcheck
+          python -m pip install --disable-pip-version-check "pytest>=8.0" "PyYAML>=6.0" "PyJWT[crypto]>=2.9,<3"
+
+      - name: Test archive mounts in private namespaces
+        run: |
+          set -eu
+          pytest_parent="$(mktemp -d "${HOME}/.the-hive-pytest-mount.XXXXXX")"
+          trap 'rm -rf -- "${pytest_parent}"' EXIT
+          PYTHONPATH=src python -m pytest -q -m archive_mount_namespace \
+            --basetemp="${pytest_parent}/basetemp" tests/test_maintenance.py
+
   test:
+    needs: archive-mount-namespace
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     # The full Python suite can take nearly an hour before setup and later checks.
     timeout-minutes: 90
     steps:
+      - name: Require archive mount namespace tests
+        env:
+          ARCHIVE_MOUNT_RESULT: ${{ needs.archive-mount-namespace.result }}
+        run: test "${ARCHIVE_MOUNT_RESULT}" = success
+
       - name: Check out repository
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
@@ -267,7 +300,8 @@ jobs:
           chmod 700 "${pytest_parent}"
           pytest_tmp="${pytest_parent}/basetemp"
           PYTHONPATH="src:${THE_HIVE_TEST_CODEX_USAGE_ROOT}/src:${THE_HIVE_TEST_NATIVE_PYTHON}" \
-            python -m pytest -q --basetemp="${pytest_tmp}" --ignore=tests/test_usage_snapshot.py
+            python -m pytest -q --basetemp="${pytest_tmp}" --ignore=tests/test_usage_snapshot.py \
+            -m 'not archive_mount_namespace'
 
       - name: Check CLI wrapper syntax
         run: |

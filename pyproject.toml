@@ -40,6 +40,9 @@ google-account-manager = "the_hive.google_account_manager_cli:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.pytest.ini_options]
+markers = ["archive_mount_namespace: integration tests requiring real private mount namespaces"]
+
 [tool.setuptools.package-data]
 the_hive = ["markdown/*.md", "markdown/*.json", "markdown/classes/*.md", "rename_contract.v1.json"]
 
