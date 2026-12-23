@@ -18632,6 +18632,37 @@ def _tracked_temporary_producer(
             yield producer, revalidate
 
 
+def _check_unbound_worktree_source(source: Path, runtime: HiveRuntime) -> None:
+    canonical = source.resolve(strict=True)
+    for registered in runtime.repositories._bindings.values():
+        container = registered.project_container
+        if registered.common_git_identity is None or container is None:
+            continue
+        worktrees = container / ".hive" / "worktrees"
+        in_worktrees = source.is_relative_to(worktrees)
+        if not in_worktrees and not canonical.is_relative_to(container):
+            # Check both roots: the project or the collection inside it
+            # may be aliased. The storage owner validates either match.
+            for root in (worktrees, container):
+                try:
+                    resolved = root.resolve(strict=True)
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                if canonical.is_relative_to(resolved):
+                    in_worktrees = root == worktrees
+                    break
+            else:
+                continue
+        with runtime.repositories.storage_access(
+            registered.repo_id,
+            common_git_identity=registered.common_git_identity.key,
+            expected_generation=runtime.repositories.storage_generation,
+        ) as access:
+            collection = access.collection("worktrees").canonical_path
+            if in_worktrees or canonical.is_relative_to(collection):
+                raise AgentError("worktree_origin_unattested")
+
+
 def _begin_tracked_worktree_use(
     source: Path,
     *,
@@ -18648,34 +18679,7 @@ def _begin_tracked_worktree_use(
         gate = _RESOURCE_GATE_RUNTIME.get()
         runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
         if isinstance(runtime, HiveRuntime):
-            canonical = source.resolve(strict=True)
-            for registered in runtime.repositories._bindings.values():
-                container = registered.project_container
-                if registered.common_git_identity is None or container is None:
-                    continue
-                worktrees = container / ".hive" / "worktrees"
-                in_worktrees = source.is_relative_to(worktrees)
-                if not in_worktrees and not canonical.is_relative_to(container):
-                    # Check both roots: the project or the collection inside it
-                    # may be aliased. The storage owner validates either match.
-                    for root in (worktrees, container):
-                        try:
-                            resolved = root.resolve(strict=True)
-                        except (FileNotFoundError, NotADirectoryError):
-                            continue
-                        if canonical.is_relative_to(resolved):
-                            in_worktrees = root == worktrees
-                            break
-                    else:
-                        continue
-                with runtime.repositories.storage_access(
-                    registered.repo_id,
-                    common_git_identity=registered.common_git_identity.key,
-                    expected_generation=runtime.repositories.storage_generation,
-                ) as access:
-                    collection = access.collection("worktrees").canonical_path
-                    if in_worktrees or canonical.is_relative_to(collection):
-                        raise AgentError("worktree_origin_unattested")
+            _check_unbound_worktree_source(source, runtime)
         return None
     lease = lifecycle.begin_use(
         binding,
