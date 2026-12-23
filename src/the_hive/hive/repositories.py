@@ -1928,11 +1928,11 @@ class RepositoryRegistry:
             and self._storage_generation(record_digest) != expected_generation
         ):
             raise RepositoryError("storage_generation_changed")
-        self._metadata_pin.revalidate_held()
         fresh = _PinnedMetadata(
             self._vault_metadata, allow_absent_history=self._allow_unavailable_projects
         ).open()
         fresh.close()
+        self._metadata_pin.revalidate_held()
 
     def _check_common_git(self, binding: RepositoryBinding) -> None:
         self._require_project_storage(binding.repo_id)
