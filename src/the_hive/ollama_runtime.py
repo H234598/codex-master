@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import astuple, dataclass, field
-import fcntl
 import hashlib
 import json
 import os
@@ -19,6 +18,7 @@ import time
 from typing import NoReturn, Protocol
 import weakref
 
+from the_hive.memfd_seals import F_ADD_SEALS, IMMUTABLE_SEALS, read_seals, seal_immutable
 from the_hive.ollama_registry import OllamaInstanceV1, OllamaRegistryV1
 from the_hive.resource_cgroup import (
     OllamaCpuProfile,
@@ -34,7 +34,9 @@ PROBE_TIMEOUT_SECONDS = 2.0
 MAX_TAG_RESPONSE_BYTES = 64 * 1024
 _MAX_CGROUP_BYTES = 4096
 _MAX_EXECUTABLE_BYTES = 512 * 1024 * 1024
-_EXEC_HELPER_SOURCE = r"""
+_EXEC_HELPER_SOURCE = (
+    f"F_ADD_SEALS = {F_ADD_SEALS}\nIMMUTABLE_SEALS = {IMMUTABLE_SEALS}\n"
+    r"""
 import fcntl, hashlib, json, os, stat, sys
 MAX_BYTES = 512 * 1024 * 1024
 PATH_KEYS = {"path", "device", "inode", "mode", "owner_uid", "owner_gid", "link_count", "size", "mtime_ns", "ctime_ns", "sha256", "ancestors"}
@@ -153,7 +155,9 @@ def pin_executable(source, expected):
             fail()
         os.fchmod(pinned, 0o500)
         os.lseek(pinned, 0, os.SEEK_SET)
-        fcntl.fcntl(pinned, fcntl.F_ADD_SEALS, fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE)
+        if sys.platform != "linux":
+            fail()
+        fcntl.fcntl(pinned, F_ADD_SEALS, IMMUTABLE_SEALS)
         return pinned
     except BaseException:
         os.close(pinned)
@@ -184,7 +188,8 @@ try:
     os.execve(pinned_fd, (executable["path"], "serve"), {"OLLAMA_HOST": "127.0.0.1:" + str(port), "OLLAMA_MODELS": "/proc/self/fd/" + str(models_fd)})
 except BaseException:
     os._exit(125)
-""".strip()
+"""
+).strip()
 _UNIT_NAME = re.compile(r"^codex-master-ollama-[a-f0-9]{32}\.scope$")
 _CPU_PROPERTY = re.compile(
     r"^--property=AllowedCPUs=(?:0|[1-9][0-9]*)(?:-(?:[1-9][0-9]*))?"
@@ -209,9 +214,7 @@ _RUNNING_RECORDS: dict[
 ] = {}
 _EXECUTABLE_IDENTITY_CACHE: dict[tuple[int, int, int, int, str], None] = {}
 _EXECUTABLE_IDENTITY_CACHE_MAX = 128
-_REQUIRED_EXECUTABLE_SEALS = (
-    fcntl.F_SEAL_SEAL | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_WRITE
-)
+_REQUIRED_EXECUTABLE_SEALS = IMMUTABLE_SEALS
 
 
 class OllamaRuntimeError(RuntimeError):
@@ -1898,14 +1901,7 @@ def _copy_executable_to_memfd(source_fd: int, *, expected: OllamaPathEvidence) -
             _fail("resource.target_path_changed")
         os.fchmod(pinned_fd, 0o500)
         os.lseek(pinned_fd, 0, os.SEEK_SET)
-        fcntl.fcntl(
-            pinned_fd,
-            fcntl.F_ADD_SEALS,
-            fcntl.F_SEAL_SEAL
-            | fcntl.F_SEAL_SHRINK
-            | fcntl.F_SEAL_GROW
-            | fcntl.F_SEAL_WRITE,
-        )
+        seal_immutable(pinned_fd)
         return pinned_fd
     except BaseException:
         if pinned_fd >= 0:
@@ -2123,7 +2119,7 @@ def _process_executable_matches_evidence(
         target = os.readlink(f"/proc/self/fd/{descriptor}")
         if not target.startswith("/memfd:codex-master-ollama-executable"):
             return False
-        seals = fcntl.fcntl(descriptor, fcntl.F_GET_SEALS)
+        seals = read_seals(descriptor)
         if seals & _REQUIRED_EXECUTABLE_SEALS != _REQUIRED_EXECUTABLE_SEALS:
             return False
         metadata = os.fstat(descriptor)

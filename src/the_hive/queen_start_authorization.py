@@ -3,7 +3,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass, replace
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -18,6 +17,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     _socket_lease,
     require_gateway_socket_peer,
 )
+from the_hive.memfd_seals import IMMUTABLE_SEALS, read_seals, seal_immutable
 from the_hive.native_original import NativeBindingError
 
 
@@ -36,9 +36,7 @@ _WORK_ORDER = b"qwid"
 _WORK_TEAMLEAD = b"qwtl"
 _SELINUX_ENFORCE = Path("/sys/fs/selinux/enforce")
 _GATEWAY_BINDING_LABEL = b"system_u:object_r:the_hive_control_gateway_binding_t:s0"
-_SEALS = (
-    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
-)
+_SEALS = IMMUTABLE_SEALS
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -168,7 +166,7 @@ def seal_queen_start_authorization(
         if _SELINUX_ENFORCE.exists():
             os.setxattr(descriptor, "security.selinux", _GATEWAY_BINDING_LABEL + b"\0")
             _require_gateway_binding_label(descriptor)
-        fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, _SEALS)
+        seal_immutable(descriptor)
         # SELinux checks the transferred file's access mode even after sealing.
         return os.open(f"/proc/self/fd/{descriptor}", os.O_RDONLY | os.O_CLOEXEC)
     finally:
@@ -183,7 +181,7 @@ def read_queen_start_authorization(
         require_gateway_socket_peer(expected_worker)
         if (
             os.get_inheritable(descriptor)
-            or fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) & _SEALS != _SEALS
+            or read_seals(descriptor) & _SEALS != _SEALS
         ):
             raise NativeBindingError("queen_start_authorization_invalid")
         _require_gateway_binding_label(descriptor)
