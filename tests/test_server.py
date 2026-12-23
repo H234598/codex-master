@@ -6014,7 +6014,10 @@ class ServerHelpersTest(unittest.TestCase):
     def test_total_count_joins_tmux_and_native_registries_without_cross_domain_ids(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir)),
+        ):
             state = Path(tmpdir) / "state"
             with (
                 patch("the_hive.server.STATE_ROOT", state),
@@ -49681,7 +49684,10 @@ def test_native_agent_observation_binds_one_capture_and_hides_native_identifier(
 ):
     raw_agent_id = "native-private-agent-019fc541-a1e2-7a63-a4bf-b307fcb78457"
     capture = _native_observation_capture()
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _native_registry_lifecycle_owner(Path(tmpdir)),
+    ):
         root = Path(tmpdir) / "state"
         with (
             patch.object(server_module, "STATE_ROOT", root),
@@ -49827,7 +49833,10 @@ def test_native_agent_observation_fails_closed_for_incomplete_or_stale_evidence(
             },
         ),
     )
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _native_registry_lifecycle_owner(Path(tmpdir)),
+    ):
         root = Path(tmpdir) / "state"
         registry = root / "native-agents.json"
         with (
