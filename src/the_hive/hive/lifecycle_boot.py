@@ -134,13 +134,63 @@ def _observed_vault_config(previous, successor, *, needs_bridge):
     return previous
 
 
+def _boot_unavailable_projects(boot):
+    identity = boot["identity"]
+    boot_id = identity["root"]["mount"]["boot_id"]
+    # A live boot observation pins every project on the current boot. Only
+    # an unavailable project retains its previous authenticated mount.
+    return frozenset(
+        row["repo_id"] for row in identity["projects"] if row["source"]["mount"]["boot_id"] != boot_id
+    )
+
+
+def _hold_boot_project_observations(stack, boot, repositories, owner_uid):
+    from the_hive.hive.lifecycle_boot_observations import _BootProject, _MissingBootProject
+    from the_hive.hive.lifecycle_owner import _node, encode
+    from the_hive.hive.repositories import RepositoryError, _open_data_directory
+
+    projects = {item["repo_id"]: item for item in repositories}
+    anchored = boot["identity"]["projects"]
+    unavailable = _boot_unavailable_projects(boot)
+    _require(sorted(projects) == [item["repo_id"] for item in anchored], "vault_host_projects_changed")
+    project_pins = []
+    missing_projects = {}
+    for item in anchored:
+        repo_id = item["repo_id"]
+        project = projects[repo_id]
+        container = Path(project["project_container"])
+        common = project["common_git_identity"]
+        _require(common.to_payload() == item["common"], "vault_host_projects_changed")
+        retained = repo_id in unavailable
+        pins = []
+        for path in (container, container / "repo", common.path):
+            try:
+                opened = _open_data_directory(path)
+            except RepositoryError as error:
+                if not retained or str(error) != "storage_root_unavailable":
+                    raise
+                missing_projects[repo_id] = _MissingBootProject.open(stack, path, owner_uid, pins)
+                break
+            stack.callback(opened.close)
+            pins.append(opened)
+        else:
+            _require(
+                not retained
+                and [json.loads(encode(_node(opened.fd))) for opened in pins] == item["roots"]
+                and json.loads(encode(_node(pins[1].fd))) == item["source"],
+                "vault_host_projects_changed",
+            )
+            project_pins.append(_BootProject(tuple(pins)))
+    return project_pins, missing_projects
+
+
 def _open_vault_boot_predecessor(
     stack, record_digest, previous, successor, successor_raw, *, historical_remount=None,
 ):
     from the_hive import server
     from the_hive.hive.config import _validate_protection_current, load_agent_class_catalog_snapshot_bytes
     from the_hive.hive.lifecycle_boot_observations import (
-        _BootProject, _HeldApprovedForeignDenies, _verify_historical_deny_remount_volume,
+        _HeldApprovedForeignDenies, _verify_historical_deny_remount_volume,
     )
     from the_hive.hive.lifecycle_owner import HostLifecycleSource, _node, digest, encode
     from the_hive.hive.principals import PrincipalRegistry
@@ -221,26 +271,11 @@ def _open_vault_boot_predecessor(
     committed = row["committed"]
 
     project_pins = []
+    missing_projects = {}
     if needs_bridge:
-        projects = {item["repo_id"]: item for item in successor.repositories}
-        anchored = boot["identity"]["projects"]
-        _require(sorted(projects) == [item["repo_id"] for item in anchored], "vault_host_projects_changed")
-        for item in anchored:
-            project = projects[item["repo_id"]]
-            container = Path(project["project_container"])
-            common = project["common_git_identity"]
-            _require(common.to_payload() == item["common"], "vault_host_projects_changed")
-            pins = []
-            for path in (container, container / "repo", common.path):
-                opened = _open_data_directory(path)
-                stack.callback(opened.close)
-                pins.append(opened)
-            _require(
-                [json.loads(encode(_node(opened.fd))) for opened in pins] == item["roots"]
-                and json.loads(encode(_node(pins[1].fd))) == item["source"],
-                "vault_host_projects_changed",
-            )
-            project_pins.append(_BootProject(tuple(pins)))
+        project_pins, missing_projects = _hold_boot_project_observations(
+            stack, boot, successor.repositories, current_config.vault_metadata.owner_uid,
+        )
 
     def verify():
         _require(
@@ -278,6 +313,8 @@ def _open_vault_boot_predecessor(
         catalog.revalidate()
         for project in project_pins:
             project.revalidate()
+        for project in missing_projects.values():
+            project.revalidate()
         for item in inputs:
             item.revalidate()
         pin.revalidate()
@@ -290,12 +327,17 @@ def _open_vault_boot_predecessor(
 
     def check_current(raw):
         _require(raw == successor_raw, "vault_host_observation_changed")
-        _validate_protection_current(successor, held_metadata=metadata)
+        for project in missing_projects.values():
+            project.revalidate()
+        _validate_protection_current(
+            successor, held_metadata=metadata,
+            **({"unavailable_project_ids": missing_projects.keys()} if missing_projects else {}),
+        )
         if historical_remount is not None:
             _verify_historical_deny_remount_volume(historical_remount)
             metadata.revalidate_held()
 
-    return verify, check_current if remount or approval is not None else None
+    return verify, check_current if remount or approval is not None or missing_projects else None
 
 
 class _BootScope:
@@ -307,6 +349,7 @@ class _BootScope:
         self.old_mount = old_mount
         self.new_mount = new_mount
         self.root_pair = None
+        self.missing_history = {}
         _require(
             old_mount["filesystem"] == new_mount["filesystem"] == "btrfs"
             and self.mount(old_mount, new_mount),
@@ -390,6 +433,17 @@ class _BootScope:
             return old == new
         if old.keys() != new.keys():
             return False
+        if old.keys() == {"path", "directories", "alias", "first_missing_component", "terminal_directory"}:
+            missing = self.missing_history.get(old["path"])
+            if missing is not None:
+                return (
+                    old["path"] == new["path"]
+                    and old["alias"] is None and new["alias"] is None
+                    and new["first_missing_component"] == missing
+                    and new["terminal_directory"] is None
+                    and len(new["directories"]) <= len(old["directories"])
+                    and all(self.historical_ancestor(a, b) for a, b in zip(old["directories"], new["directories"]))
+                )
         if old.keys() == {"path", "identity", "mount"}:
             return old["path"] == new["path"] and self.pinned_node(
                 {"node": old["identity"], "mount": old["mount"]},
@@ -401,6 +455,20 @@ class _BootScope:
             old[key] == new[key] if key == "origin"
             else self.observations(old[key], new[key])
             for key in old
+        )
+
+    def historical_ancestor(self, old, new):
+        if self.observations(old, new):
+            return True
+        mounts = old["mount"], new["mount"]
+        return (
+            old["path"] == new["path"]
+            and Path(old["path"]).is_relative_to("/run")
+            and all(mount["mountpoint"] == "/run" and mount["filesystem"] == "tmpfs"
+                    and mount["source"] == "tmpfs" for mount in mounts)
+            and self.mount(*mounts)
+            and all(old["identity"][key] == new["identity"][key]
+                    for key in ("uid", "gid", "mode", "acl_digest"))
         )
 
     def compare_approved_foreign_denies(
@@ -535,7 +603,7 @@ class _BootScope:
             )
         )
 
-    def identities(self, old, new):
+    def identities(self, old, new, *, unavailable=frozenset()):
         physical = {"root", "witness_root", "witness_lock", "anchor_parent"}
         special = physical | {"projects", "lock"}
         if (
@@ -547,11 +615,13 @@ class _BootScope:
             return False
         before, after = old["projects"], new["projects"]
         return len(before) == len(after) and all(
-            a["repo_id"] == b["repo_id"]
-            and self.node(a["common"], b["common"])
-            and self.pinned_node(a["source"], b["source"])
-            and len(a["roots"]) == len(b["roots"]) == 3
-            and all(self.pinned_node(x, y) for x, y in zip(a["roots"], b["roots"]))
+            a == b if a["repo_id"] in unavailable else (
+                a["repo_id"] == b["repo_id"]
+                and self.node(a["common"], b["common"])
+                and self.pinned_node(a["source"], b["source"])
+                and len(a["roots"]) == len(b["roots"]) == 3
+                and all(self.pinned_node(x, y) for x, y in zip(a["roots"], b["roots"]))
+            )
             for a, b in zip(before, after)
         )
 
@@ -811,6 +881,13 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
         old_identity = transaction["identity"]
         _require(digest(old_identity) == head.project_binding_digest, "binding_changed")
         previous_boot = row.get("boot_binding")
+        if boot_observations is not None and boot_observations.missing_projects:
+            last_identity = (
+                previous_boot["identity"]
+                if previous_boot is not None and previous_boot["witness"] == witness_digest
+                else old_identity
+            )
+            session.retain_unavailable_boot_projects(last_identity)
         proof = {"witness": witness_digest, "identity": session.identity, "request": request_key}
         final_ledger = previous_boot is not None and all(previous_boot[k] == v for k, v in proof.items())
         if final_ledger:
@@ -841,7 +918,7 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
         _require(_vault_filesystem_uuid(host._root) == request.filesystem_uuid, "volume_changed")
 
         if final_ledger:
-            session.check_project_membership(document, boot_binding=proof)
+            session.check_project_membership(document, boot_binding=proof, committed_document=document)
             _ram_host_document(ledger, host)
             _require(
                 row["registration"] == source.config.digest and row["root"] == new_local
@@ -872,6 +949,8 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
             old_device = old_root[0]
             old_mount = old_identity["root"]["mount"]
             scope = _BootScope(old_device, new_host[0], old_mount, session.identity["root"]["mount"])
+            if boot_observations is not None:
+                scope.missing_history = boot_observations.missing_history
             old_config = source.config if reobserving else previous
             observes_exact_mount = any(
                 folder.identity.device == old_device
@@ -899,9 +978,12 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
                 scope.qualify_root_pair(previous, compared, request.filesystem_uuid)
                 _require(observes_exact_mount, "volume_changed")
                 _require(scope.configs(previous, compared), "binding_changed")
-            _require(scope.identities(old_identity, session.identity), "binding_changed")
+            _require(scope.identities(
+                old_identity, session.identity, unavailable=session.unavailable_projects,
+            ), "binding_changed")
             ended_runs = session.check_project_membership(
                 document, previous_projects=old_identity["projects"], boot_binding=previous_boot,
+                committed_document=document,
             )
             if any(ended_runs.values()):
                 proof["ended_runs"] = ended_runs

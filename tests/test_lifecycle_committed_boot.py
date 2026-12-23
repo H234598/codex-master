@@ -612,8 +612,11 @@ def test_next_checkpoint_cannot_use_unanchored_plan(boot, monkeypatch):
     ("reobserve", None), ("reobserve_a_equal", None), ("reobserve_b_equal", None),
     ("reobserve", "no_lease"), ("reobserve", "other_volume"), ("reobserve", "same_boot"),
     ("reobserve", "common_inode"), ("reobserve", "project_inode"),
-    ("reobserve", "principal_change"),
-    ("reobserve", "r9_pending"), ("reobserve", "r9_path"),
+    ("reobserve", "principal_change"), ("reobserve", "project_missing"),
+    ("reobserve", "project_returns"), ("reobserve", "foreign_deny_missing"),
+    ("reobserve", "foreign_deny_present"), ("reobserve", "r9_foreign_deny_missing"),
+    ("reobserve", "r9_pending"), ("reobserve", "r9_path"), ("reobserve", "r9_offline_vault"),
+    ("reobserve", "r9_offline_host"), ("reobserve", "r9_offline_host_pending"),
     ("reobserve", "r9_inode"), ("reobserve", "r9_witness"),
     ("reobserve", "r9_vault_pending"), ("reobserve", "r9_vault_pending_bad_host"),
     ("reobserve", "r9_vault_wrong_registration"), ("reobserve", "r9_vault_same_boot"),
@@ -630,11 +633,25 @@ def test_next_checkpoint_cannot_use_unanchored_plan(boot, monkeypatch):
 def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_path, fault):
     """Keep actual Vault files, flock and CAS; model only mount observations and seed."""
     from contextlib import ExitStack, nullcontext
+    r9_offline = fault in {"r9_offline_vault", "r9_offline_host", "r9_offline_host_pending"}
+    foreign_missing = fault in {"foreign_deny_missing", "r9_foreign_deny_missing", "r9_offline_host_pending"}
+    foreign_deny = foreign_missing or fault == "foreign_deny_present"
 
     registry = tmp_path / "synthetic-vault-registry.json"
     vaults = {f"v{i}": {"path": str(tmp_path / f"vault-{i}")} for i in range(7)}
+    foreign_root = tmp_path / "removable"
+    aliases = {}
+    if foreign_deny:
+        physical = foreign_root / "retained"
+        physical.mkdir(mode=0o700, parents=True)
+        logical = tmp_path / "historical-alias"
+        logical.symlink_to(physical)
+        aliases[logical] = physical
+        vaults["v6"]["path"] = str(logical)
     for row in vaults.values():
-        Path(row["path"]).mkdir(mode=0o700)
+        path = Path(row["path"])
+        if path not in aliases:
+            path.mkdir(mode=0o700)
     documentation = Path(vaults["v0"]["path"]) / "docs"
     documentation.mkdir(mode=0o700)
     registry.write_bytes(encode({"vaults": vaults}))
@@ -665,13 +682,19 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
     monkeypatch.setattr(Path, "lstat", fixture_lstat)
     fixture_groups = sorted(set(os.getgroups()))
     monkeypatch.setattr(os, "getgroups", lambda: fixture_groups)
-    seed = repositories.qualify_registered_metadata(registry, aliases={}, documentation_roots=(documentation,))
+    seed = repositories.qualify_registered_metadata(registry, aliases=aliases, documentation_roots=(documentation,))
     retained = seed.vaults[-1]
     del vaults[retained.registration_id]
     registry.write_bytes(encode({"vaults": vaults}))
     live = repositories.qualify_registered_metadata(registry, aliases={}, documentation_roots=(documentation,))
     boundary, opened = repositories._observe_historical_boundary(retained.physical_root, live.owner_uid)
     repositories._close_historical_descriptors(opened.values())
+    logical_boundary = boundary
+    if foreign_deny:
+        logical_boundary, opened = repositories._observe_historical_boundary(
+            retained.logical_root, live.owner_uid, alias_target=retained.physical_root,
+        )
+        repositories._close_historical_descriptors(opened.values())
     vault_root = boot.witness._root
     monkeypatch.setattr(state, "_vault_root_path", lambda: vault_root)
     mount_c = boot.directory.mount
@@ -700,11 +723,33 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
         history = ()
         if revision != 0:
             origin = config._protection_origin(frames[0]["record"], retained)
+
+            def rebind_history(item):
+                result = rebind(item)
+                if foreign_deny and item.path.is_relative_to(foreign_root):
+                    foreign = replace(mount, mountpoint=foreign_root, filesystem="fuseblk",
+                                      source="/dev/fixture-foreign")
+                    return replace(result, mount=foreign)
+                return result
+
             observed_boundary = replace(
-                boundary, directories=tuple(map(rebind, boundary.directories)),
-                terminal_directory=rebind(boundary.terminal_directory),
+                boundary, directories=tuple(map(rebind_history, boundary.directories)),
+                terminal_directory=rebind_history(boundary.terminal_directory),
             )
-            history = (repositories.HistoricalVaultProtection(origin, observed_boundary, observed_boundary),)
+            if revision == 9 and foreign_missing:
+                observed_boundary = replace(
+                    observed_boundary, first_missing_component=foreign_root, terminal_directory=None,
+                    directories=tuple(pin for pin in observed_boundary.directories
+                                      if not pin.path.is_relative_to(foreign_root)),
+                )
+            logical_observation = observed_boundary
+            if foreign_deny:
+                alias = logical_boundary.alias
+                logical_observation = replace(
+                    logical_boundary, directories=tuple(map(rebind, logical_boundary.directories)),
+                    alias=replace(alias, identity=replace(alias.identity, device=device)),
+                )
+            history = (repositories.HistoricalVaultProtection(origin, logical_observation, observed_boundary),)
         metadata = replace(
             observed,
             directories=tuple(map(rebind, observed.directories)),
@@ -713,8 +758,9 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             historical_protections=history,
             protection_owner=None if revision == 0 else repositories.ProtectionOwnerReference(lineage, revision),
         )
+        common_device = device_a if revision == 9 and r9_offline else device
         common = repositories.CommonGitIdentity(
-            Path(boot.repo["common_git_identity"]["path"]), device, boot.repo["common_git_identity"]["inode"],
+            Path(boot.repo["common_git_identity"]["path"]), common_device, boot.repo["common_git_identity"]["inode"],
         )
         repository = {"repo_id": "project", "project_container": str(tmp_path / "project"),
                       "common_git_identity": common}
@@ -844,12 +890,16 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             ))
             with pytest.raises(state.HiveStateError, match="volume_changed"):
                 lifecycle_boot._BootScope(device_b, device_c, before, after)
-        elif fault not in {None, "principal_change"} and not fault.startswith("r9_"):
+        elif (
+            fault not in {None, "principal_change", "project_missing", "project_returns", "foreign_deny_missing"}
+            and not fault.startswith("r9_")
+        ):
             qualifier = SimpleNamespace() if fault == "no_lease" else checkpoint
             errors = {
                 "no_lease": (state.HiveStateError, "observation_lease_required"),
                 "other_volume": (state.HiveStateError, "observation_volume_changed"),
                 "common_inode": (state.HiveStateError, "observation_project_changed"),
+                "foreign_deny_present": (state.HiveStateError, "observation_historical_scope_closed"),
             }
             if fault == "project_inode":
                 observations = _BootObservations.open(stack, checkpoint, request, accepted, boot.host, boot.local)
@@ -860,6 +910,14 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                     )
             else:
                 error, reason = errors[fault]
+                if fault == "foreign_deny_present":
+                    observe_directory = repositories._observe_metadata_directory
+
+                    def check_ancestors(path, *args, **kwargs):
+                        assert not path.is_relative_to(foreign_root)
+                        return observe_directory(path, *args, **kwargs)
+
+                    monkeypatch.setattr(repositories, "_observe_metadata_directory", check_ancestors)
                 with pytest.raises(error, match=reason):
                     _BootObservations.open(stack, qualifier, request, accepted, boot.host, boot.local)
             assert os.getxattr(boot.host._root.parent, lifecycle_boot._HOST_ANCHOR) == host_anchor
@@ -902,6 +960,8 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             def capture_native(pins, native_stack):
                 if fault == "principal_change":
                     principals.retire("worker", expected_version=1)
+                if fault == "project_returns":
+                    (tmp_path / "offline-project").rename(tmp_path / "project")
                 return (boot.source.native_inputs, boot.source.pin_directory, (1, 1),
                         digest(boot.source.native_certificate), boot.source.native_certificate)
 
@@ -947,6 +1007,18 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                     return boot.source.continue_committed_boot(request)
                 return boot.source.continue_committed_boot(request, approved_foreign=approved)
 
+            if fault in {"project_missing", "project_returns"} or r9_offline:
+                (tmp_path / "project").rename(tmp_path / "offline-project")
+            if foreign_missing:
+                foreign_root.rename(tmp_path / "disconnected")
+            if fault == "project_returns":
+                with pytest.raises(state.HiveStateError, match="observation_project_availability_changed"):
+                    continue_boot()
+                assert os.getxattr(boot.host._root.parent, lifecycle_boot._HOST_ANCHOR) == host_anchor
+                assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
+                assert journal.read_bytes() == journal_bytes
+                return
+
             write = state.HiveStateStore._write_authority_anchor
             with monkeypatch.context() as cut:
                 def stop_after_pending(parent, value, **kwargs):
@@ -984,6 +1056,13 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                     assert row["committed"] == asdict(boot.committed)
                     assert row["committed"]["witness_sequence"] == 9
                 assert receipt["witness"] == boot.request.witness
+                if fault == "project_missing" or r9_offline:
+                    retained_project, = receipt["identity"]["projects"]
+                    previous, = boot.old_config.canonical_payload()["repositories"]
+                    assert retained_project["repo_id"] == previous["repo_id"]
+                    assert retained_project["common"] == previous["common_git_identity"]
+                    assert retained_project["generation"] == "old"
+                    assert not (tmp_path / "project").exists()
                 if attachment is not None:
                     assert row["boot_binding"]["approved_foreign"] == attachment.binding(request)
                 if direct:
@@ -1251,6 +1330,21 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             assert journal.read_bytes() == pending_payload
         else:
             state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, prepared)
+    if fault in {"r9_offline_vault", "r9_foreign_deny_missing"}:
+        with state.HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
+            assert checkpoint.record["revision"] == 9
+            assert checkpoint.record["previous_record_digest"] == record_digest
+        if fault == "r9_offline_vault":
+            assert not (tmp_path / "project").exists()
+        else:
+            assert not foreign_root.exists()
+            history, = r9.vault_metadata.historical_protections
+            assert history.physical_boundary.first_missing_component == foreign_root
+            assert history.physical_boundary.path == foreign_root / "retained"
+            assert history.logical_boundary.alias.link_text == str(history.physical_boundary.path)
+        assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
+        assert all(path.read_bytes() == raw for path, raw in witness_heads.items())
+        return
     if fault == "r9_approved_replay":
         with state.HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
             assert checkpoint.record["revision"] == 9
@@ -1269,7 +1363,10 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
         config: object
         repositories: object
 
-        def hold_lifecycle_project_accesses(self):
+        def hold_lifecycle_project_accesses(self, *, allow_unavailable=False):
+            if r9_offline:
+                assert allow_unavailable
+                return nullcontext({})
             return nullcontext(accesses)
 
     if fault == "r9_witness":
@@ -1281,6 +1378,44 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
     container = tmp_path / "project"
     worktree = container / "repo"
     common = r9.repositories[0]["common_git_identity"]
+    if r9_offline:
+        binding = SimpleNamespace(
+            repo_id="project", common_git_identity=common, project_container=container, local_root=worktree,
+        )
+        registry = SimpleNamespace(
+            _close_requested=False, _root_pins={}, _bindings={"project": binding},
+            _unavailable_bindings={"project": "storage_root_unavailable"},
+            _unavailable_witnessed_roots={}, storage_generation="sha256:" + digest(b"runtime generation"),
+            get={"project": binding}.__getitem__,
+        )
+        runtime = FixtureRuntime(boot.local, r9, registry)
+        monkeypatch.setattr(server, "build_current_hive_runtime", lambda **kwargs: nullcontext(runtime))
+        interrupted_host = fault == "r9_offline_host_pending"
+        if interrupted_host:
+            prepare = boot.source.prepare_protected_registration
+            with monkeypatch.context() as cut:
+                def stop_after_prepare(expected, transition):
+                    prepare(expected, transition)
+                    raise OSError("R9 Host prepare durable")
+
+                cut.setattr(boot.source, "prepare_protected_registration", stop_after_prepare)
+                with pytest.raises(OSError, match="R9 Host prepare durable"):
+                    boot.source.continue_protected_registration()
+        continuation_result = boot.source.continue_protected_registration()
+        assert boot.source.continue_protected_registration() == continuation_result
+        with boot.host.locked():
+            row = boot.host.read_host_authority_locked(_HOST_RAM_PATH)["lifecycle_sources"][boot.source.key]
+            assert row["registration"] == r9.digest and row["pending"] is None
+            assert row["fence"] == (7 if interrupted_host else 6)
+            assert row["committed"]["witness_sequence"] == 11
+        ordinary = owner.LifecycleCoordinator(runtime, boot.source)
+        ordinary.bind_unavailable_projects()
+        monkeypatch.setattr(boot.local, "_lifecycle_coordinator", ordinary, raising=False)
+        with ordinary.enter(WorktreeLifecycleStore(boot.local), read_only=True) as session:
+            assert session.verify_stable()[0] == boot.raw
+            assert session.accesses == {}
+        assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
+        return
     if fault == "r9_inode":
         worktree.rename(container / "old-repo")
         worktree.mkdir()
