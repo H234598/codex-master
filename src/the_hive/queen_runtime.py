@@ -114,30 +114,32 @@ def find_queen_resume_source(
     shared_sessions: Path,
     session_id: str,
 ) -> QueenResumeSource:
-    """Find one Codex transcript by its registered session ID without reading it."""
+    """Find the exact resume in the selected profile, then the personal catalog."""
     try:
         if str(UUID(session_id)) != session_id:
             raise ValueError("noncanonical session ID")
     except (TypeError, ValueError, AttributeError) as exc:
         raise QueenRuntimeError("queen_resume_session_invalid") from exc
 
-    matches = _queen_resume_candidates(profile_home, shared_sessions, session_id)
+    selected_catalog = profile_home / "sessions"
+    matches = _queen_resume_candidates(selected_catalog, shared_sessions, session_id)
+    if not matches and selected_catalog != shared_sessions:
+        matches = _queen_resume_candidates(shared_sessions, None, session_id)
     if len(matches) != 1:
         raise QueenRuntimeError("queen_resume_source_missing_or_ambiguous")
     return matches[0]
 
 
 def _queen_resume_candidates(
-    profile_home: Path,
+    catalog_path: Path,
     shared_sessions: Path | None,
     session_id: str,
 ) -> list[QueenResumeSource]:
-    original = profile_home / "sessions"
     try:
-        if shared_sessions is None and _path_missing(original):
+        if _path_missing(catalog_path):
             return []
-        catalog = original.resolve(strict=True)
-        if catalog not in {original, shared_sessions}:
+        catalog = catalog_path.resolve(strict=True)
+        if catalog not in {catalog_path, shared_sessions}:
             raise QueenRuntimeError("queen_resume_catalog_untrusted")
         info = catalog.stat()
         if (
@@ -770,7 +772,9 @@ class QueenRuntimeHomeManager:
                 profile_id=entry["profile_id"],
                 owner_uid=os.geteuid(),
             )
-            for source in _queen_resume_candidates(home.codex_home, None, session_id):
+            for source in _queen_resume_candidates(
+                home.codex_home / "sessions", None, session_id
+            ):
                 if match is not None:
                     raise QueenRuntimeError("queen_resume_source_missing_or_ambiguous")
                 if home.profile_id != profile_id:
