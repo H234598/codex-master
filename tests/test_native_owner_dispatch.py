@@ -11,6 +11,7 @@ import json
 import os
 import secrets
 import threading
+import tomllib
 import uuid
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
@@ -1020,11 +1021,19 @@ def test_actual_handoff_caller_returns_only_unadopted_original(adopted, error_ty
 
 
 @pytest.mark.parametrize("adopted", [False, True])
-def test_actual_agent_lock_prepares_inputs_before_unchanged_borrow_guard(monkeypatch, adopted, held_worktree):
+def test_actual_agent_lock_prepares_inputs_before_unchanged_borrow_guard(
+    monkeypatch, adopted, held_worktree, tmp_path,
+):
     initial, source, access, registry = loan_fixture()
     coordinator = initial.coordinator
     initial.collect()
     binding, _ = held_worktree(access)
+    graph_config = tmp_path / "operator.toml"
+    graph_config.write_text(
+        '[mcp_servers.codegraph]\ncommand = "/usr/bin/node"\n'
+        'args = ["/opt/graph.js", "serve", "--mcp"]\n',
+        encoding="utf-8",
+    )
     resources = server.ResourceGateRuntime(state=None, expected_boot_id="fixture",
         now_utc=lambda: None, monotonic_ns=lambda: 0, cgroup_profile=None,
         cgroup_adapter=None, hive_runtime=coordinator.runtime)
@@ -1053,9 +1062,16 @@ def test_actual_agent_lock_prepares_inputs_before_unchanged_borrow_guard(monkeyp
                 _ExecutionInputBorrow(coordinator, access)
             with server.agent_lifecycle_lock("fixture"):
                 assert source.borrows == access._execution_refs == 1
-            assert resources.native_start_binding(
+            registered = resources.native_start_binding(
                 "fixture", binding.canonical_source_path
-            ) == binding
+            )
+            assert registered == binding
+            assert server._project_codegraph_stdio(graph_config, None) == ("root_pending", "")
+            graph_state, graph_section = server._project_codegraph_stdio(graph_config, registered)
+            assert graph_state == "configured"
+            graph = tomllib.loads(graph_section)["mcp_servers"]["codegraph"]
+            assert graph["cwd"] == str(binding.canonical_source_path)
+            assert graph["args"][-2:] == ["--path", str(binding.canonical_source_path)]
             with pytest.raises(server.AgentError, match="worktree_repository_mismatch"):
                 resources.native_start_binding("fixture", binding.canonical_source_path / "sub")
             with pytest.raises(server.AgentError, match="project_access_unavailable"):

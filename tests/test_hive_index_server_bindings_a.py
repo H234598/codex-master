@@ -439,7 +439,9 @@ def test_goddess_helpers_parse_env_state_and_binding_status(
             public_bindings=lambda: [],
         )
     )
-    monkeypatch.setattr(server, "build_current_hive_runtime", lambda **_kwargs: runtime)
+    monkeypatch.setattr(
+        server, "build_current_hive_runtime", lambda **_kwargs: contextlib.nullcontext(runtime)
+    )
     monkeypatch.setattr(server, "active_reporter_required", lambda *_a, **_k: True)
     assert server._goddess_binding_status(datetime(2026, 8, 16, tzinfo=UTC)) == (
         True,

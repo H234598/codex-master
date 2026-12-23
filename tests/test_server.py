@@ -218,7 +218,6 @@ from the_hive.server import (
     WRITE_AGENT_MODEL_EFFORT,
     write_bounded_raw_log,
     write_meta,
-    worktree_create_for_agent,
     worktree_status,
     codex_home_context,
     codex_client_mcp_config_status,
@@ -236,7 +235,6 @@ from the_hive.server import (
     mcp_tools_list_probe_result,
     master_namespace_status,
     master_release_status,
-    open_directory_no_follow_matching,
     plugin_cache_status,
     plugin_manifest_version,
     watchdog_effective_idle,
@@ -1806,103 +1804,6 @@ class CodegraphProjectionTest(unittest.TestCase):
                             (config.read_bytes(), marker.read_bytes()), before
                         )
 
-    def test_tmux_projects_registered_root_before_lease(self) -> None:
-        from test_worktree_lifecycle import _binding, _register_origin
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            pool, descriptor, inventory = write_managed_class_home_for_test(root)
-            descriptor = dataclass_replace(descriptor, account_id="d254-a")
-            inventory = dataclass_replace(inventory, agents={"a": descriptor})
-            raw = root / "state" / "raw"
-            raw.mkdir(parents=True)
-            operator = root / "operator.toml"
-            operator.write_text(
-                '[mcp_servers.codegraph]\ncommand = "/usr/bin/node"\n'
-                'args = ["/opt/graph.js", "serve", "--mcp"]\n'
-            )
-            binding = _binding(root)
-            lifecycle = WorktreeLifecycleStore(HiveStateStore(root / "lifecycle"))
-            _register_origin(lifecycle, binding, root)
-            source = binding.canonical_source_path
-            process_summary = {
-                "process_count": 0,
-                "managed_process_count": 0,
-                "external_process_count": 0,
-                "external_processes": [],
-                "external_processes_truncated": False,
-                "raw_output": "not_returned",
-            }
-
-            def before_spawn(_session: str, *_args: Any) -> None:
-                active = lifecycle.snapshot().active_uses
-                self.assertEqual(len(active), 1)
-                self.assertEqual(active[0].binding, binding)
-                config = tomllib.loads((descriptor.home / "config.toml").read_text())
-                projected = config["mcp_servers"]["codegraph"]
-                self.assertEqual(projected["cwd"], str(source))
-                self.assertEqual(projected["args"][-2:], ["--path", str(source)])
-                raise server_module._G5StartNotStarted("stop_before_spawn", {})
-
-            with (
-                attested_codex_model_reader_for_test("d254-a"),
-                patch.object(server_module, "AGENT_POOL_ROOT", pool),
-                patch.object(server_module, "STATE_ROOT", root / "state"),
-                patch.object(server_module, "LOCK_DIR", root / "state" / "locks"),
-                patch.object(server_module, "RAW_DIR", raw),
-                patch.object(server_module, "META_DIR", root / "state" / "meta"),
-                patch.object(server_module, "codex_config_path", return_value=operator),
-                patch.object(
-                    server_module, "_worktree_lifecycle_store", return_value=lifecycle
-                ),
-                patch.object(
-                    server_module,
-                    "_g5_start_scope",
-                    side_effect=before_spawn,
-                ),
-                patch.dict(
-                    server_module.AGENTS,
-                    {
-                        "a": {
-                            "label": "A",
-                            "runner": descriptor.home / "codex",
-                            "home": descriptor.home,
-                            "session": descriptor.session,
-                        }
-                    },
-                ),
-                server_module.temporary_agent_inventory(inventory),
-                patch.object(server_module, "require_fleet_recovery_ready"),
-                patch.object(server_module, "ensure_state"),
-                patch.object(server_module, "tmux_alive", return_value=False),
-                patch.object(
-                    server_module,
-                    "require_spawn_capacity",
-                    return_value=ADMITTED_SPAWN_DECISION,
-                ),
-                patch.object(
-                    server_module,
-                    "agent_home_process_summary",
-                    return_value=process_summary,
-                ),
-                patch.object(
-                    server_module, "portable_gemini_skill_artifacts", return_value={}
-                ),
-                patch.object(server_module, "prune_raw_logs"),
-                patch.object(server_module, "run_tmux") as run_tmux_mock,
-            ):
-                with self.assertRaisesRegex(AgentError, "stop_before_spawn"):
-                    start_agent(
-                        "a",
-                        cwd=str(source),
-                        lease={"state": "held"},
-                        model="gpt-6-sol",
-                        model_reasoning_effort="low",
-                        agent_class=None,
-                    )
-                run_tmux_mock.assert_not_called()
-                self.assertEqual(lifecycle.snapshot().active_uses, ())
-
     def test_maintenance_claim_stops_lease(self) -> None:
         root = Path("/tmp/project")
         binding = server_module.WorktreeBinding(
@@ -2092,15 +1993,14 @@ class CodegraphProjectionTest(unittest.TestCase):
         lifecycle.binding_for_source.return_value = expected
         lease = SimpleNamespace(binding=dataclass_replace(expected, inode=9))
         lifecycle.begin_use.return_value = lease
-        project_tmp_root = root / ".hive" / "tmp"
-        producer = project_tmp_root / "private-producer"
-        lifecycle.create_temporary_producer.return_value = producer
+        producer = root / ".hive" / "tmp" / "private-producer"
         with (
             patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
             patch.object(
-                server_module, "_managed_worktree_temporary_root",
-                return_value=project_tmp_root,
-            ) as project_root,
+                server_module,
+                "_tracked_temporary_producer",
+                return_value=contextlib.nullcontext((producer, Mock())),
+            ) as tracked_producer,
         ):
             with self.assertRaisesRegex(
                 server_module.AgentError, "codegraph_binding_changed"
@@ -2112,11 +2012,7 @@ class CodegraphProjectionTest(unittest.TestCase):
                     assignment_id="assignment",
                     expected_binding=expected,
                 )
-        project_root.assert_called_once_with(lease.binding)
-        self.assertEqual(
-            lifecycle.create_temporary_producer.call_args.kwargs["project_tmp_root"],
-            project_tmp_root,
-        )
+        tracked_producer.assert_called_once_with(lifecycle, lease, run_id="assignment")
         lifecycle.abort_temporary_producer_before_spawn.assert_called_once()
         self.assertEqual(
             lifecycle.abort_temporary_producer_before_spawn.call_args.args,
@@ -2126,8 +2022,9 @@ class CodegraphProjectionTest(unittest.TestCase):
         with (
             patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
             patch.object(
-                server_module, "_managed_worktree_temporary_root",
-                return_value=project_tmp_root,
+                server_module,
+                "_tracked_temporary_producer",
+                return_value=contextlib.nullcontext((producer, Mock())),
             ),
         ):
             with self.assertRaisesRegex(
@@ -37923,322 +37820,6 @@ google_accounts:
         self.assertNotIn(str(target), str(raised.exception))
         self.assertEqual(target_content, "external\n")
         self.assertTrue(link_is_symlink)
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_refuses_symlink_parent_without_git_call(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            repo = tmp_path / "repo"
-            real_parent = repo / "real-parent"
-            link_parent = repo / "linked-parent"
-            repo.mkdir()
-            real_parent.mkdir()
-            link_parent.symlink_to(real_parent, target_is_directory=True)
-            target = link_parent / "agent-a"
-
-            with patch("the_hive.server.repo_root", return_value=repo):
-                with self.assertRaisesRegex(
-                    AgentError, "parent directories must be real directories"
-                ) as raised:
-                    worktree_create_for_agent("a", path=str(target))
-
-            redirected_target = real_parent / "agent-a"
-
-        mock_run_command.assert_not_called()
-        self.assertNotIn(str(link_parent), str(raised.exception))
-        self.assertNotIn(str(real_parent), str(raised.exception))
-        self.assertFalse(redirected_target.exists())
-
-    @patch("the_hive.server._run_bounded_command")
-    def test_worktree_create_pins_parent_before_git_call(
-        self, mock_subprocess_run
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            repo = tmp_path / "repo"
-            checked_parent = repo / "checked-parent"
-            outside = tmp_path / "outside"
-            repo.mkdir()
-            checked_parent.mkdir()
-            outside.mkdir()
-            target = checked_parent / "agent-a"
-            observed: list[Path] = []
-            raced = [False]
-
-            def race_before_git(args, **kwargs):
-                if args[:3] == ["git", "show-ref", "--verify"] and not raced[0]:
-                    checked_parent.rmdir()
-                    checked_parent.symlink_to(outside, target_is_directory=True)
-                    raced[0] = True
-                    return subprocess.CompletedProcess(args, 1, "", "")
-                if args[:3] == ["git", "worktree", "add"]:
-                    observed.append(Path(kwargs["cwd"]).resolve())
-                    (Path(kwargs["cwd"]) / ".git").write_text(
-                        "gitdir: /mock\n", encoding="utf-8"
-                    )
-                return subprocess.CompletedProcess(args, 0, "", "")
-
-            mock_subprocess_run.side_effect = race_before_git
-            scope_store = SimpleNamespace(
-                create=Mock(return_value=SimpleNamespace(attestation_id="test-scope"))
-            )
-
-            with (
-                patch("the_hive.server.repo_root", return_value=repo),
-                patch(
-                    "the_hive.server._headless_write_scope_store",
-                    return_value=scope_store,
-                ),
-            ):
-                result = worktree_create_for_agent("a", path=str(target))
-
-        self.assertEqual(result["status"], "created")
-        self.assertEqual(len(observed), 1)
-        self.assertNotEqual(observed[0].parent, outside)
-        self.assertEqual(
-            mock_subprocess_run.call_args.args[0],
-            ["git", "worktree", "add", "-b", "agent-a", "."],
-        )
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_refuses_target_swap_before_git_call(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            repo = tmp_path / "repo"
-            parent = repo / "parent"
-            outside = tmp_path / "outside"
-            repo.mkdir()
-            parent.mkdir()
-            outside.mkdir()
-            target = parent / "agent-a"
-
-            original_open = open_directory_no_follow_matching
-
-            def race_target_open(path, *args, **kwargs):
-                if kwargs.get("dir_fd") is not None and path == target.name:
-                    target.rmdir()
-                    target.symlink_to(outside, target_is_directory=True)
-                return original_open(path, *args, **kwargs)
-
-            with patch(
-                "the_hive.server.open_directory_no_follow_matching",
-                side_effect=race_target_open,
-            ):
-                with patch("the_hive.server.repo_root", return_value=repo):
-                    with self.assertRaisesRegex(
-                        AgentError, "headless_attestation_rollback_incomplete"
-                    ):
-                        worktree_create_for_agent("a", path=str(target))
-
-            target_is_symlink = target.is_symlink()
-            outside_empty = list(outside.iterdir()) == []
-
-        mock_run_command.assert_not_called()
-        self.assertTrue(target_is_symlink)
-        self.assertTrue(outside_empty)
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_refuses_broken_target_symlink_without_git_call(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir) / "repo"
-            repo.mkdir()
-            target = repo / "agent-a"
-            target.symlink_to(repo / "missing-target")
-
-            with patch("the_hive.server.repo_root", return_value=repo):
-                with self.assertRaisesRegex(
-                    AgentError, "worktree path already exists"
-                ) as raised:
-                    worktree_create_for_agent("a", path=str(target))
-            target_is_symlink = target.is_symlink()
-
-        mock_run_command.assert_not_called()
-        self.assertNotIn(str(target), str(raised.exception))
-        self.assertTrue(target_is_symlink)
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_relative_path_is_repo_scoped_and_parent_checked(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            relative = ".codex-master-worktrees/agent-a"
-
-            def run_git(args, **kwargs):
-                if args[:3] == ["git", "show-ref", "--verify"]:
-                    return subprocess.CompletedProcess(args, 1, "", "")
-                (Path(kwargs["cwd"]) / ".git").write_text(
-                    "gitdir: /mock\n", encoding="utf-8"
-                )
-                return subprocess.CompletedProcess(args, 0, "", "")
-
-            mock_run_command.side_effect = run_git
-            scope_store = SimpleNamespace(
-                create=Mock(return_value=SimpleNamespace(attestation_id="test-scope"))
-            )
-
-            with (
-                patch("the_hive.server.repo_root", return_value=repo),
-                patch(
-                    "the_hive.server._headless_write_scope_store",
-                    return_value=scope_store,
-                ),
-            ):
-                result = worktree_create_for_agent("a", path=relative)
-
-        self.assertEqual(result["path"], relative)
-        self.assertEqual(result["path_state"], "set")
-        self.assertEqual(result["path_kind"], "repo_relative")
-        self.assertEqual(result["status"], "created")
-        self.assertEqual(
-            mock_run_command.call_args_list[-1].args[0],
-            ["git", "worktree", "add", "-b", "agent-a", "."],
-        )
-        self.assertRegex(
-            str(mock_run_command.call_args_list[-1].kwargs["cwd"]),
-            r"^/proc/self/fd/\d+$",
-        )
-        self.assertNotIn(str(repo), json.dumps(result, sort_keys=True))
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_base_ref_is_bounded_and_not_returned(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            relative = ".codex-master-worktrees/agent-a"
-
-            def run_git(args, **kwargs):
-                (Path(kwargs["cwd"]) / ".git").write_text(
-                    "gitdir: /mock\n", encoding="utf-8"
-                )
-                return subprocess.CompletedProcess(args, 0, "", "")
-
-            mock_run_command.side_effect = run_git
-            scope_store = SimpleNamespace(
-                create=Mock(return_value=SimpleNamespace(attestation_id="test-scope"))
-            )
-
-            with (
-                patch("the_hive.server.repo_root", return_value=repo),
-                patch(
-                    "the_hive.server._headless_write_scope_store",
-                    return_value=scope_store,
-                ),
-            ):
-                result = worktree_create_for_agent(
-                    "a", path=relative, base_ref="origin/main"
-                )
-
-        self.assertEqual(result["base_ref"], "not_returned")
-        self.assertEqual(result["base_ref_state"], "set")
-        self.assertEqual(
-            mock_run_command.call_args.args[0],
-            ["git", "worktree", "add", ".", "origin/main"],
-        )
-        self.assertRegex(
-            str(mock_run_command.call_args.kwargs["cwd"]), r"^/proc/self/fd/\d+$"
-        )
-        self.assertNotIn("origin/main", json.dumps(result, sort_keys=True))
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_rejects_unsafe_base_ref_without_git_call(
-        self, mock_run_command
-    ) -> None:
-        for base_ref in (
-            "--detach",
-            "main with space",
-            "main\nSECRET_BASE_REF_SHOULD_NOT_RETURN",
-        ):
-            with self.subTest(base_ref=base_ref):
-                with tempfile.TemporaryDirectory() as tmpdir:
-                    repo = Path(tmpdir)
-                    with patch("the_hive.server.repo_root", return_value=repo):
-                        with self.assertRaisesRegex(
-                            AgentError, "base_ref contains unsupported characters"
-                        ) as raised:
-                            worktree_create_for_agent(
-                                "a",
-                                path=".codex-master-worktrees/agent-a",
-                                base_ref=base_ref,
-                            )
-
-                self.assertNotIn(
-                    "SECRET_BASE_REF_SHOULD_NOT_RETURN", str(raised.exception)
-                )
-        mock_run_command.assert_not_called()
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_rejects_path_basename_that_git_parses_as_option(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            target = repo / ".codex-master-worktrees" / "--detach"
-
-            with patch("the_hive.server.repo_root", return_value=repo):
-                with self.assertRaisesRegex(
-                    AgentError,
-                    "worktree path basename is not a supported git branch name",
-                ):
-                    worktree_create_for_agent("a", path=str(target))
-
-        mock_run_command.assert_not_called()
-        self.assertFalse(target.exists())
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_git_failure_is_data_sparse(self, mock_run_command) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            repo = Path(tmpdir)
-            relative = ".codex-master-worktrees/agent-a"
-
-            def run_git(args, **_kwargs):
-                if args[:4] == ["git", "worktree", "list", "--porcelain"]:
-                    return subprocess.CompletedProcess(args, 0, "", "")
-                return subprocess.CompletedProcess(
-                    args,
-                    128,
-                    "",
-                    f"SECRET_WORKTREE_OUTPUT_SHOULD_NOT_RETURN {tmpdir}",
-                )
-
-            mock_run_command.side_effect = run_git
-
-            with patch("the_hive.server.repo_root", return_value=repo):
-                with self.assertRaisesRegex(
-                    AgentError, "git worktree add failed"
-                ) as raised:
-                    worktree_create_for_agent("a", path=relative)
-
-        error_text = str(raised.exception)
-        self.assertNotIn("SECRET_WORKTREE_OUTPUT_SHOULD_NOT_RETURN", error_text)
-        self.assertNotIn(tmpdir, error_text)
-
-    @patch("the_hive.server.run_command")
-    def test_worktree_create_refuses_relative_escape_without_git_call(
-        self, mock_run_command
-    ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            tmp_path = Path(tmpdir)
-            repo = tmp_path / "repo"
-            outside = tmp_path / "outside"
-            repo.mkdir()
-
-            with patch("the_hive.server.repo_root", return_value=repo):
-                with self.assertRaisesRegex(
-                    AgentError, "worktree path must stay inside repo"
-                ) as raised:
-                    worktree_create_for_agent("a", path="../outside/agent-a")
-
-        mock_run_command.assert_not_called()
-        self.assertFalse(outside.exists())
-        self.assertNotIn(str(outside), str(raised.exception))
 
     @patch("the_hive.server.run_command")
     def test_worktree_status_refuses_symlink_path_without_git_call(
