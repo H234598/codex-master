@@ -860,7 +860,8 @@ def _validate_protection_record_config(
 
 
 def _validate_protection_current(
-    config: HiveConfig, *, held_metadata=None, allow_unavailable_projects: bool = False
+    config: HiveConfig, *, held_metadata=None, allow_unavailable_projects: bool = False,
+    unavailable_project_ids=(),
 ) -> None:
     """Check actual current fences without creating a registry or runtime."""
     from the_hive.hive.repositories import (
@@ -923,7 +924,11 @@ def _validate_protection_current(
                 ) != str(common.path):
                     raise HiveConfigError("storage_common_git_changed")
             except (RepositoryError, HiveConfigError) as error:
-                if not allow_unavailable_projects or str(error) not in _PROJECT_STORAGE_UNAVAILABLE:
+                runtime_unavailable = allow_unavailable_projects and str(error) in _PROJECT_STORAGE_UNAVAILABLE
+                witnessed_unavailable = (
+                    row["repo_id"] in unavailable_project_ids and str(error) == "storage_root_unavailable"
+                )
+                if not runtime_unavailable and not witnessed_unavailable:
                     raise
                 for directory in opened[start:]:
                     directory.close()

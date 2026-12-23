@@ -213,6 +213,31 @@ class _BootProject:
         _require(common == str(self.pins[2].path), "observation_project_changed")
 
 
+@dataclass(frozen=True)
+class _MissingBootProject:
+    boundary: repositories.HistoricalPathBoundary
+    owner_uid: int
+    existing: tuple
+
+    @classmethod
+    def open(cls, stack, path, owner_uid, existing):
+        boundary, descriptors = repositories._observe_historical_boundary(path, owner_uid)
+        stack.callback(repositories._close_historical_descriptors, descriptors.values())
+        _require(boundary.first_missing_component is not None, "observation_project_unavailable")
+        return cls(boundary, owner_uid, tuple(existing))
+
+    def revalidate(self):
+        for pin in self.existing:
+            pin.revalidate()
+        observed, descriptors = repositories._observe_historical_boundary(
+            self.boundary.path, self.owner_uid,
+        )
+        try:
+            _require(observed == self.boundary, "observation_project_availability_changed")
+        finally:
+            repositories._close_historical_descriptors(descriptors.values())
+
+
 def _kernel_mount_generation_matches(mount):
     """Use statmount(MNT_BASIC) without opening the historical mount path."""
     _require(sys.platform == "linux" and os.uname().machine == "x86_64",
@@ -599,12 +624,9 @@ class _BootObservations:
                 except repositories.RepositoryError as error:
                     if str(error) != "storage_root_unavailable":
                         raise
-                    missing, descriptors = repositories._observe_historical_boundary(
-                        path, live.owner_uid,
+                    result.missing_projects[project] = _MissingBootProject.open(
+                        stack, path, live.owner_uid, pins,
                     )
-                    stack.callback(repositories._close_historical_descriptors, descriptors.values())
-                    _require(missing.first_missing_component is not None, "observation_project_unavailable")
-                    result.missing_projects[project] = (missing, tuple(pins))
                     break
                 stack.callback(pin.close)
                 _require(pin.mount == current_mount, "observation_project_volume_changed")
@@ -627,16 +649,8 @@ class _BootObservations:
         self._metadata.revalidate_held()
         for project in self.projects.values():
             project.revalidate()
-        for expected, pins in self.missing_projects.values():
-            for pin in pins:
-                pin.revalidate()
-            observed, descriptors = repositories._observe_historical_boundary(
-                expected.path, self.vault_metadata.owner_uid,
-            )
-            try:
-                _require(observed == expected, "observation_project_availability_changed")
-            finally:
-                repositories._close_historical_descriptors(descriptors.values())
+        for project in self.missing_projects.values():
+            project.revalidate()
 
     def bind_principals(self, read_state, classes, catalog_digest):
         from the_hive.hive.principals import PrincipalRegistry

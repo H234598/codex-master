@@ -134,17 +134,27 @@ def _observed_vault_config(previous, successor, *, needs_bridge):
     return previous
 
 
+def _boot_unavailable_projects(boot):
+    identity = boot["identity"]
+    boot_id = identity["root"]["mount"]["boot_id"]
+    # A live boot observation pins every project on the current boot. Only
+    # an unavailable project retains its previous authenticated mount.
+    return frozenset(
+        row["repo_id"] for row in identity["projects"] if row["source"]["mount"]["boot_id"] != boot_id
+    )
+
+
 def _open_vault_boot_predecessor(
     stack, record_digest, previous, successor, successor_raw, *, historical_remount=None,
 ):
     from the_hive import server
     from the_hive.hive.config import _validate_protection_current, load_agent_class_catalog_snapshot_bytes
     from the_hive.hive.lifecycle_boot_observations import (
-        _BootProject, _HeldApprovedForeignDenies, _verify_historical_deny_remount_volume,
+        _BootProject, _HeldApprovedForeignDenies, _MissingBootProject, _verify_historical_deny_remount_volume,
     )
     from the_hive.hive.lifecycle_owner import HostLifecycleSource, _node, digest, encode
     from the_hive.hive.principals import PrincipalRegistry
-    from the_hive.hive.repositories import _PinnedMetadata, _open_data_directory
+    from the_hive.hive.repositories import RepositoryError, _PinnedMetadata, _open_data_directory
     from the_hive.hive.runtime import _SourceInput, _expected_principals, _verify_principal_parity
     from the_hive.hive.state import HiveStateStore, _vault_root_path
     from the_hive.worktree_lifecycle import _HOST_RAM_PATH, _STATE_PATH, _ram_host_document
@@ -221,26 +231,39 @@ def _open_vault_boot_predecessor(
     committed = row["committed"]
 
     project_pins = []
+    missing_projects = {}
     if needs_bridge:
         projects = {item["repo_id"]: item for item in successor.repositories}
         anchored = boot["identity"]["projects"]
+        unavailable = _boot_unavailable_projects(boot)
         _require(sorted(projects) == [item["repo_id"] for item in anchored], "vault_host_projects_changed")
         for item in anchored:
             project = projects[item["repo_id"]]
             container = Path(project["project_container"])
             common = project["common_git_identity"]
             _require(common.to_payload() == item["common"], "vault_host_projects_changed")
+            retained = item["repo_id"] in unavailable
             pins = []
             for path in (container, container / "repo", common.path):
-                opened = _open_data_directory(path)
+                try:
+                    opened = _open_data_directory(path)
+                except RepositoryError as error:
+                    if not retained or str(error) != "storage_root_unavailable":
+                        raise
+                    missing_projects[item["repo_id"]] = _MissingBootProject.open(
+                        stack, path, current_config.vault_metadata.owner_uid, pins,
+                    )
+                    break
                 stack.callback(opened.close)
                 pins.append(opened)
-            _require(
-                [json.loads(encode(_node(opened.fd))) for opened in pins] == item["roots"]
-                and json.loads(encode(_node(pins[1].fd))) == item["source"],
-                "vault_host_projects_changed",
-            )
-            project_pins.append(_BootProject(tuple(pins)))
+            else:
+                _require(
+                    not retained
+                    and [json.loads(encode(_node(opened.fd))) for opened in pins] == item["roots"]
+                    and json.loads(encode(_node(pins[1].fd))) == item["source"],
+                    "vault_host_projects_changed",
+                )
+                project_pins.append(_BootProject(tuple(pins)))
 
     def verify():
         _require(
@@ -278,6 +301,8 @@ def _open_vault_boot_predecessor(
         catalog.revalidate()
         for project in project_pins:
             project.revalidate()
+        for project in missing_projects.values():
+            project.revalidate()
         for item in inputs:
             item.revalidate()
         pin.revalidate()
@@ -290,12 +315,17 @@ def _open_vault_boot_predecessor(
 
     def check_current(raw):
         _require(raw == successor_raw, "vault_host_observation_changed")
-        _validate_protection_current(successor, held_metadata=metadata)
+        for project in missing_projects.values():
+            project.revalidate()
+        _validate_protection_current(
+            successor, held_metadata=metadata,
+            **({"unavailable_project_ids": missing_projects.keys()} if missing_projects else {}),
+        )
         if historical_remount is not None:
             _verify_historical_deny_remount_volume(historical_remount)
             metadata.revalidate_held()
 
-    return verify, check_current if remount or approval is not None else None
+    return verify, check_current if remount or approval is not None or missing_projects else None
 
 
 class _BootScope:

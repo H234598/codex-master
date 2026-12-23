@@ -614,7 +614,8 @@ def test_next_checkpoint_cannot_use_unanchored_plan(boot, monkeypatch):
     ("reobserve", "common_inode"), ("reobserve", "project_inode"),
     ("reobserve", "principal_change"), ("reobserve", "project_missing"),
     ("reobserve", "project_returns"),
-    ("reobserve", "r9_pending"), ("reobserve", "r9_path"),
+    ("reobserve", "r9_pending"), ("reobserve", "r9_path"), ("reobserve", "r9_offline_vault"),
+    ("reobserve", "r9_offline_host"), ("reobserve", "r9_offline_host_pending"),
     ("reobserve", "r9_inode"), ("reobserve", "r9_witness"),
     ("reobserve", "r9_vault_pending"), ("reobserve", "r9_vault_pending_bad_host"),
     ("reobserve", "r9_vault_wrong_registration"), ("reobserve", "r9_vault_same_boot"),
@@ -631,6 +632,7 @@ def test_next_checkpoint_cannot_use_unanchored_plan(boot, monkeypatch):
 def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_path, fault):
     """Keep actual Vault files, flock and CAS; model only mount observations and seed."""
     from contextlib import ExitStack, nullcontext
+    r9_offline = fault in {"r9_offline_vault", "r9_offline_host", "r9_offline_host_pending"}
 
     registry = tmp_path / "synthetic-vault-registry.json"
     vaults = {f"v{i}": {"path": str(tmp_path / f"vault-{i}")} for i in range(7)}
@@ -714,8 +716,9 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             historical_protections=history,
             protection_owner=None if revision == 0 else repositories.ProtectionOwnerReference(lineage, revision),
         )
+        common_device = device_a if revision == 9 and r9_offline else device
         common = repositories.CommonGitIdentity(
-            Path(boot.repo["common_git_identity"]["path"]), device, boot.repo["common_git_identity"]["inode"],
+            Path(boot.repo["common_git_identity"]["path"]), common_device, boot.repo["common_git_identity"]["inode"],
         )
         repository = {"repo_id": "project", "project_container": str(tmp_path / "project"),
                       "common_git_identity": common}
@@ -953,7 +956,7 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                     return boot.source.continue_committed_boot(request)
                 return boot.source.continue_committed_boot(request, approved_foreign=approved)
 
-            if fault in {"project_missing", "project_returns"}:
+            if fault in {"project_missing", "project_returns"} or r9_offline:
                 (tmp_path / "project").rename(tmp_path / "offline-project")
             if fault == "project_returns":
                 with pytest.raises(state.HiveStateError, match="observation_project_availability_changed"):
@@ -1000,12 +1003,12 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                     assert row["committed"] == asdict(boot.committed)
                     assert row["committed"]["witness_sequence"] == 9
                 assert receipt["witness"] == boot.request.witness
-                if fault == "project_missing":
-                    retained, = receipt["identity"]["projects"]
+                if fault == "project_missing" or r9_offline:
+                    retained_project, = receipt["identity"]["projects"]
                     previous, = boot.old_config.canonical_payload()["repositories"]
-                    assert retained["repo_id"] == previous["repo_id"]
-                    assert retained["common"] == previous["common_git_identity"]
-                    assert retained["generation"] == "old"
+                    assert retained_project["repo_id"] == previous["repo_id"]
+                    assert retained_project["common"] == previous["common_git_identity"]
+                    assert retained_project["generation"] == "old"
                     assert not (tmp_path / "project").exists()
                 if attachment is not None:
                     assert row["boot_binding"]["approved_foreign"] == attachment.binding(request)
@@ -1274,6 +1277,14 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             assert journal.read_bytes() == pending_payload
         else:
             state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, prepared)
+    if fault == "r9_offline_vault":
+        with state.HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
+            assert checkpoint.record["revision"] == 9
+            assert checkpoint.record["previous_record_digest"] == record_digest
+        assert not (tmp_path / "project").exists()
+        assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
+        assert all(path.read_bytes() == raw for path, raw in witness_heads.items())
+        return
     if fault == "r9_approved_replay":
         with state.HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
             assert checkpoint.record["revision"] == 9
@@ -1292,7 +1303,10 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
         config: object
         repositories: object
 
-        def hold_lifecycle_project_accesses(self):
+        def hold_lifecycle_project_accesses(self, *, allow_unavailable=False):
+            if r9_offline:
+                assert allow_unavailable
+                return nullcontext({})
             return nullcontext(accesses)
 
     if fault == "r9_witness":
@@ -1304,6 +1318,44 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
     container = tmp_path / "project"
     worktree = container / "repo"
     common = r9.repositories[0]["common_git_identity"]
+    if r9_offline:
+        binding = SimpleNamespace(
+            repo_id="project", common_git_identity=common, project_container=container, local_root=worktree,
+        )
+        registry = SimpleNamespace(
+            _close_requested=False, _root_pins={}, _bindings={"project": binding},
+            _unavailable_bindings={"project": "storage_root_unavailable"},
+            _unavailable_witnessed_roots={}, storage_generation="sha256:" + digest(b"runtime generation"),
+            get={"project": binding}.__getitem__,
+        )
+        runtime = FixtureRuntime(boot.local, r9, registry)
+        monkeypatch.setattr(server, "build_current_hive_runtime", lambda **kwargs: nullcontext(runtime))
+        interrupted_host = fault == "r9_offline_host_pending"
+        if interrupted_host:
+            prepare = boot.source.prepare_protected_registration
+            with monkeypatch.context() as cut:
+                def stop_after_prepare(expected, transition):
+                    prepare(expected, transition)
+                    raise OSError("R9 Host prepare durable")
+
+                cut.setattr(boot.source, "prepare_protected_registration", stop_after_prepare)
+                with pytest.raises(OSError, match="R9 Host prepare durable"):
+                    boot.source.continue_protected_registration()
+        continuation_result = boot.source.continue_protected_registration()
+        assert boot.source.continue_protected_registration() == continuation_result
+        with boot.host.locked():
+            row = boot.host.read_host_authority_locked(_HOST_RAM_PATH)["lifecycle_sources"][boot.source.key]
+            assert row["registration"] == r9.digest and row["pending"] is None
+            assert row["fence"] == (7 if interrupted_host else 6)
+            assert row["committed"]["witness_sequence"] == 11
+        ordinary = owner.LifecycleCoordinator(runtime, boot.source)
+        ordinary.bind_unavailable_projects()
+        monkeypatch.setattr(boot.local, "_lifecycle_coordinator", ordinary, raising=False)
+        with ordinary.enter(WorktreeLifecycleStore(boot.local), read_only=True) as session:
+            assert session.verify_stable()[0] == boot.raw
+            assert session.accesses == {}
+        assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
+        return
     if fault == "r9_inode":
         worktree.rename(container / "old-repo")
         worktree.mkdir()
