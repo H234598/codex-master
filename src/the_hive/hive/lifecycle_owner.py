@@ -2036,12 +2036,15 @@ class LifecycleCoordinator:
         return rows
 
     @contextmanager
-    def hold_inputs(self, *, previous=None):
+    def hold_inputs(self, *, previous=None, allow_unavailable=True):
+        allow_unavailable = allow_unavailable and previous is None
         current = self._prefix.get()
         if current is not None:
             pid, prior, fresh, origin, project_sets = current
             if pid != os.getpid() or (previous is not None and prior is not previous):
                 raise HiveStateError("lifecycle_input_order_violation")
+            if not allow_unavailable and project_ids(origin) != tuple(sorted(project_sets[id(self.runtime)])):
+                raise HiveStateError("lifecycle_project_coverage_missing")
             revalidate_sources(fresh, origin)
             yield fresh, origin, project_sets
             return
@@ -2065,10 +2068,12 @@ class LifecycleCoordinator:
             project_sets = {}
             for runtime in runtimes:
                 project_sets[id(runtime)] = stack.enter_context(
-                    runtime.hold_lifecycle_project_accesses(allow_unavailable=previous is None)
+                    runtime.hold_lifecycle_project_accesses(allow_unavailable=True)
+                    if allow_unavailable else runtime.hold_lifecycle_project_accesses()
                 )
-            registry = self.runtime.repositories
-            covered = set(project_sets[id(self.runtime)]) | registry._unavailable_bindings.keys()
+            covered = set(project_sets[id(self.runtime)])
+            if allow_unavailable:
+                covered.update(self.runtime.repositories._unavailable_bindings)
             if project_ids(origin) != tuple(sorted(covered)):
                 raise HiveStateError("lifecycle_project_coverage_missing")
             token = self._prefix.set((os.getpid(), previous, fresh, origin, project_sets))
@@ -2121,10 +2126,11 @@ class LifecycleCoordinator:
             yield current
             return
         with ExitStack() as stack:
-            fresh, origin, project_sets = stack.enter_context(self.hold_inputs(previous=previous))
+            fresh, origin, project_sets = stack.enter_context(self.hold_inputs(
+                previous=previous, allow_unavailable=not (initial or rebind or recovery),
+            ))
             accesses = project_sets[id(self.runtime)]
-            if self.runtime.repositories._unavailable_bindings and (initial or rebind or recovery or previous is not None):
-                raise HiveStateError("lifecycle_project_coverage_missing")
+            unavailable = frozenset(project_ids(origin)) - accesses.keys()
             if host is not None:
                 stack.enter_context(host.locked())
             witness_root, _lock = stack.enter_context(
@@ -2138,7 +2144,8 @@ class LifecycleCoordinator:
                 else store._state.locked()
             )
             session = _Session(
-                self, store, fresh, origin, accesses, host, witness_root, _lock
+                self, store, fresh, origin, accesses, host, witness_root, _lock,
+                unavailable_projects=unavailable,
             )
             session.read_only = read_only
             if previous is not None:
@@ -2193,6 +2200,7 @@ class _Session:
         *,
         boot_lineage=None,
         boot_observations=None,
+        unavailable_projects=frozenset(),
     ):
         self.coordinator = coordinator
         self.store = store
@@ -2208,7 +2216,7 @@ class _Session:
         self.previous_identity = None
         self.protected_legacy = None
         self._locations = {}
-        self.unavailable_projects = frozenset(coordinator.runtime.repositories._unavailable_bindings)
+        self.unavailable_projects = unavailable_projects
         self.unavailable_project_rows = (
             coordinator.witnessed_unavailable_rows(origin, self.records()) if self.unavailable_projects else []
         )

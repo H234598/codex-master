@@ -515,7 +515,8 @@ def test_runtime_image_evidence_rejects_stale_checkpoint_storage(
         ),
     )
 
-    def reject_stale(_config):
+    def reject_stale(_config, *, allow_unavailable_projects):
+        assert allow_unavailable_projects is True
         raise RepositoryError("metadata_directory_changed")
 
     monkeypatch.setattr(runtime_module, "_open_runtime_protection", reject_stale)
