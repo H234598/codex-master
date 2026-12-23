@@ -2006,9 +2006,10 @@ class LifecycleCoordinator:
             revalidate_sources(fresh, origin)
 
     def witnessed_unavailable_rows(self, origin, records):
-        if not records or records[-1][0].phase != "committed":
+        confirmed = next((record for record in reversed(records) if record[0].phase == "committed"), None)
+        if confirmed is None:
             raise HiveStateError("lifecycle_project_coverage_missing")
-        head, witness_digest = records[-1]
+        head, witness_digest = confirmed
         raw = self.witness._lifecycle_witness_read_evidence(
             kind="transaction", transaction_id=head.transaction_id, expected_digest=head.transition_digest,
         )
@@ -2099,6 +2100,7 @@ class LifecycleCoordinator:
         *,
         host=None,
         recovery=False,
+        recover_update=False,
         initial=False,
         previous=None,
         rebind=False,
@@ -2108,6 +2110,8 @@ class LifecycleCoordinator:
             host is not None or recovery or initial or previous is not None or rebind
         ):
             raise HiveStateError("lifecycle_read_transition_forbidden")
+        if recover_update and not recovery:
+            raise HiveStateError("lifecycle_transition_invalid")
         underlying = self.source.source if type(self.source) is LifecycleSourceLifetime else self.source
         if type(underlying) is HostLifecycleSource:
             canonical = underlying.host
@@ -2133,7 +2137,7 @@ class LifecycleCoordinator:
             return
         with ExitStack() as stack:
             fresh, origin, project_sets = stack.enter_context(self.hold_inputs(
-                previous=previous, allow_unavailable=not (initial or rebind or recovery),
+                previous=previous, allow_unavailable=not (initial or rebind) and (not recovery or recover_update),
             ))
             accesses = project_sets[id(self.runtime)]
             unavailable = frozenset(project_ids(origin)) - accesses.keys()
@@ -3016,6 +3020,8 @@ class _Session:
             if committed.witness_digest != records[-1][1]:
                 raise HiveStateError("lifecycle_freshness_mismatch")
             return self._receipt(meta, committed, records[-1][1], existing_only=True)
+        if self.unavailable_projects:
+            self._verify_unavailable_project_recovery(meta, records)
         if type(self.origin) is HostLifecycleSource and self.origin._continuation_boot_binding is not None:
             staged = self.coordinator.witness._lifecycle_witness_read_evidence(
                 kind="staging", transaction_id=transaction, expected_digest=meta["payload"],
@@ -3030,6 +3036,24 @@ class _Session:
         ):
             raise HiveStateError("lifecycle_freshness_refence_invalid")
         return self._forward(meta, rebound)
+
+    def _verify_unavailable_project_recovery(self, meta, records):
+        if meta["kind"] != "UPDATE":
+            raise HiveStateError("lifecycle_project_coverage_missing")
+        previous = next((head for head, recorded_digest in records
+                         if head.phase == "committed" and recorded_digest == meta["previous"]), None)
+        if previous is None or previous.payload_digest != meta["old_payload"]:
+            raise HiveStateError("lifecycle_transaction_binding_changed")
+        old = self.coordinator.witness._lifecycle_witness_read_evidence(
+            kind="staging", transaction_id=previous.transaction_id, expected_digest=previous.payload_digest,
+        )
+        staged = self.coordinator.witness._lifecycle_witness_read_evidence(
+            kind="staging", transaction_id=meta["transaction"], expected_digest=meta["payload"],
+        )
+        self.check_project_membership(
+            self.store._owner_validate_bytes(staged), committed_document=self.store._owner_validate_bytes(old),
+            boot_binding=self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None,
+        )
 
     def _forward(self, meta, token):
         self.revalidate()

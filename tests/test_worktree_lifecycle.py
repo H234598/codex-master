@@ -131,12 +131,33 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                     proposal["revision"] += 1
                     owner.commit(proposal)
             assert set(store.snapshot().active_uses) == {offline_use, online_use}
+            with monkeypatch.context() as fault:
+                def interrupt_local_write(_payload):
+                    raise OSError("fixture interrupts the local lifecycle write")
+
+                fault.setattr(store, "_owner_write_payload_bytes", interrupt_local_write)
+                with pytest.raises(OSError, match="fixture interrupts the local lifecycle write"):
+                    store.begin_use(
+                        live_binding, principal_id="worker", session_id="interrupted-online",
+                        assignment_id="interrupted-online", now=4,
+                    )
+            with store._coordinator().source.hold() as (freshness, _origin):
+                transaction = freshness.read_pending().transition.transaction_id
+        fixture.close()
+        recovered = fixture.open(allow_unavailable_projects=True)
+        with fixture.bindings():
+            recovered.recover_lifecycle(transaction)
+            recovered_uses = set(recovered.snapshot().active_uses)
+            assert {use.session_id for use in recovered_uses} == {
+                "retained-offline", "online-worker", "interrupted-online",
+            }
+            assert offline_use in recovered_uses
         fixture.close()
         parked.rename(offline)
         fixture.open()
         with fixture.bindings():
             assert fixture.runtime.repositories.validate("offline").allowed
-            assert set(fixture.store.snapshot().active_uses) == {offline_use, online_use}
+            assert set(fixture.store.snapshot().active_uses) == recovered_uses
     finally:
         fixture.close()
 

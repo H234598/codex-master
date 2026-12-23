@@ -442,6 +442,38 @@ def test_runtime_evidence_reuses_read_only_assembled_runtime_without_materializi
     assert (state_root / "principals.json").read_bytes() == before
 
 
+@pytest.mark.parametrize("other_state", ["offline", "wrong_remote"])
+def test_repository_evidence_distinguishes_unavailable_projects_from_invalid_live_bindings(tmp_path, other_state):
+    from lifecycle_owner_fixture import project
+
+    online, _, _ = project(tmp_path, name="online")
+    other, _, _ = project(tmp_path, name="other")
+    declarations = [
+        {"repo_id": path.name, "remote_identity": "https://github.com/example/repo.git",
+         "default_branch": "main", "project_container": str(path), "config_digest": "sha256:" + "a" * 64}
+        for path in (online, other)
+    ]
+    owner = create_owner_fixture(tmp_path, repositories=declarations, open_initial=False)
+    if other_state == "offline":
+        other.rename(tmp_path / "disconnected")
+    else:
+        subprocess.run(
+            ["git", "-C", str(other / "repo"), "remote", "set-url", "origin", "https://github.com/example/other.git"],
+            check=True,
+        )
+    with owner.bindings():
+        evidence = read_hive_runtime_evidence(
+            catalog_path=ROOT / "tests/fixtures/hive/classes-valid.json",
+            config_path=tmp_path / "config.json",
+            state_root=tmp_path / "uninitialized-state",
+            repository_roots={path.name: path / "repo" for path in (online, other)},
+            now=lambda: NOW,
+        )
+    assert evidence.repository == ("ready" if other_state == "offline" else "invalid")
+    assert ("repository_invalid" in evidence.reason_codes) is (other_state == "wrong_remote")
+    assert not evidence.mutation_performed
+
+
 def test_runtime_evidence_fails_closed_for_untrusted_principal_state(
     tmp_path: Path, protected_runtime_owner,
 ) -> None:

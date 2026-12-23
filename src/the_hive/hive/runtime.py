@@ -1079,7 +1079,11 @@ def read_hive_runtime_evidence(
                 config, dict(repository_roots), allow_unavailable_projects=True,
             )
             with repositories:
-                if not any(repositories.validate(binding["repo_id"]).allowed for binding in config.repositories):
+                available = [
+                    binding["repo_id"] for binding in config.repositories
+                    if binding["repo_id"] not in repositories._unavailable_bindings
+                ]
+                if not available or not all(repositories.validate(repo_id).allowed for repo_id in available):
                     raise HiveRuntimeError("hive_repository_invalid")
             repository_kind = "ready"
         except (HiveRuntimeError, OSError, TypeError, ValueError):
