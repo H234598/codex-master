@@ -6382,10 +6382,11 @@ class _RootAgentStartAttempt(_NonTransferable):
                     committed = True
                     return _started_dynamic_teamlead_control2_result()
         except Exception as error:
+            stdio = getattr(self, "_stdio", None)
             if self._activation_binding is not None or (
                 self._managed
-                and self._stdio is not None
-                and self._stdio.worker_project is not None
+                and stdio is not None
+                and stdio.worker_project is not None
             ):
                 _report_control2_failure(error)
             return _unavailable_dynamic_teamlead_control2_result()
