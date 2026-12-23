@@ -73,7 +73,10 @@ def worker_project_owner(tmp_path):
         fixture.close()
 
 
-def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(tmp_path, monkeypatch):
+@pytest.mark.parametrize("with_alias", [False, True])
+def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_runs(
+    tmp_path, monkeypatch, with_alias
+):
     live, live_binding, live_attestation = project(tmp_path, name="online")
     offline, offline_binding, offline_attestation = project(tmp_path, name="offline")
     declarations = [
@@ -93,6 +96,8 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
             )
         fixture.close()
         offline.rename(parked)
+        if with_alias:
+            offline.symlink_to(parked, target_is_directory=True)
         store = fixture.open(allow_unavailable_projects=True)
         with fixture.bindings():
             registry = fixture.runtime.repositories
@@ -102,6 +107,53 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                 registry.resolve_storage_path("offline", "repo")
             with pytest.raises(RepositoryError, match="repository_root_unavailable"):
                 registry.scope_digest("offline", "read", ["baseline.txt"])
+            unregistered_source = live / ".hive" / "worktrees" / "unregistered"
+            unregistered_source.mkdir()
+            gate = server_module._resource_gate_inputs(
+                fixture.runtime.state, hive_runtime=fixture.runtime, probe_cgroup=False
+            )
+            caller = {
+                "principal_id": "worker",
+                "session_id": "online-start",
+                "assignment_id": "online-start",
+            }
+            with server_module._resource_gate_runtime_scope(gate):
+                assert server_module._begin_tracked_worktree_use(
+                    live / "repo", **caller
+                ) is None
+                with pytest.raises(
+                    server_module.AgentError, match="worktree_origin_unattested"
+                ):
+                    server_module._begin_tracked_worktree_use(unregistered_source, **caller)
+                if with_alias:
+                    aliased_source = parked / ".hive" / "worktrees" / "unregistered"
+                    aliased_source.mkdir()
+                    with pytest.raises(
+                        RepositoryError, match="repository_root_unavailable"
+                    ):
+                        server_module._begin_tracked_worktree_use(aliased_source, **caller)
+                else:
+                    local_subdir = live / "repo" / "subdir"
+                    local_subdir.mkdir()
+                    unknown_source = tmp_path / "unknown-source"
+                    unknown_source.mkdir()
+                    resolve = Path.resolve
+                    unreachable = {offline, offline / ".hive" / "worktrees"}
+
+                    def resolve_with_unavailable_project(path, *args, **kwargs):
+                        if path in unreachable:
+                            raise PermissionError(path)
+                        return resolve(path, *args, **kwargs)
+
+                    with monkeypatch.context() as fault:
+                        fault.setattr(Path, "resolve", resolve_with_unavailable_project)
+                        assert server_module._begin_tracked_worktree_use(
+                            local_subdir, **caller
+                        ) is None
+                        with pytest.raises(
+                            server_module.AgentError, match="worktree_origin_unattested"
+                        ):
+                            server_module._begin_tracked_worktree_use(unknown_source, **caller)
             from the_hive.hive.runtime import _standalone_quality_registry
 
             roots = {"online": live / "repo", "offline": offline / "repo"}
@@ -120,7 +172,10 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
                 live_binding, principal_id="worker", session_id="online-worker", assignment_id="online-worker", now=2,
             )
             assert set(store.snapshot().active_uses) == {offline_use, online_use}
-            with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unavailable"):
+            offline_binding_error = (
+                "worktree_binding_changed" if with_alias else "worktree_binding_unavailable"
+            )
+            with pytest.raises(WorktreeLifecycleError, match=offline_binding_error):
                 store.begin_use(
                     offline_binding, principal_id="worker", session_id="offline-worker", assignment_id="offline-worker", now=3,
                 )
@@ -154,6 +209,8 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
             }
             assert offline_use in recovered_uses
         fixture.close()
+        if with_alias:
+            offline.unlink()
         parked.rename(offline)
         fixture.open()
         with fixture.bindings():
@@ -161,6 +218,35 @@ def test_committed_lifecycle_keeps_unavailable_project_rows_while_other_project_
             assert set(fixture.store.snapshot().active_uses) == recovered_uses
     finally:
         fixture.close()
+
+
+@pytest.mark.parametrize("redirect", [".hive", ".hive/worktrees"])
+def test_worktree_origin_check_keeps_storage_owner_for_collection_alias(
+    worker_project_owner, tmp_path, redirect
+):
+    fixture = worker_project_owner
+    project_container = fixture.runtime.repositories.get(
+        fixture.config.repositories[0]["repo_id"]
+    ).project_container
+    assert project_container is not None
+    collection_parent = project_container / redirect
+    relocated = tmp_path / "relocated"
+    collection_parent.rename(relocated)
+    collection_parent.symlink_to(relocated, target_is_directory=True)
+    worktrees = (project_container / ".hive" / "worktrees").resolve(strict=True)
+    candidate = worktrees / "candidate"
+    candidate.mkdir()
+    gate = server_module._resource_gate_inputs(
+        fixture.runtime.state, hive_runtime=fixture.runtime, probe_cgroup=False
+    )
+    with server_module._resource_gate_runtime_scope(gate):
+        with pytest.raises(RepositoryError, match="storage_path_untrusted"):
+            server_module._begin_tracked_worktree_use(
+                candidate,
+                principal_id="worker",
+                session_id="checked-source",
+                assignment_id="checked-source",
+            )
 
 
 def test_unstarted_headless_abort_releases_only_the_exact_assignment(
