@@ -233,6 +233,17 @@ def test_v2_review_projection_is_a_read_only_agent_type() -> None:
     assert project not in POLICY.with_suffix(".fc").read_text()
 
 
+def test_v2_broker_only_observes_metadata_of_directly_granted_worker_files() -> None:
+    project_file = "the_hive_worker_project_file_t"
+    rules = {rule for rule in _rules() if rule[1] == project_file}
+    assert rules == {
+        (BROKER, project_file, "file", "getattr"),
+        *((AGENT, project_file, "file", permission)
+          for permission in ("append", "getattr", "lock", "map", "open", "read", "setattr", "write")),
+    }
+    assert project_file not in POLICY.with_suffix(".fc").read_text()
+
+
 def test_v2_broker_rechecks_installed_unit_files_and_gateway_without_execution() -> (
     None
 ):

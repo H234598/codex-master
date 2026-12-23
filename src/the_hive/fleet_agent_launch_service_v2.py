@@ -39,7 +39,10 @@ from the_hive.fleet_home_broker_protocol import (
     agent_unit_name_for_mcs,
 )
 from the_hive.fleet_openai_canary_relay_service import _open
-from the_hive.native_original import NativeBindingError, native_write_roots_payload, resolve_native_write_roots
+from the_hive.native_original import (
+    NativeBindingError, native_write_roots_payload, resolve_native_write_roots,
+    worker_project_write_labels,
+)
 
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
 _INVOCATION = re.compile(r"[0-9a-f]{32}", re.ASCII)
@@ -325,14 +328,14 @@ def _check_launcher_worker_view(prepared: AgentLauncherPreparationV2) -> None:
             return
         label = f"system_u:object_r:the_hive_review_project_t:s0:{prepared.mcs_pair}".encode("ascii")
         _check_bound_project_mount(run, view, identity, label, read_only=False)
-        write_label = f"system_u:object_r:the_hive_agent_home_t:s0:{prepared.mcs_pair}".encode("ascii")
+        write_label, file_write_label = worker_project_write_labels(prepared.mcs_pair)
         try:
             declared_paths = tuple(
                 Path(path).relative_to(directory).as_posix() for path, _, _, _ in prepared.worker_write_roots
             )
             opened = resolve_native_write_roots(
                 directory, declared_paths, project_fd=view, project_identity=(identity.dev, identity.ino),
-                require_same_mount=True, expected_label=write_label,
+                require_same_mount=True, expected_label=write_label, expected_file_label=file_write_label,
             )
         except (NativeBindingError, ValueError):
             raise LauncherError("agent worker workspace write roots invalid") from None

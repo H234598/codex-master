@@ -41,6 +41,7 @@ from the_hive.native_original import (
     NativeBindingError,
     native_write_filesystem,
     resolve_native_write_roots,
+    worker_project_write_labels,
 )
 from the_hive.worktree_lifecycle import UseLease, WorktreeLifecycleStore
 
@@ -495,8 +496,8 @@ class NativeWorkerWorkspace:
         cls, lease: UseLease, plan: tuple[WorkerProjectPermission, ...], mcs_pair: str, descriptor: int,
     ) -> "NativeWorkerWorkspace":
         """Recover the approved write roots from the applied plan and the mounted inodes."""
-        label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
-        writable = {entry.path: entry.identity for entry in plan if entry.label == label}
+        label, file_label = worker_project_write_labels(mcs_pair)
+        writable = {entry.path: entry.identity for entry in plan if entry.label in (label, file_label)}
         roots = tuple(
             path.as_posix() for path in writable if not any(parent in writable for parent in path.parents)
         )
@@ -506,7 +507,7 @@ class NativeWorkerWorkspace:
         project = (lease.binding.device, lease.binding.inode)
         opened = resolve_native_write_roots(
             source, roots, project_fd=descriptor, project_identity=project, require_same_mount=True,
-            expected_label=label,
+            expected_label=label, expected_file_label=file_label,
         )
         write_roots = []
         workspace = Path(WORKER_WORKSPACE_PATH)

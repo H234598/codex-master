@@ -18,6 +18,7 @@ from the_hive.fleet_home_broker_protocol import DirectoryIdentity, agent_unit_na
 from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError, LocalFleetHomeV2Filesystem
 from the_hive.hive.repositories import StorageLocation
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
+from the_hive.native_original import worker_project_write_labels
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion, WorktreeLifecycleStore
@@ -206,9 +207,9 @@ def existing_worker_permission_receipt(
     except FileNotFoundError:
         return None
     plan = _decode_worker_permission_plan(raw, lease, mcs_pair)
-    write_label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+    write_labels = worker_project_write_labels(mcs_pair)
     for entry in plan:
-        if entry.label == write_label:
+        if entry.label in write_labels:
             acl = entry.acl or b""
             body = acl[len(_ACL_VERSION):]
             if (
@@ -412,7 +413,7 @@ def plan_worker_project_permissions(
     observed: list[WorkerProjectPermission] = []
     pending = [PurePosixPath(".")]
     read_label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode()
-    write_label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode()
+    write_label, file_write_label = worker_project_write_labels(mcs_pair)
     while pending:
         path = pending.pop()
         with _open_node(root, path, mount) as (fd, info):
@@ -428,19 +429,23 @@ def plan_worker_project_permissions(
                 if approved[path] != (info.st_dev, info.st_ino, kind):
                     raise WorkerProjectPermissionError("worker_project_permissions_identity_changed")
                 remaining.remove(path)
-            writable = path in approved or any(
+            in_writable_directory = any(
                 ancestor in approved and approved[ancestor][2] == "directory" for ancestor in path.parents
             )
+            writable = path in approved or in_writable_directory
             acl = _read_acl(fd)
             mode = stat.S_IMODE(info.st_mode)
             grant = 7 if directory or mode & stat.S_IXUSR else 6
             prepared_acl, prepared_mode = (
                 _broker_acl(acl, mode, broker_gid, grant) if writable else (acl, mode)
             )
+            label = read_label
+            if writable:
+                label = file_write_label if kind == "file" and not in_writable_directory else write_label
             observed.append(WorkerProjectPermission(
                 path, (info.st_dev, info.st_ino), mode,
                 os.getxattr(fd, _LABEL).rstrip(b"\0"), acl,
-                write_label if writable else read_label, prepared_acl, prepared_mode,
+                label, prepared_acl, prepared_mode,
                 birth_ns, (info.st_uid, info.st_gid), inode_generation,
             ))
             if directory:
@@ -517,8 +522,7 @@ def restore_worker_project_source(
     """Unmount before restoring labels or returning Worker-owned files."""
     identity, plan = _verified_worker_source(raw, prepared, mcs_pair, receipt, source)
     retire_views(identity)
-    write_label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode()
-    _return_worker_files(source, plan, write_label, worker_owner)
+    _return_worker_files(source, plan, worker_project_write_labels(mcs_pair), worker_owner)
 
 
 def finish_worker_project_use(
@@ -548,7 +552,7 @@ def finish_worker_project_use(
 def _return_worker_files(
     root: int,
     plan: tuple[WorkerProjectPermission, ...],
-    write_label: bytes,
+    write_labels: tuple[bytes, bytes],
     worker_owner: tuple[int, int],
 ) -> None:
     paths = {entry.path: entry for entry in plan}
@@ -571,7 +575,7 @@ def _return_worker_files(
     }
     if len(immutable) != len(plan) or len(paths) != len(plan):
         raise WorkerProjectPermissionError("worker_project_return_identity_unavailable")
-    writable = {path for path, entry in paths.items() if entry.label == write_label}
+    writable = {path for path, entry in paths.items() if entry.label in write_labels}
     roots = {path for path in writable if path.parent not in writable}
     if not roots or PurePosixPath(".") in roots:
         raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
@@ -616,8 +620,9 @@ def _return_worker_files(
                 pending.extend(path / name for name in sorted(os.listdir(fd), reverse=True))
     if any(path not in writable or path in roots for path in remaining):
         raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
+    directory_write_label, _ = write_labels
     for path, info, birth, generation, label, node_worker_owner in created:
-        _return_created_worker_node(root, mount, path, info, birth, generation, label, owner, node_worker_owner, write_label)
+        _return_created_worker_node(root, mount, path, info, birth, generation, label, owner, node_worker_owner, directory_write_label)
     apply_worker_project_permissions(root, tuple(existing.values()), restore=True)
 
 
