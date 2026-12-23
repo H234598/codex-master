@@ -4065,8 +4065,8 @@ def test_linked_worktree_archive_restores_after_original_cross_fs_fixture_is_rem
         candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
         assert candidate.eligible
         with patch(
-            "the_hive.maintenance.shutil.disk_usage",
-            return_value=SimpleNamespace(total=1, used=1, free=0),
+            "the_hive.maintenance.os.statvfs",
+            return_value=SimpleNamespace(f_blocks=1, f_frsize=4096, f_bavail=0),
         ):
             with pytest.raises(MaintenanceError, match="archive_space_unavailable"):
                 _archive_candidate(candidate, policy=policy, lifecycle=lifecycle)
