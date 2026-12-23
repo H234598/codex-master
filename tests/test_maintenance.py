@@ -136,89 +136,111 @@ def _recover_after_archive_lock(
 
 
 def _temporary_handoff_writer_crashes_with_locked_child(
-    state_root: str,
+    owner: OwnerFixture,
     producer: Path,
     candidate: MaintenanceCandidate,
     policy: ProjectPolicy,
     release_marker: str,
     channel: object,
 ) -> None:
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    claim = lifecycle.claim_maintenance(candidate.binding, now=int(time.time()))
-    lifecycle.advance_maintenance_phase(claim, phase="archiving")
-    receipt = maintenance_module.archive_temporary_candidate(
-        candidate, policy=policy, lifecycle=lifecycle, claim=claim
-    )
-    lifecycle.record_maintenance_archive(claim, receipt)
-    lifecycle.advance_maintenance_phase(claim, phase="quarantine_started")
-    quarantine_root = producer.parent / ".hive-quarantine"
-    quarantine_root.mkdir(mode=0o700)
-    quarantine_claim = quarantine_root / claim.claim_id
-    quarantine_claim.mkdir(mode=0o700)
-    producer.rename(quarantine_claim / "temporary")
-    lifecycle.advance_maintenance_phase(claim, phase="quarantined")
-    lifecycle.hold_maintenance_claim(claim)
+    with owner.bindings():
+        lifecycle = owner.open()
+        claim = lifecycle.claim_maintenance(candidate.binding, now=int(time.time()))
+        lifecycle.advance_maintenance_phase(claim, phase="archiving")
+        receipt = maintenance_module.archive_temporary_candidate(
+            candidate, policy=policy, lifecycle=lifecycle, claim=claim
+        )
+        lifecycle.record_maintenance_archive(claim, receipt)
+        lifecycle.advance_maintenance_phase(claim, phase="quarantine_started")
+        quarantine_root = producer.parent / ".hive-quarantine"
+        quarantine_root.mkdir(mode=0o700)
+        quarantine_claim = quarantine_root / claim.claim_id
+        quarantine_claim.mkdir(mode=0o700)
+        producer.rename(quarantine_claim / "temporary")
+        lifecycle.advance_maintenance_phase(claim, phase="quarantined")
+        lifecycle.hold_maintenance_claim(claim)
 
-    lock_fd = os.open(policy.archive_root, os.O_RDONLY | os.O_DIRECTORY)
-    fcntl.flock(lock_fd, fcntl.LOCK_EX)
-    child_code = (
-        "import os,sys,time; marker=sys.argv[1]; "
-        "exec('while not os.path.exists(marker):\\n time.sleep(0.01)')"
-    )
-    child = subprocess.Popen(
-        [sys.executable, "-c", child_code, release_marker],
-        pass_fds=maintenance_module._maintenance_pass_fds(lock_fd, ()),
-        close_fds=True,
-    )
-    channel.send((os.getpid(), child.pid, claim.claim_id, claim.revision, claim.fence))
-    os.close(lock_fd)
-    os._exit(0)
+        lock_fd = os.open(policy.archive_root, os.O_RDONLY | os.O_DIRECTORY)
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        child_code = (
+            "import os,sys,time; marker=sys.argv[1]; "
+            "exec('while not os.path.exists(marker):\\n time.sleep(0.01)')"
+        )
+        child = subprocess.Popen(
+            [sys.executable, "-c", child_code, release_marker],
+            pass_fds=maintenance_module._maintenance_pass_fds(lock_fd, ()),
+            close_fds=True,
+        )
+        channel.send(
+            (os.getpid(), child.pid, claim.claim_id, claim.revision, claim.fence)
+        )
+        os.close(lock_fd)
+        os._exit(0)
 
 
 def _run_temporary_recovery_cli_process(
-    project_root: str,
-    state_root: str,
+    owner: OwnerFixture,
     producer: str,
+    archive_root: Path,
     channel: object,
 ) -> None:
-    root = Path(project_root)
-    store_root = Path(state_root)
-    server_module.repo_root = lambda: root
-    server_module.STATE_ROOT = store_root.parent
-    server_module._worktree_lifecycle_store = lambda **_kwargs: WorktreeLifecycleStore(
-        HiveStateStore(store_root)
-    )
     original_flock = fcntl.flock
+    archive_identity = archive_root.stat()
     announced = False
 
-    def announce_lock_attempt(descriptor: int, operation: int) -> None:
+    def announce_lock_attempt(descriptor: int | io.IOBase, operation: int) -> None:
         nonlocal announced
-        if operation == fcntl.LOCK_EX and not announced:
+        fd = descriptor if isinstance(descriptor, int) else descriptor.fileno()
+        if (
+            operation == fcntl.LOCK_EX
+            and not announced
+            and os.path.samestat(os.fstat(fd), archive_identity)
+        ):
             announced = True
             channel.send("flock_attempting")
         original_flock(descriptor, operation)
 
-    maintenance_module.fcntl.flock = announce_lock_attempt
     captured = io.StringIO()
     previous_stdout = sys.stdout
     sys.stdout = captured
     try:
-        exit_code = server_module.main_cli(
-            [
-                "worktree-maintenance",
-                "recover",
-                "--repository-id",
-                "codex-master",
-                "--source",
-                producer,
-            ]
-        )
+        with owner.bindings():
+            lifecycle = owner.open()
+            gate = server_module.ResourceGateRuntime(
+                state=owner.runtime.state,
+                expected_boot_id=server_module.read_current_resource_boot_id(),
+                now_utc=lambda: datetime.now(timezone.utc),
+                monotonic_ns=time.monotonic_ns,
+                cgroup_profile=None,
+                cgroup_adapter=None,
+                hive_runtime=owner.runtime,
+            )
+            with (
+                server_module._resource_gate_runtime_scope(gate),
+                patch.object(
+                    server_module,
+                    "_worktree_lifecycle_store",
+                    lambda **_kwargs: lifecycle,
+                ),
+                patch.object(maintenance_module.fcntl, "flock", announce_lock_attempt),
+            ):
+                exit_code = server_module.main_cli(
+                    [
+                        "worktree-maintenance",
+                        "recover",
+                        "--repository-id",
+                        "repo-one",
+                        "--source",
+                        producer,
+                    ]
+                )
     except Exception as exc:
         channel.send(("error", type(exc).__name__, str(exc)))
     else:
         channel.send(("cli", exit_code, captured.getvalue()))
     finally:
         sys.stdout = previous_stdout
+        owner.close()
 
 
 def _file_snapshot(root: Path) -> dict[str, bytes]:
@@ -1992,7 +2014,7 @@ def registered_archive_worktree(registered_archive_producer):
 
 
 @pytest.fixture
-def registered_archive_cli(
+def registered_archive_cli_setup(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     registered_archive_owner: OwnerFixture,
@@ -2018,6 +2040,15 @@ def registered_archive_cli(
         server_module, "_maintenance_caller_coverage",
         lambda: {"complete": True, "protocol": "fixture-only"},
     )
+    return registered_archive_producer
+
+
+@pytest.fixture
+def registered_archive_cli(
+    registered_archive_owner: OwnerFixture,
+    registered_archive_cli_setup,
+):
+    owner = registered_archive_owner
     gate = server_module.ResourceGateRuntime(
         state=owner.runtime.state,
         expected_boot_id=server_module.read_current_resource_boot_id(),
@@ -2028,7 +2059,7 @@ def registered_archive_cli(
         hive_runtime=owner.runtime,
     )
     with server_module._resource_gate_runtime_scope(gate):
-        yield registered_archive_producer
+        yield registered_archive_cli_setup
 
 
 def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
@@ -3084,39 +3115,26 @@ def test_temp_recovery_restores_quarantined_source_after_writer_exit(
 
 @pytest.mark.parametrize("source_conflict", [False, True])
 def test_temp_recovery_waits_for_crashed_writer_child_lock_and_preserves_inode(
-    tmp_path: Path, source_conflict: bool
+    tmp_path: Path,
+    request: pytest.FixtureRequest,
+    source_conflict: bool,
+    registered_archive_cli_setup,
+    registered_archive_owner: OwnerFixture,
 ) -> None:
     context = multiprocessing.get_context("fork")
-    root, _worktree, worktree_root, lifecycle, binding = _canonical_temp_owner_fixture(
-        tmp_path
-    )
-    temp_root = tmp_path / "tmp-source"
-    temp_root.mkdir()
-    producer = _create_ended_temp_producer(
-        lifecycle, binding, temp_root, now=int(time.time())
-    )
-    payload = producer / "state.json"
-    payload.write_text(
-        "restore only after the archive writer child exits\n", encoding="utf-8"
-    )
-    policy = ProjectPolicy(
-        source_root=binding.canonical_source_path,
-        allowed_source_roots=(worktree_root,),
-        archive_root=root / ".hive-archive",
-    )
-    candidate = next(
-        item
-        for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-        if item.temporary and item.source == producer
-    )
+    producer, candidate, policy, _lifecycle = registered_archive_cli_setup
+    owner = registered_archive_owner
+    payload = producer / "payload.txt"
     original_inode = producer.stat(follow_symlinks=False).st_ino
     original_content = payload.read_bytes()
     release_marker = tmp_path / "release-maintenance-lock-child"
+    request.addfinalizer(lambda: release_marker.touch(exist_ok=True))
+    owner.close()
     writer_recv, writer_send = context.Pipe(duplex=False)
     writer = context.Process(
         target=_temporary_handoff_writer_crashes_with_locked_child,
         args=(
-            str(tmp_path / "state" / "hive"),
+            owner,
             producer,
             candidate,
             policy,
@@ -3137,19 +3155,20 @@ def test_temp_recovery_waits_for_crashed_writer_child_lock_and_preserves_inode(
     quarantined = quarantine_claim / "temporary"
     assert not producer.exists()
     assert quarantined.stat(follow_symlinks=False).st_ino == original_inode
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state" / "hive"))
+    store = owner.open()
     old_claim = store.snapshot().maintenance_claims[0]
     assert old_claim.owner_process.pid == old_pid
     assert old_claim.revision == old_revision
     assert old_claim.fence == old_fence
+    owner.close()
 
     recovery_recv, recovery_send = context.Pipe(duplex=False)
     recovery = context.Process(
         target=_run_temporary_recovery_cli_process,
         args=(
-            str(root),
-            str(tmp_path / "state" / "hive"),
+            owner,
             str(producer),
+            policy.archive_root,
             recovery_send,
         ),
     )
@@ -3159,6 +3178,7 @@ def test_temp_recovery_waits_for_crashed_writer_child_lock_and_preserves_inode(
         "canonical recovery owner did not announce its attempt"
     )
     assert recovery_recv.recv() == "flock_attempting"
+    store = owner.open()
     locked_fd = os.open(policy.archive_root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         with pytest.raises(BlockingIOError):
