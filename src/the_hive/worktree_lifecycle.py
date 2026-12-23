@@ -240,6 +240,13 @@ class WorktreeLifecycleSnapshot:
 
 
 @dataclass(frozen=True, slots=True)
+class WorktreeUseStatus:
+    last_use_ended_at: int | None
+    in_use: bool
+    claimed: bool
+
+
+@dataclass(frozen=True, slots=True)
 class WorktreeSourceOriginSnapshot:
     """Negative preview evidence from a single verified lifecycle document."""
 
@@ -3219,6 +3226,10 @@ class WorktreeLifecycleStore:
 
     def last_use_ended_at(self, binding: WorktreeBinding) -> int | None:
         """Return only a recorded, verified runtime-end observation."""
+        return self.use_status(binding).last_use_ended_at
+
+    def use_status(self, binding: WorktreeBinding) -> WorktreeUseStatus:
+        """Observe one binding's runtime end and outstanding uses together."""
         if type(binding) is not WorktreeBinding:
             raise WorktreeLifecycleError("worktree_binding_invalid")
         _validate_live_binding(binding)
@@ -3226,18 +3237,23 @@ class WorktreeLifecycleStore:
         with self._owner_entry(read_only=True):
             document = self._read_locked()
             tree = self._get_tree(document, key, binding, create=False)
-        if tree is None or tree.get("origin") is None:
-            return None
-        if tree["active_uses"] or tree["maintenance_claim"] is not None:
-            return None
-        ended = [
-            row["observed_at"]
-            for row in tree["use_history"]
-            if row.get("event") == "process_exit_observed"
-            and isinstance(row.get("observed_at"), int)
-            and not isinstance(row.get("observed_at"), bool)
-        ]
-        return max(ended) if ended else None
+        if tree is None:
+            return WorktreeUseStatus(None, False, False)
+        in_use = bool(tree["active_uses"])
+        claimed = tree["maintenance_claim"] is not None
+        ended_at = None
+        if tree.get("origin") is not None and not in_use and not claimed:
+            ended_at = max(
+                (
+                    row["observed_at"]
+                    for row in tree["use_history"]
+                    if row.get("event") == "process_exit_observed"
+                    and isinstance(row.get("observed_at"), int)
+                    and not isinstance(row.get("observed_at"), bool)
+                ),
+                default=None,
+            )
+        return WorktreeUseStatus(ended_at, in_use, claimed)
 
     def last_use_ended_at_for_claim(
         self, binding: WorktreeBinding, claim: MaintenanceClaim

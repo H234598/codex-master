@@ -58,6 +58,7 @@ from the_hive.worktree_lifecycle import (
     UseLease,
     WorktreeBinding,
     WorktreeLifecycleStore,
+    WorktreeUseStatus,
     WorktreeSourceOriginSnapshot,
 )
 from the_hive.worktree_lifecycle import WorktreeLifecycleError
@@ -3614,17 +3615,23 @@ def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrati
 
 
 @pytest.mark.parametrize(
-    ("ended_at", "busy", "expected_reason"),
+    ("use", "expected_reasons"),
     (
-        (None, None, "runtime_end_evidence_unavailable"),
-        (1, "active", "worktree_in_use"),
-        (1, "claim", "maintenance_claim_active"),
-        (10 * 86400 - 1, None, "below_inactivity_threshold"),
-        (10 * 86400 + 1, None, "runtime_end_time_in_future"),
+        (WorktreeUseStatus(None, False, False), ("runtime_end_evidence_unavailable",)),
+        (
+            WorktreeUseStatus(None, True, False),
+            ("runtime_end_evidence_unavailable", "worktree_in_use"),
+        ),
+        (
+            WorktreeUseStatus(None, False, True),
+            ("runtime_end_evidence_unavailable", "maintenance_claim_active"),
+        ),
+        (WorktreeUseStatus(10 * 86400 - 1, False, False), ("below_inactivity_threshold",)),
+        (WorktreeUseStatus(10 * 86400 + 1, False, False), ("runtime_end_time_in_future",)),
     ),
 )
 def test_preview_defers_tree_reads_for_protected_or_recent_worktrees(
-    tmp_path, monkeypatch, ended_at, busy, expected_reason,
+    tmp_path, monkeypatch, use, expected_reasons,
 ):
     source = tmp_path / "worktree"
     source.mkdir()
@@ -3633,11 +3640,7 @@ def test_preview_defers_tree_reads_for_protected_or_recent_worktrees(
     )
     lifecycle = SimpleNamespace(
         binding_for_source=lambda _path: binding,
-        last_use_ended_at=lambda _binding: ended_at,
-        snapshot=lambda: SimpleNamespace(
-            active_uses=(SimpleNamespace(binding=binding),) if busy == "active" else (),
-            maintenance_claims=(SimpleNamespace(candidate=binding),) if busy == "claim" else (),
-        ),
+        use_status=lambda _binding: use,
         temporary_producers=lambda _binding: (),
     )
 
@@ -3653,7 +3656,7 @@ def test_preview_defers_tree_reads_for_protected_or_recent_worktrees(
     )
 
     assert preview.eligible is False
-    assert preview.reasons == (expected_reason,)
+    assert preview.reasons == expected_reasons
     assert preview.allocated_bytes is preview.source_identity is preview.source_manifest_sha256 is None
 
 
@@ -3686,8 +3689,7 @@ def test_preview_uses_exact_age_and_allocated_size_thresholds(
     )
     lifecycle = SimpleNamespace(
         binding_for_source=lambda path: binding,
-        last_use_ended_at=lambda bound: 100,
-        snapshot=lambda: SimpleNamespace(active_uses=(), maintenance_claims=()),
+        use_status=lambda _binding: WorktreeUseStatus(100, False, False),
     )
     monkeypatch.setattr(
         maintenance, "_git_layout", lambda path, bound: (common, "worktrees/x")
