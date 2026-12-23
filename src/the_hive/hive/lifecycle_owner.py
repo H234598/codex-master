@@ -2035,6 +2035,27 @@ class LifecycleCoordinator:
             raise HiveStateError("lifecycle_project_binding_invalid")
         return rows
 
+    def _check_project_coverage(self, origin, accesses, *, allow_unavailable):
+        covered = set(accesses)
+        if allow_unavailable:
+            covered.update(self.runtime.repositories._unavailable_bindings)
+        if project_ids(origin) != tuple(sorted(covered)):
+            raise HiveStateError("lifecycle_project_coverage_missing")
+
+    def _hold_project_sets(self, stack, previous, origin, *, allow_unavailable):
+        runtimes = [self.runtime]
+        if previous is not None and previous is not self.runtime:
+            runtimes.append(previous)
+        project_sets = {
+            id(runtime): stack.enter_context(
+                runtime.hold_lifecycle_project_accesses(allow_unavailable=True)
+                if allow_unavailable else runtime.hold_lifecycle_project_accesses()
+            )
+            for runtime in sorted(runtimes, key=lambda runtime: runtime.config.digest)
+        }
+        self._check_project_coverage(origin, project_sets[id(self.runtime)], allow_unavailable=allow_unavailable)
+        return project_sets
+
     @contextmanager
     def hold_inputs(self, *, previous=None, allow_unavailable=True):
         allow_unavailable = allow_unavailable and previous is None
@@ -2043,8 +2064,7 @@ class LifecycleCoordinator:
             pid, prior, fresh, origin, project_sets = current
             if pid != os.getpid() or (previous is not None and prior is not previous):
                 raise HiveStateError("lifecycle_input_order_violation")
-            if not allow_unavailable and project_ids(origin) != tuple(sorted(project_sets[id(self.runtime)])):
-                raise HiveStateError("lifecycle_project_coverage_missing")
+            self._check_project_coverage(origin, project_sets[id(self.runtime)], allow_unavailable=allow_unavailable)
             revalidate_sources(fresh, origin)
             yield fresh, origin, project_sets
             return
@@ -2061,21 +2081,7 @@ class LifecycleCoordinator:
             if not isinstance(fresh, LifecycleFreshnessLease) or not isinstance(origin, LifecycleOriginLease):
                 raise HiveStateError("lifecycle_source_invalid")
             revalidate_sources(fresh, origin)
-            runtimes = [self.runtime]
-            if previous is not None and previous is not self.runtime:
-                runtimes.append(previous)
-            runtimes.sort(key=lambda runtime: runtime.config.digest)
-            project_sets = {}
-            for runtime in runtimes:
-                project_sets[id(runtime)] = stack.enter_context(
-                    runtime.hold_lifecycle_project_accesses(allow_unavailable=True)
-                    if allow_unavailable else runtime.hold_lifecycle_project_accesses()
-                )
-            covered = set(project_sets[id(self.runtime)])
-            if allow_unavailable:
-                covered.update(self.runtime.repositories._unavailable_bindings)
-            if project_ids(origin) != tuple(sorted(covered)):
-                raise HiveStateError("lifecycle_project_coverage_missing")
+            project_sets = self._hold_project_sets(stack, previous, origin, allow_unavailable=allow_unavailable)
             token = self._prefix.set((os.getpid(), previous, fresh, origin, project_sets))
             try:
                 yield fresh, origin, project_sets
