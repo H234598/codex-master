@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import subprocess
 from contextlib import ExitStack, contextmanager, nullcontext, redirect_stdout
+import ctypes
 from dataclasses import replace
 from datetime import datetime, timezone
 import os
@@ -1586,9 +1587,18 @@ def _run_archive_maintenance_after_namespace_change(config: Path) -> dict:
 
 
 def _exercise_archive_approval_namespace_change(tmp_path: Path) -> dict:
+    # Call libc directly so this probe uses the same Linux operations on Python 3.11.
+    kernel = ctypes.CDLL(None, use_errno=True)
+    clone_newns = 0x00020000
+
+    def require_success(result: int) -> None:
+        if result != 0:
+            error = ctypes.get_errno()
+            raise OSError(error, os.strerror(error))
+
     # Create the approval namespace under the test process's user namespace so
     # that it can return there after the check in the second mount namespace.
-    os.unshare(os.CLONE_NEWNS)
+    require_success(kernel.unshare(clone_newns))
     with _registered_namespace_archive(tmp_path) as (
         owner,
         lifecycle,
@@ -1610,13 +1620,13 @@ def _exercise_archive_approval_namespace_change(tmp_path: Path) -> dict:
         # Keep the owner process and thread bound while changing only its
         # already-private mount namespace. Restore it for the post-run checks.
         with open("/proc/self/ns/mnt", "rb") as original_namespace:
-            os.unshare(os.CLONE_NEWNS)
+            require_success(kernel.unshare(clone_newns))
             try:
                 observed = _run_archive_maintenance_after_namespace_change(
                     owner.root / "config.json"
                 )
             finally:
-                os.setns(original_namespace.fileno(), os.CLONE_NEWNS)
+                require_success(kernel.setns(original_namespace.fileno(), clone_newns))
         return {
             "observed": observed,
             "parent_namespace_inode": namespace_inode,
