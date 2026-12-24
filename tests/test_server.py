@@ -32758,24 +32758,39 @@ google_accounts:
                 events.append(("unlock", self.agent))
                 return False
 
-        mock_lock.side_effect = lambda agent: FakeLock(agent)
+        def lock_agent(agent: str, *, timeout_seconds: float | None = None):
+            self.assertIsNone(timeout_seconds)
+            return FakeLock(agent)
+
+        def start_under_lock(agent: str, *_args, **_kwargs):
+            self.assertEqual(events, [("lock", agent)])
+            events.append(("start", agent))
+            return {"agent": agent, "status": "started"}
+
+        mock_lock.side_effect = lock_agent
+        mock_start_agent.side_effect = start_under_lock
 
         with (
             attested_codex_model_reader_for_test("legacy-a"),
             patch("the_hive.server.ensure_agent_not_blocked_by_codex_usage"),
+            patch("the_hive.server.require_fleet_recovery_ready"),
+            patch(
+                "the_hive.server._resource_gate_composer_scope",
+                side_effect=contextlib.nullcontext,
+            ),
         ):
             result = call_tool(
                 "agent_start", {"agent": "a", "cwd": "/tmp/work", "prompt": "hi"}
             )
 
         self.assertEqual(result["results"][0]["agent"], "a1")
-        self.assertEqual(result["results"][0]["status"], "started")
+        self.assertEqual(result["results"][0].get("status"), "started", result)
         self.assertEqual(
             result["results"][0]["auth_gate"]["auth_state"], "present_regular"
         )
         self.assertEqual(
             events,
-            [("lock", "a1"), ("unlock", "a1")],
+            [("lock", "a1"), ("start", "a1"), ("unlock", "a1")],
         )
         mock_claim.assert_called_once_with("a1")
         mock_start_agent.assert_called_once_with(
@@ -39647,7 +39662,10 @@ google_accounts:
                 {"code": "session_metrics_unavailable", "title": "coverage unavailable"}
             ],
         }
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+        ):
             home = Path(tmpdir)
             runner = home / "codex"
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -55417,7 +55435,10 @@ def test_d244_send_agent_blocks_toctou_mismatched_runner_evidence_before_tmux_ef
 
 
 def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+    ):
         root = Path(tmpdir)
         runner = root / "codex"
         runner.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -55437,6 +55458,12 @@ def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
         def red_evidence(**_kwargs: object) -> UsageEvidenceV2:
             assert events == ["log-prepared", "scope-prepared"]
             return _d204_model_invocability_evidence(projection_status="stale")
+
+        def prepare_scope(session: str, _runner: object, *, held_native: bool):
+            assert session == "a1-session"
+            assert not held_native
+            events.append("scope-prepared")
+            return object(), SimpleNamespace(socket_name="d204-socket")
 
         with contextlib.ExitStack() as patch_stack:
             patch_stack.enter_context(
@@ -55523,10 +55550,7 @@ def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
                 patch.object(
                     server_module,
                     "_g5_start_scope",
-                    side_effect=lambda *_args: (
-                        events.append("scope-prepared") or object(),
-                        SimpleNamespace(socket_name="d204-socket"),
-                    ),
+                    side_effect=prepare_scope,
                 )
             )
             patch_stack.enter_context(
@@ -55548,6 +55572,7 @@ def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
             ) as raised:
                 server_module._start_agent_unlocked(
                     "a1",
+                    cwd=tmpdir,
                     lease=lease,
                     release_lease_on_failure=True,
                 )
