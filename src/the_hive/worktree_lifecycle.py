@@ -3233,10 +3233,14 @@ class WorktreeLifecycleStore:
         if type(binding) is not WorktreeBinding:
             raise WorktreeLifecycleError("worktree_binding_invalid")
         _validate_live_binding(binding)
-        key = _binding_key(binding)
         with self._owner_entry(read_only=True):
             document = self._read_locked()
-            tree = self._get_tree(document, key, binding, create=False)
+        return self._use_status_from_document(document, binding)
+
+    def _use_status_from_document(
+        self, document: dict[str, object], binding: WorktreeBinding
+    ) -> WorktreeUseStatus:
+        tree = self._get_tree(document, _binding_key(binding), binding, create=False)
         if tree is None:
             return WorktreeUseStatus(None, False, False)
         in_use = bool(tree["active_uses"])
@@ -3297,6 +3301,21 @@ class WorktreeLifecycleStore:
         )
 
     def binding_for_source(self, source: Path) -> WorktreeBinding | None:
+        binding, _document = self._read_source_binding(source)
+        return binding
+
+    def source_use_status(
+        self, source: Path
+    ) -> tuple[WorktreeBinding, WorktreeUseStatus] | None:
+        """Observe a source's binding and use at the same owner revision."""
+        binding, document = self._read_source_binding(source)
+        if binding is None:
+            return None
+        return binding, self._use_status_from_document(document, binding)
+
+    def _read_source_binding(
+        self, source: Path
+    ) -> tuple[WorktreeBinding | None, dict[str, object]]:
         if not isinstance(source, Path) or not source.is_absolute():
             raise WorktreeLifecycleError("worktree_binding_invalid")
         canonical = source.resolve(strict=True)
@@ -3335,9 +3354,9 @@ class WorktreeLifecycleStore:
         if len(matches) > 1:
             raise WorktreeLifecycleError("worktree_binding_ambiguous")
         if not matches or matches[0].origin is None:
-            return None
+            return None, document
         _validate_live_binding(matches[0].binding)
-        return matches[0].binding
+        return matches[0].binding, document
 
     def binding_for_temporary_source(self, source: Path) -> WorktreeBinding | None:
         """Resolve an exact producer path to its persisted project binding."""
