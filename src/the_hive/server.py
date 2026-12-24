@@ -17950,6 +17950,8 @@ def _maintenance_cadence_inputs(observation):
     ):
         raise AgentError("maintenance_light_observation_unqualified")
     rows = []
+    seen = set()
+    available = False
     for row in projects:
         if not isinstance(row, Mapping):
             raise AgentError("maintenance_light_observation_unqualified")
@@ -17958,20 +17960,48 @@ def _maintenance_cadence_inputs(observation):
         if (
             type(project) is not str
             or not project
-            or type(generation) is not str
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", generation) is None
+            or project in seen
             or type(declaration) is not str
             or re.fullmatch(r"sha256:[0-9a-f]{64}", declaration) is None
+        ):
+            raise AgentError("maintenance_light_observation_unqualified")
+        seen.add(project)
+        observations = [
+            row.get(field) for field in ("global_protection", "claims", "filesystem")
+        ]
+        if not all(isinstance(item, Mapping) for item in observations):
+            raise AgentError("maintenance_light_observation_unqualified")
+        reason = observations[0].get("reason")
+        if (
+            generation is None
+            and reason in (
+                "maintenance_project_owner_unavailable",
+                "storage_root_unavailable",
+                "repository_root_unavailable",
+            )
+            and all(
+                item.get("state") == "unknown"
+                and item.get("value") is None
+                and item.get("source") == "maintenance_registry"
+                and item.get("reason") == reason
+                for item in observations
+            )
+        ):
+            # A returning project changes the inventory binding.
+            rows.append((project, None, declaration, reason))
+            continue
+        if (
+            type(generation) is not str
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", generation) is None
             or any(
-                not isinstance(row.get(field), Mapping)
-                or row[field].get("state") != "known"
-                or row[field].get("value") is None
-                for field in ("global_protection", "claims", "filesystem")
+                item.get("state") != "known" or item.get("value") is None
+                for item in observations
             )
         ):
             raise AgentError("maintenance_light_observation_unqualified")
         rows.append((project, generation, declaration))
-    if len({project for project, _generation, _declaration in rows}) != len(rows):
+        available = True
+    if not available:
         raise AgentError("maintenance_light_observation_unqualified")
     return _maintenance_json_digest(
         {

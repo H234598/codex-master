@@ -1080,7 +1080,9 @@ def test_worktree_lifecycle_read_only_fallback_does_not_create_state(
     assert not state_root.exists()
 
 
-def _make_full_maintenance_due(monkeypatch: pytest.MonkeyPatch) -> None:
+def _make_full_maintenance_due(
+    monkeypatch: pytest.MonkeyPatch, *, unavailable: tuple[dict[str, object], ...] = (),
+) -> None:
     from the_hive.storage_policy import STORAGE_POLICY
 
     project = {
@@ -1092,7 +1094,7 @@ def _make_full_maintenance_due(monkeypatch: pytest.MonkeyPatch) -> None:
         project[field] = {"state": "known", "value": {}}
     monkeypatch.setattr(
         server_module, "_worktree_maintenance_status",
-        lambda: {"operation": "status", "projects": [project]},
+        lambda: {"operation": "status", "projects": [project, *unavailable]},
     )
     clock = {"boot": "11111111-1111-1111-1111-111111111111", "wall": 1, "mono": 0}
     monkeypatch.setattr(server_module, "_maintenance_cadence_clock", lambda: dict(clock))
@@ -1101,8 +1103,11 @@ def _make_full_maintenance_due(monkeypatch: pytest.MonkeyPatch) -> None:
     clock["mono"] += STORAGE_POLICY.full_check_interval_seconds * 1_000_000_000
 
 
+@pytest.mark.parametrize(
+    "absence_reason", [None, "maintenance_project_owner_unavailable", "storage_root_unavailable"]
+)
 def test_worktree_maintenance_run_without_approval_never_applies(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, absence_reason: str | None,
 ) -> None:
     preview = {
         "contract_digest": "sha256:" + "a" * 64,
@@ -1126,11 +1131,49 @@ def test_worktree_maintenance_run_without_approval_never_applies(
         server_module, "_apply_worktree_by_id", lambda *args: applied.append(args)
     )
 
-    _make_full_maintenance_due(monkeypatch)
+    unavailable = (
+        () if absence_reason is None else (_maintenance_unavailable_project(absence_reason),)
+    )
+    _make_full_maintenance_due(monkeypatch, unavailable=unavailable)
     result = server_module._run_worktree_maintenance()
 
     assert result["reason"] == "maintenance_approval_required"
+    assert result["inventory_observed"] is True
     assert applied == []
+
+
+def _maintenance_unavailable_project(reason: str) -> dict[str, object]:
+    observation = {
+        "state": "unknown", "value": None, "source": "maintenance_registry", "reason": reason,
+    }
+    return {
+        "repository_id": "offline",
+        "registry_generation": None,
+        "maintenance_declaration_digest": "sha256:" + "e" * 64,
+        **dict.fromkeys(("global_protection", "claims", "filesystem"), observation),
+    }
+
+
+def test_maintenance_cadence_rechecks_returned_project_and_rejects_changed_binding():
+    absent = _maintenance_unavailable_project("repository_root_unavailable")
+    present = {
+        **absent,
+        "repository_id": "codex-master",
+        "registry_generation": "sha256:" + "c" * 64,
+        **dict.fromkeys(
+            ("global_protection", "claims", "filesystem"), {"state": "known", "value": {}},
+        ),
+    }
+    inputs = server_module._maintenance_cadence_inputs
+    before = inputs({"operation": "status", "projects": [present, absent]})
+    after = inputs({
+        "operation": "status", "projects": [present, {**present, "repository_id": "offline"}],
+    })
+
+    assert before != after
+    changed = _maintenance_unavailable_project("storage_common_git_changed")
+    with pytest.raises(server_module.AgentError, match="maintenance_light_observation_unqualified"):
+        inputs({"operation": "status", "projects": [present, changed]})
 
 
 def test_worktree_maintenance_run_with_incomplete_caller_coverage_never_applies(
