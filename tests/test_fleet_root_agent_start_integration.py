@@ -2842,6 +2842,54 @@ def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monk
         os.close(known_pidfd)
 
 
+@pytest.mark.parametrize("process_end,family_end", [(True, True), (False, False), (True, False)])
+def test_worker_watch_requires_runtime_end_after_readback_disconnect(monkeypatch, process_end, family_end):
+    root = system_bus
+    activity = object()
+    events = []
+    errors = []
+
+    def collect(_cancelled):
+        raise root.NativeCodexReadbackError("native_codex_readback_unconfirmed")
+
+    def shutdown(how):
+        assert how == socket.SHUT_WR
+        raise BrokenPipeError()
+
+    def require_family(_session, _stop):
+        events.append("family")
+        if not family_end:
+            raise root.RootSystemBusError("root_agent_managed_cleanup_unconfirmed")
+
+    host = SimpleNamespace(end_principal_or_agent=lambda ended: events.append(ended))
+    sessions = root._RootManagedPoolSessions(host)
+    session = SimpleNamespace(
+        confirm_worker_exit=lambda: events.append("return"),
+        collect_review=None,
+        collect_worker=collect,
+        stream=SimpleNamespace(shutdown=shutdown),
+        pending_delivery=None,
+        close=lambda: events.append("close"),
+    )
+    monkeypatch.setattr(root, "_report_control2_failure", errors.append)
+    monkeypatch.setattr(root, "_require_worker_family_exit", require_family)
+    monkeypatch.setattr(sessions, "_wait_managed_exit", lambda _session: process_end)
+    sessions._watchers["account"] = None, session
+    try:
+        sessions._watch("account", session, activity)
+        expected = ["family"] if process_end else []
+        expected.append("close")
+        if family_end:
+            expected.extend(("return", activity))
+        assert events == expected
+        assert ("account" in sessions._watchers) is not family_end
+        assert [type(error) for error in errors[:2]] == [root.NativeCodexReadbackError, BrokenPipeError]
+        assert len(errors) == (2 if family_end else 3)
+    finally:
+        sessions._watchers.clear()
+        sessions.close()
+
+
 @pytest.mark.parametrize(
     "mode", ("authorized", "deadline", "future_deadline", "expired", "request_id",
              "foreign_sender", "oversize", "permissive", "no_passcred"),
