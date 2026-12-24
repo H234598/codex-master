@@ -4630,8 +4630,15 @@ class _RootManagedPoolSessions:
                         _report_control2_failure(error)
                 else:
                     if session.collect_worker is not None:
-                        session.collect_worker(self._cancel_reviews)
-                        session.stream.shutdown(socket.SHUT_WR)
+                        try:
+                            session.collect_worker(self._cancel_reviews)
+                        except (NativeCodexReadbackError, OSError) as error:
+                            _report_control2_failure(error)
+                        try:
+                            session.stream.shutdown(socket.SHUT_WR)
+                        except OSError as error:
+                            _report_control2_failure(error)
+                    # The transport can disappear before PID and cgroup exit are observable.
                     exited = self._wait_managed_exit(session)
                     if worker_exit is not None and not exited:
                         _fail("root_agent_managed_cleanup_unconfirmed")
