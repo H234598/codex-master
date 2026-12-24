@@ -5351,7 +5351,7 @@ class ServerHelpersTest(unittest.TestCase):
         }
         first_pipe_entered = threading.Event()
         release_first_pipe = threading.Event()
-        second_waiting_for_admission = threading.Event()
+        second_blocked_by_admission_lock = threading.Event()
         second_called = threading.Event()
         outcomes: dict[str, Any] = {}
         admission_calls = 0
@@ -5399,12 +5399,24 @@ class ServerHelpersTest(unittest.TestCase):
                 self.assertTrue(release_first_pipe.wait(10))
             return subprocess.CompletedProcess(["tmux"], 0, "", "")
 
-        spawn_lock = server_module.spawn_admission_lock
+        flock = server_module.fcntl.flock
 
-        def watch_spawn_lock():
-            if threading.current_thread() is second:
-                second_waiting_for_admission.set()
-            return spawn_lock()
+        def watch_spawn_lock(descriptor: int, operation: int) -> None:
+            if (
+                threading.current_thread() is second
+                and operation == server_module.fcntl.LOCK_EX
+                and os.path.samestat(
+                    os.fstat(descriptor), (state / "locks/spawn-admission.lock").stat()
+                )
+            ):
+                try:
+                    flock(descriptor, operation | server_module.fcntl.LOCK_NB)
+                except BlockingIOError:
+                    second_blocked_by_admission_lock.set()
+                else:
+                    flock(descriptor, server_module.fcntl.LOCK_UN)
+                    self.fail("second start acquired admission before first publication")
+            flock(descriptor, operation)
 
         previous = server_module._SPAWN_WARMUP_UNTIL_NS
         try:
@@ -5449,9 +5461,7 @@ class ServerHelpersTest(unittest.TestCase):
                         side_effect=fake_admission,
                     ),
                     patch("the_hive.server._g5_start_scope", side_effect=fake_scope),
-                    patch(
-                        "the_hive.server.spawn_admission_lock", side_effect=watch_spawn_lock
-                    ),
+                    patch.object(server_module.fcntl, "flock", side_effect=watch_spawn_lock),
                     patch("the_hive.server.agent_base_args", return_value=[]),
                     patch("the_hive.server.prune_raw_logs"),
                     patch("the_hive.server.run_tmux", side_effect=fake_tmux),
@@ -5463,7 +5473,7 @@ class ServerHelpersTest(unittest.TestCase):
                         if not first_pipe_entered.wait(10):
                             self.fail(f"first start did not reach pipe-pane: {outcomes!r}")
                         second.start()
-                        self.assertTrue(second_waiting_for_admission.wait(10), outcomes)
+                        self.assertTrue(second_blocked_by_admission_lock.wait(10), outcomes)
                         self.assertFalse(second_called.is_set())
                     finally:
                         release_first_pipe.set()
