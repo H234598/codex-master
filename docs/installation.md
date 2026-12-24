@@ -116,10 +116,26 @@ test "$(/usr/bin/stat -c '%u:%a:%h' \
 actual=$(/usr/bin/sha256sum \
   "$STAGE_DIR/the-hive-hook-abi-v1-install" | /usr/bin/cut -d ' ' -f 1)
 test "$actual" = "$APPROVED_HOOK_INSTALLER_SHA256"
-/usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B \
-  "$STAGE_DIR/the-hive-hook-abi-v1-install" --inspect-root-state
-# Compare root_state_sha256 from that complete read-only result with the
-# independently reviewed APPROVED_ROOT_STATE_SHA256 before continuing.
+(umask 077
+ /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B \
+   "$STAGE_DIR/the-hive-hook-abi-v1-install" --inspect-root-state \
+   > "$STAGE_DIR/root-state-before.json")
+```
+
+Verify that this complete read-only result has the reviewed
+`APPROVED_ROOT_STATE_SHA256`. Before invoking the installer, retain the
+unchanged `root-state-before.json` in the protected, durable release evidence
+for this generation and verify it by reading the retained copy. Keep the
+document accessible to the Root operator for as long as a committed marker
+references its digest. The staging directory under `/run` is lost at reboot.
+The Root owner's `--rebind-committed-root-state` mode reads the complete
+`RootHookAbiStateSnapshotV1` document from standard input and validates it
+against the committed marker. A digest or a snapshot taken after installation
+cannot substitute for that document.
+
+Continue in the same Root shell after the durable copy is verified.
+
+```sh
 /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/python3 -I -B \
   "$STAGE_DIR/the-hive-hook-abi-v1-install" \
   --uid "$APPROVED_UID" \
