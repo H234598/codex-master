@@ -1109,9 +1109,19 @@ def test_global_pilot_readiness_fail_closes_ambiguous_conflicting_mapping_and_ru
     assert readiness.candidate_count == 0
 
 
-@pytest.mark.parametrize("sol_eligible", (True, False))
-def test_pilot_readiness_reports_missing_sol_proof_alongside_worker_proof(
-    monkeypatch, sol_eligible,
+@pytest.mark.parametrize(
+    ("sol_eligible", "worker_model", "expected_reasons"),
+    (
+        (True, "gpt-6-luna", ("model_capability_missing",)),
+        (False, "gpt-6-luna", ("pool_authority_unready", "model_policy_mismatch")),
+        (True, "gpt-6-sol", ("model_policy_mismatch",)),
+    ),
+)
+def test_pilot_readiness_classifies_worker_proof_when_leadership_proof_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    sol_eligible: bool,
+    worker_model: str,
+    expected_reasons: tuple[str, ...],
 ):
     classes, config, models = _pilot_configuration()
     evidence = _pilot_readiness_evidence(status="partial", model_id="gpt-6-luna")
@@ -1131,7 +1141,9 @@ def test_pilot_readiness_reports_missing_sol_proof_alongside_worker_proof(
         ),
         model_invocability=replace(
             evidence.model_invocability,
-            capabilities=(replace(capability, account_id="worker-pool"),),
+            capabilities=(
+                replace(capability, account_id="worker-pool", model_id=worker_model),
+            ),
         ),
     )
     monkeypatch.setattr(
@@ -1142,11 +1154,6 @@ def test_pilot_readiness_reports_missing_sol_proof_alongside_worker_proof(
     )
     assert readiness.pilot == "blocked"
     assert readiness.candidate_count == 0
-    expected_reasons = (
-        ("model_capability_missing",)
-        if sol_eligible
-        else ("pool_authority_unready", "model_policy_mismatch")
-    )
     assert readiness.reason_codes == expected_reasons
 
 

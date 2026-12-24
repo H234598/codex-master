@@ -650,10 +650,9 @@ def _global_pilot_readiness_for_reader_fields(
             ):
                 policy_mismatch = True
                 definition = model_registry.get_exact(capability.model_id)
-                if definition is None or (
-                    definition.provider == authority.provider
-                    and definition.family in authority.allowed_model_families
-                    and (definition.provider, definition.family) in leadership_routes
+                if (
+                    definition is None
+                    or (definition.provider, definition.family) in leadership_routes
                 ):
                     invalid_model_capability = True
                 continue
