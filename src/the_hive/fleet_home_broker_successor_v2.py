@@ -480,6 +480,7 @@ def apply_prepared_teamlead_enrollment(
     from the_hive.fleet_root_system_bus import _pid1_now
     from the_hive.fleet_v1_boot_owner import (
         _PlannedTeamleadPoolEnrollment,
+        _managed_runner_overlay_absent,
         _plan_teamlead_pool_enrollment,
         _require_worker_home_parent,
     )
@@ -552,10 +553,12 @@ def apply_prepared_teamlead_enrollment(
             if staged is None:
                 raise stage._InstallStageError(error)
             staged_pin = stage._read_host_asset_pin(root, staged, _OWNER)
+            unit = agent_unit_name_for_mcs(evidence["mcs_pair"])
             if (
                 list(staged_pin.identity) != replacement["file"]
                 or staged_pin.sha256 != evidence["candidate_registry_sha256"]
-                or not _idle_masked_teamlead_unit(agent_unit_name_for_mcs(evidence["mcs_pair"]), deadline_ns)
+                or not _managed_runner_overlay_absent(root, unit)
+                or not _idle_masked_teamlead_unit(unit, deadline_ns)
             ):
                 raise stage._InstallStageError(error)
             base = selection._regular_pool_base_bytes(

@@ -146,9 +146,11 @@ def test_only_teamlead_installation_planning_can_offer_a_verified_masked_slot(tm
     parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         deadline = monotonic_ns() + 1_000_000_000
-        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline, allow_masked=True) == "c311,c634"
+        assert owner._available_managed_runner_slot(
+            principal, parent, parent, deadline_ns=deadline, allow_masked=True,
+        ) == "c311,c634"
         with pytest.raises(owner.BoundedProcessError, match="unit is masked"):
-            owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline)
+            owner._available_managed_runner_slot(principal, parent, parent, deadline_ns=deadline)
     finally:
         os.close(parent)
 
@@ -167,12 +169,51 @@ def test_teamlead_planning_skips_an_enrolled_slot_without_a_home(tmp_path, monke
     parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         deadline = monotonic_ns() + 1_000_000_000
-        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline) == expected_collision
+        assert owner._available_managed_runner_slot(
+            principal, parent, parent, deadline_ns=deadline,
+        ) == expected_collision
         checked.clear()
         alternative = owner._available_managed_runner_slot(
-            principal, parent, deadline_ns=deadline, excluded=frozenset({expected_collision}),
+            principal, parent, parent, deadline_ns=deadline, excluded=frozenset({expected_collision}),
         )
         assert alternative and alternative != expected_collision
+        assert checked == [owner.root.agent_unit_name_for_mcs(alternative)]
+    finally:
+        os.close(parent)
+
+
+@pytest.mark.parametrize(("principal_prefix", "symlink"), (("dw-", False), ("tl-", True)))
+def test_managed_runner_allocation_skips_a_slot_with_a_retained_role_overlay(
+    tmp_path, monkeypatch, principal_prefix, symlink,
+):
+    owner = fleet_v1_boot_owner
+    principal = principal_prefix + "3" * 32
+    checked = []
+
+    def observe(unit):
+        checked.append(unit)
+        return "", "", "retired"
+
+    lease_parent = owner._lease_parent
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", observe)
+    monkeypatch.setattr(owner, "_lease_parent", lambda fd, path, _owner: (
+        lease_parent(fd, path, (os.geteuid(), os.getegid()))
+    ))
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = monotonic_ns() + 1_000_000_000
+        candidate = owner._available_managed_runner_slot(principal, parent, parent, deadline_ns=deadline)
+        assert candidate is not None
+        previous_unit = owner.root.agent_unit_name_for_mcs(candidate)
+        overlay = tmp_path / owner.root._worker_openai_drop_in_path(previous_unit).lstrip("/")
+        overlay.parent.mkdir(parents=True)
+        if symlink:
+            overlay.symlink_to("missing")
+        else:
+            overlay.write_text("[Service]\nPrivateNetwork=yes\n")
+        checked.clear()
+        alternative = owner._available_managed_runner_slot(principal, parent, parent, deadline_ns=deadline)
+        assert alternative and alternative != candidate
         assert checked == [owner.root.agent_unit_name_for_mcs(alternative)]
     finally:
         os.close(parent)
@@ -742,7 +783,9 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
             _lease_current_snapshot=lambda: nullcontext(harness.registry.snapshot),
             _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: _encode_state(harness.backend.read())),
         )
-        authority = boot._InstalledWorkerProjectAuthority(1, directory, directory, registry, b"release", None, (1000, 1000))
+        authority = boot._InstalledWorkerProjectAuthority(
+            directory, directory, directory, registry, b"release", None, (1000, 1000),
+        )
         monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
         query = WorkerProjectReservationQuery(
             WorkerAssignmentQuery(

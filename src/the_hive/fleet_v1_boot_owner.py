@@ -1541,11 +1541,20 @@ class _WorkerProjectPlanOrder:
             raise root.RootSystemBusError("root_worker_project_plan_unverified") from error
 
 
+def _managed_runner_overlay_absent(pid1_root: int, unit: str) -> bool:
+    try:
+        with _lease_parent(pid1_root, root._worker_openai_drop_in_path(unit), (0, 0)) as (parent, name):
+            return LocalFleetHomeV2Filesystem()._lstat_absent(parent, name)
+    except FileNotFoundError:
+        return True
+
+
 def _available_managed_runner_slot(
-    principal_id: str, home_parent: int, *, deadline_ns: int, excluded: frozenset[str] = frozenset(),
+    principal_id: str, home_parent: int, pid1_root: int, *,
+    deadline_ns: int, excluded: frozenset[str] = frozenset(),
     allow_masked: bool = False,
 ) -> str | None:
-    """Find a candidate with no Home and no live unit under the caller's owner lease."""
+    """Find a slot with no Home, prior role overlay or live unit under the owner lease."""
     filesystem = LocalFleetHomeV2Filesystem()
     for attempt in range(32):
         root._pid1_now(deadline_ns)
@@ -1563,6 +1572,8 @@ def _available_managed_runner_slot(
         if not filesystem._lstat_absent(home_parent, home):
             continue
         unit = root.agent_unit_name_for_mcs(pair)
+        if not _managed_runner_overlay_absent(pid1_root, unit):
+            continue
         try:
             idle = worker_service_unit_snapshot(unit) in (("", "", "retired"), ("", "", "not-found"))
         except BoundedProcessError:
@@ -1634,7 +1645,7 @@ def plan_worker_project_once(
                 root._fail("root_worker_project_plan_unverified")
             require_broker()
             pair = _available_managed_runner_slot(
-                query.worker_id, authority.home_parent, deadline_ns=deadline_ns,
+                query.worker_id, authority.home_parent, authority.pid1_root, deadline_ns=deadline_ns,
                 excluded=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
             )
             if pair is None:
@@ -1779,8 +1790,11 @@ def _plan_teamlead_pool_enrollment(
     slot = confirmed_masked_slot
     if slot is None:
         slot = _available_managed_runner_slot(
-            principal_id, home_parent, deadline_ns=deadline_ns, allow_masked=True, excluded=excluded_slots,
+            principal_id, home_parent, pid1_root, deadline_ns=deadline_ns, allow_masked=True,
+            excluded=excluded_slots,
         )
+    elif not _managed_runner_overlay_absent(pid1_root, root.agent_unit_name_for_mcs(slot)):
+        root._fail("root_teamlead_pool_slot_unavailable")
     if slot is None:
         root._fail("root_teamlead_pool_slot_unavailable")
     slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)

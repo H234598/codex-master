@@ -192,6 +192,19 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
                     pytest.fail("the journaled replacement must survive credential rotation")
 
                 monkeypatch.setattr(fleet_v1_boot_owner, "_plan_teamlead_pool_enrollment", expired_plan)
+                with monkeypatch.context() as blocked:
+                    overlay_observations = []
+
+                    def retained_overlay(fd, unit):
+                        overlay_observations.append((fd, unit))
+                        return False
+
+                    blocked.setattr(fleet_v1_boot_owner, "_managed_runner_overlay_absent", retained_overlay)
+                    with pytest.raises(stage._InstallStageError, match="host_teamlead_pool_publication_unverified"):
+                        publish()
+                    assert overlay_observations == [(root_fd, successor.agent_unit_name_for_mcs(evidence["mcs_pair"]))]
+                    assert registry_path.read_bytes() == before_registry
+                    assert successor._read(journal_fd, name) == pending
             if interrupt == "foreign_inode":
                 foreign = root / "foreign"
                 foreign.write_bytes(after_registry)
