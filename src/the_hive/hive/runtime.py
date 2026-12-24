@@ -599,10 +599,12 @@ def _global_pilot_readiness_for_reader_fields(
         for model in model_policies
         if (route := _pilot_model_route(class_policy, model, model_registry)) is not None
     }
-    unproven_routes: set[tuple[str, str]] = set()
+    leadership_routes = set(model_routes.values())
+    missing_model_evidence = False
     matched_mapping = False
     unready_pool = False
     uninvocable = False
+    invalid_model_capability = False
     policy_mismatch = False
     candidates = 0
     for authority in authorities:
@@ -635,10 +637,9 @@ def _global_pilot_readiness_for_reader_fields(
             capability for capability in projection.capabilities
             if capability.account_id == authority.account_id
         )
-        if not account_capabilities:
-            unproven_routes.update(
-                (authority.provider, family) for family in authority.allowed_model_families
-            )
+        unproven_routes = leadership_routes.intersection(
+            (authority.provider, family) for family in authority.allowed_model_families
+        )
         for capability in account_capabilities:
             matched_mapping = True
             route = model_routes.get(capability.model_id)
@@ -648,18 +649,28 @@ def _global_pilot_readiness_for_reader_fields(
                 or route[1] not in authority.allowed_model_families
             ):
                 policy_mismatch = True
+                definition = model_registry.get_exact(capability.model_id)
+                if definition is None or (
+                    definition.provider == authority.provider
+                    and definition.family in authority.allowed_model_families
+                    and (definition.provider, definition.family) in leadership_routes
+                ):
+                    invalid_model_capability = True
                 continue
+            unproven_routes.discard(route)
             if (
                 capability.meter_visible is not True
                 or capability.catalog_visible is not True
                 or capability.supported_in_api is not True
             ):
                 policy_mismatch = True
+                invalid_model_capability = True
                 continue
             if capability.runner_invocable is not True:
                 uninvocable = True
                 continue
             candidates += 1
+        missing_model_evidence |= bool(unproven_routes)
 
     if candidates:
         return _global_pilot_readiness(
@@ -668,7 +679,7 @@ def _global_pilot_readiness_for_reader_fields(
             freshness="fresh",
             candidate_count=candidates,
         )
-    if unproven_routes.intersection(model_routes.values()):
+    if missing_model_evidence and not (uninvocable or invalid_model_capability):
         return _global_pilot_readiness(
             pilot="blocked",
             generation_id=generation_id,

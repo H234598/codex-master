@@ -1127,7 +1127,7 @@ def test_pilot_readiness_reports_missing_sol_proof_alongside_worker_proof(
         accounts=(account, replace(account, account_id="worker-pool")),
         pool_authorities=(
             replace(authority, hive_available=sol_eligible),
-            replace(authority, account_id="worker-pool", allowed_model_families=("luna", "sol")),
+            replace(authority, account_id="worker-pool", allowed_model_families=("luna",)),
         ),
         model_invocability=replace(
             evidence.model_invocability,
@@ -1148,6 +1148,50 @@ def test_pilot_readiness_reports_missing_sol_proof_alongside_worker_proof(
         else ("pool_authority_unready", "model_policy_mismatch")
     )
     assert readiness.reason_codes == expected_reasons
+
+
+@pytest.mark.parametrize(
+    ("sol_proof", "expected_pilot", "expected_reason"),
+    (
+        (None, "blocked", "model_capability_missing"),
+        ({"runner_invocable": False}, "blocked", "model_uninvocable"),
+        ({"supported_in_api": False}, "blocked", "model_policy_mismatch"),
+        ({}, "ready", None),
+    ),
+)
+def test_pilot_readiness_checks_proof_for_each_eligible_leadership_route(
+    monkeypatch, sol_proof, expected_pilot, expected_reason,
+):
+    classes, config, models = _pilot_configuration()
+    evidence = _pilot_readiness_evidence(model_id="gpt-6-luna")
+    (account,) = evidence.accounts
+    (authority,) = evidence.pool_authorities
+    (luna,) = evidence.model_invocability.capabilities
+    accounts = (account,)
+    authorities = (authority,)
+    capabilities = (luna,)
+    if sol_proof is not None:
+        # A second eligible account still waits for a Sol proof.
+        accounts += (replace(account, account_id="waiting-pool"),)
+        authorities += (replace(authority, account_id="waiting-pool"),)
+        capabilities += (replace(luna, model_id="gpt-6-sol", **sol_proof),)
+    evidence = replace(
+        evidence, accounts=accounts, pool_authorities=authorities,
+        model_invocability=replace(evidence.model_invocability, capabilities=capabilities),
+    )
+    monkeypatch.setattr(
+        "the_hive.hive.runtime.read_usage_evidence_v2", lambda *, clock: evidence,
+    )
+    readiness = _read_global_pilot_readiness_for_config(
+        config=config, classes=classes, model_registry=models, now=lambda: NOW,
+    )
+    assert readiness.pilot == expected_pilot
+    if expected_reason is None:
+        assert readiness.reason_codes == ()
+    else:
+        assert expected_reason in readiness.reason_codes
+        if sol_proof is not None:
+            assert "model_capability_missing" not in readiness.reason_codes
 
 
 def test_global_pilot_diagnostic_readiness_never_turns_runtime_authority_green(
