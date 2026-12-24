@@ -759,9 +759,16 @@ class WorkerSpawnLedgerStore(SpawnLedgerStatePort):
 
     def read(self) -> SpawnLedgerStateV2:
         self._require_owner_process()
-        with self._local_lock:
+        # A Worker start requalifies its ticket while holding the Registry read.
+        # A concurrent CAS may hold the local lock while waiting for the state lock.
+        borrowing = self._state._holds_pinned_read(self._lock_identity)
+        if not self._local_lock.acquire(blocking=not borrowing):
+            raise WorkerSpawnLedgerStoreError("spawn_ledger_unavailable")
+        try:
             try:
-                with self._state.existing_pinned_locked(self._lock_identity):
+                with self._state.existing_pinned_locked(
+                    self._lock_identity, borrow_read=borrowing,
+                ):
                     current = self._read_current()
             except BaseException as exc:
                 self._can_reuse_tickets = False
@@ -773,6 +780,8 @@ class WorkerSpawnLedgerStore(SpawnLedgerStatePort):
             self._observed = current
             self._can_reuse_tickets = True
             return current
+        finally:
+            self._local_lock.release()
 
     def compare_and_swap(
         self, expected_revision: LedgerRevision, replacement: SpawnLedgerStateV2

@@ -5189,7 +5189,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             )
 
     def _require_worker_teamlead_enabled(self, runtime_teamlead_id: str) -> None:
-        with self._registry._lease_current_snapshot() as snapshot:
+        with self._registry._lease_current_snapshot(borrow_read=True) as snapshot:
             row = next(
                 (item for item in snapshot.runtime_principals if type(item) is FleetRuntimePrincipalV2
                  and item.principal_id == runtime_teamlead_id),

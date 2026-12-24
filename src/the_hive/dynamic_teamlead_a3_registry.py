@@ -525,26 +525,26 @@ class RootFleetV2RegistryStore:
             )
             raise RootFleetV2RegistryError(reason) from None
 
-    def load(self) -> FleetSnapshotV2:
-        with self._lease_current_snapshot(nonblocking=False) as snapshot:
+    def load(self, *, borrow_read: bool = False) -> FleetSnapshotV2:
+        with self._lease_current_snapshot(nonblocking=False, borrow_read=borrow_read) as snapshot:
             return snapshot
 
     def _lease_current_snapshot(
-        self, *, nonblocking: bool = True
+        self, *, nonblocking: bool = True, borrow_read: bool = False,
     ) -> _ExistingReadContext:
         """Keep the confirmed Registry generation under its shared owner lock."""
         return _ExistingReadContext(
-            self._current_snapshot_locked(nonblocking=nonblocking)
+            self._current_snapshot_locked(nonblocking=nonblocking, borrow_read=borrow_read)
         )
 
     @contextmanager
     def _current_snapshot_locked(
-        self, *, nonblocking: bool
+        self, *, nonblocking: bool, borrow_read: bool,
     ) -> Iterator[FleetSnapshotV2]:
         caller_failed = False
         try:
             with self._state.existing_pinned_locked(
-                self._lock_identity, nonblocking=nonblocking
+                self._lock_identity, nonblocking=nonblocking, borrow_read=borrow_read,
             ):
                 snapshot = _decode_pool_snapshot(self._read_bytes())
                 try:
@@ -570,7 +570,8 @@ class RootFleetV2RegistryStore:
         if not principal_id.startswith("dw-"):
             raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
         return _DynamicWorkerRegistryPortV1(
-            self.load, partial(self._commit_snapshot, worker_principal_id=principal_id),
+            partial(self.load, borrow_read=True),
+            partial(self._commit_snapshot, worker_principal_id=principal_id),
         )
 
     def _require_worker_registry_transition(

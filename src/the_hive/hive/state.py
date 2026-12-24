@@ -2230,6 +2230,7 @@ class HiveStateStore:
         *,
         exclusive: bool = False,
         nonblocking: bool = False,
+        borrow_read: bool = False,
     ) -> Any:
         """Use the already registered state lock for one read or mutation."""
 
@@ -2242,6 +2243,8 @@ class HiveStateStore:
             or expected_lock_identity[1] == 0
             or type(exclusive) is not bool
             or type(nonblocking) is not bool
+            or type(borrow_read) is not bool
+            or (borrow_read and exclusive)
         ):
             raise HiveStateError("state_read_lock_changed")
         return _ExistingReadContext(
@@ -2249,7 +2252,18 @@ class HiveStateStore:
                 identity=expected_lock_identity,
                 exclusive=exclusive,
                 nonblocking=nonblocking,
+                borrow_read=borrow_read,
             )
+        )
+
+    def _holds_pinned_read(self, identity: tuple[int, int]) -> bool:
+        return any(
+            not witness and not exclusive and pinned == identity
+            and pid == os.getpid() and thread is current_thread()
+            and owner._root_identity == self._root_identity
+            and owner._lock_path == self._lock_path
+            for owner, pid, thread, _root, _lock, witness, pinned, exclusive
+            in _EXISTING_STATE_LOCKS.get()
         )
 
     @contextlib.contextmanager
@@ -2286,6 +2300,7 @@ class HiveStateStore:
         identity: tuple[int, int] | None = None,
         exclusive: bool = False,
         nonblocking: bool = False,
+        borrow_read: bool = False,
     ) -> Any:
         """Borrow only existing lock inodes; never initialize or repair state."""
         if exclusive:
@@ -2298,6 +2313,13 @@ class HiveStateStore:
             local_locks.values = held
         key = (pid, self._root_identity) if witness else str(self._lock_path)
         if key in held:
+            if borrow_read and identity is not None and self._holds_pinned_read(identity):
+                self._held_root_descriptor()
+                try:
+                    yield self
+                finally:
+                    self._held_root_descriptor()
+                return
             raise HiveStateError("state_read_lock_already_held")
         if witness:
             process_guard = contextlib.nullcontext()
