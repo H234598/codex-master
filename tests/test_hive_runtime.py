@@ -1109,6 +1109,47 @@ def test_global_pilot_readiness_fail_closes_ambiguous_conflicting_mapping_and_ru
     assert readiness.candidate_count == 0
 
 
+@pytest.mark.parametrize("sol_eligible", (True, False))
+def test_pilot_readiness_reports_missing_sol_proof_alongside_worker_proof(
+    monkeypatch, sol_eligible,
+):
+    classes, config, models = _pilot_configuration()
+    evidence = _pilot_readiness_evidence(status="partial", model_id="gpt-6-luna")
+    (account,) = evidence.accounts
+    quota = usage_snapshot.CurrentQuotaV2(
+        NOW - timedelta(minutes=1), NOW + timedelta(minutes=14), 72.0,
+    )
+    account = replace(account, current_quota=quota)
+    (authority,) = evidence.pool_authorities
+    (capability,) = evidence.model_invocability.capabilities
+    evidence = replace(
+        evidence,
+        accounts=(account, replace(account, account_id="worker-pool")),
+        pool_authorities=(
+            replace(authority, hive_available=sol_eligible),
+            replace(authority, account_id="worker-pool", allowed_model_families=("luna", "sol")),
+        ),
+        model_invocability=replace(
+            evidence.model_invocability,
+            capabilities=(replace(capability, account_id="worker-pool"),),
+        ),
+    )
+    monkeypatch.setattr(
+        "the_hive.hive.runtime.read_usage_evidence_v2", lambda *, clock: evidence,
+    )
+    readiness = _read_global_pilot_readiness_for_config(
+        config=config, classes=classes, model_registry=models, now=lambda: NOW,
+    )
+    assert readiness.pilot == "blocked"
+    assert readiness.candidate_count == 0
+    expected_reasons = (
+        ("model_capability_missing",)
+        if sol_eligible
+        else ("pool_authority_unready", "model_policy_mismatch")
+    )
+    assert readiness.reason_codes == expected_reasons
+
+
 def test_global_pilot_diagnostic_readiness_never_turns_runtime_authority_green(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

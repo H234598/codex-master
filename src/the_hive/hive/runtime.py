@@ -78,7 +78,9 @@ from the_hive.runtime_layout import (
     validate_runtime_metadata,
 )
 from the_hive.agent_resolver import (
+    AgentClassPolicy,
     LEADERSHIP_CLASS_IDS,
+    ModelPolicy,
     REASONING_RANK,
     policies_from_catalogs,
     validate_canonical_agent_tuple,
@@ -361,6 +363,21 @@ def _pilot_class_id(
     return class_id
 
 
+def _pilot_model_route(
+    class_policy: AgentClassPolicy, model: ModelPolicy, registry: ModelPolicyRegistry,
+) -> tuple[str, str] | None:
+    definition = registry.get_exact(model.model_id)
+    if definition is None:
+        return None
+    try:
+        validate_canonical_agent_tuple(
+            class_policy, model, "persistent", class_policy.max_reasoning,
+        )
+    except ValueError:
+        return None
+    return definition.provider, model.family
+
+
 def _global_pilot_readiness_for_reader_fields(
     *,
     evidence: UsageEvidenceV2,
@@ -577,7 +594,12 @@ def _global_pilot_readiness_for_reader_fields(
             reason_codes=("model_capability_missing",),
         )
 
-    model_by_id = {item.model_id: item for item in model_policies}
+    model_routes = {
+        model.model_id: route
+        for model in model_policies
+        if (route := _pilot_model_route(class_policy, model, model_registry)) is not None
+    }
+    unproven_routes: set[tuple[str, str]] = set()
     matched_mapping = False
     unready_pool = False
     uninvocable = False
@@ -609,30 +631,22 @@ def _global_pilot_readiness_for_reader_fields(
         ):
             policy_mismatch = True
             continue
-        for capability in projection.capabilities:
-            if capability.account_id != authority.account_id:
-                continue
+        account_capabilities = tuple(
+            capability for capability in projection.capabilities
+            if capability.account_id == authority.account_id
+        )
+        if not account_capabilities:
+            unproven_routes.update(
+                (authority.provider, family) for family in authority.allowed_model_families
+            )
+        for capability in account_capabilities:
             matched_mapping = True
-            model_policy = model_by_id.get(capability.model_id)
-            definition = model_registry.get_exact(capability.model_id)
+            route = model_routes.get(capability.model_id)
             if (
-                model_policy is None
-                or definition is None
-                or definition.provider != authority.provider
+                route is None
+                or route[0] != authority.provider
+                or route[1] not in authority.allowed_model_families
             ):
-                policy_mismatch = True
-                continue
-            if model_policy.family not in authority.allowed_model_families:
-                policy_mismatch = True
-                continue
-            try:
-                validate_canonical_agent_tuple(
-                    class_policy,
-                    model_policy,
-                    "persistent",
-                    class_policy.max_reasoning,
-                )
-            except ValueError:
                 policy_mismatch = True
                 continue
             if (
@@ -653,6 +667,13 @@ def _global_pilot_readiness_for_reader_fields(
             generation_id=generation_id,
             freshness="fresh",
             candidate_count=candidates,
+        )
+    if unproven_routes.intersection(model_routes.values()):
+        return _global_pilot_readiness(
+            pilot="blocked",
+            generation_id=generation_id,
+            freshness="fresh",
+            reason_codes=("model_capability_missing",),
         )
     reasons: list[str] = []
     if not matched_mapping:
