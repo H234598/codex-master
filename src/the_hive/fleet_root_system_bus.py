@@ -5674,10 +5674,13 @@ class _RootAgentStartAttempt(_NonTransferable):
             return session
 
     def _require_active(self) -> None:
+        self._require_managed_authority()
+        self._require_live_attempt()
+
+    def _require_managed_authority(self) -> None:
         check = getattr(self, "_managed_check", None)
         if check is not None:
             check()
-        self._require_live_attempt()
 
     def _require_live_attempt(self) -> None:
         with self._lock:
@@ -6189,7 +6192,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 # The selection owner holds the pinned Registry read through
                 # StartUnit. The dispatcher checks the live attempt again and
                 # PendingStart guards the actual submission under host authority.
-                self._require_active()
+                self._require_managed_authority()
                 job = jobs.submit(self._run_job, adapter, mcs_pair, pending.unit_name)
                 with ExitStack() as stdio_leases:
                     envelope, post, pidfd = self._serve_claim(
