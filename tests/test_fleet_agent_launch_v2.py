@@ -208,20 +208,22 @@ def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
 
 
 @pytest.mark.parametrize(
-    "relay, scope_available, auth_matches, auth_is_protected",
+    "relay, scope_available, auth_matches, auth_is_protected, principal_id",
     [
-        (False, True, True, True),
-        (True, True, True, True),
-        (True, False, True, True),
-        (True, True, False, True),
-        (True, True, True, False),
+        (False, True, True, True, None),
+        (True, True, True, True, "tl-" + "7" * 32),
+        (True, True, True, True, "dw-" + "7" * 32),
+        (True, False, True, True, None),
+        (True, True, False, True, None),
+        (True, True, True, False, None),
     ],
 )
 def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
-    monkeypatch, tmp_path, relay, scope_available, auth_matches, auth_is_protected
+    monkeypatch, tmp_path, relay, scope_available, auth_matches, auth_is_protected, principal_id
 ):
     owner_fds = []
     executable_fds = []
+    observed_environments = []
     argv = ("/unused/path", "--no-daemon")
     environment = (("HOME", "/bound/home"),)
     home = tmp_path / "agent"
@@ -230,6 +232,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
     expected = SimpleNamespace(
         unit_name=r"the-hive-agent@c1\x2cc9.service",
         mcs_pair="c1,c9",
+        principal_id=principal_id,
         home_directory=DirectoryIdentity(
             home_stat.st_dev, home_stat.st_ino, home_stat.st_mode
         ),
@@ -242,6 +245,8 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
     )
     proxy = "http://127.0.0.1:39777"
     env_for_exec = {"HOME": "/bound/home", "SQLITE_TMPDIR": "/bound/home"}
+    if principal_id == "dw-" + "7" * 32:
+        env_for_exec["TMPDIR"] = "/bound/home"
     if relay:
         env_for_exec.update(
             HTTPS_PROXY=proxy,
@@ -312,7 +317,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
         assert os.path.samestat(os.fstat(fd), executable_fds[0])
         assert not os.get_inheritable(fd)
         assert passed_argv == argv
-        assert passed_environment == env_for_exec
+        observed_environments.append(dict(passed_environment))
         raise OSError("private failure")
 
     monkeypatch.setattr(native, "_prepare_agent_start_launch", prepare)
@@ -348,6 +353,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
     assert scoped_ports == ([39777] if relay else [])
     reaches_exec = scope_available and auth_matches and auth_is_protected
     assert len(owner_fds) == int(reaches_exec)
+    assert observed_environments == ([env_for_exec] if reaches_exec else [])
     if reaches_exec:
         with pytest.raises(OSError):
             os.fstat(owner_fds[0])
