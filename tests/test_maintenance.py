@@ -1093,8 +1093,8 @@ def _make_full_maintenance_due(
     for field in ("global_protection", "claims", "filesystem"):
         project[field] = {"state": "known", "value": {}}
     monkeypatch.setattr(
-        server_module, "_worktree_maintenance_status",
-        lambda: {"operation": "status", "projects": [project, *unavailable]},
+        server_module, "_maintenance_cadence_observation",
+        lambda _state: {"operation": "status", "projects": [project, *unavailable]},
     )
     clock = {"boot": "11111111-1111-1111-1111-111111111111", "wall": 1, "mono": 0}
     monkeypatch.setattr(server_module, "_maintenance_cadence_clock", lambda: dict(clock))
@@ -2215,6 +2215,33 @@ def registered_archive_cli(
 ):
     with _registered_archive_runtime(registered_archive_owner):
         yield registered_archive_cli_setup
+
+
+def test_maintenance_cadence_reads_bound_owner_without_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+    registered_archive_owner: OwnerFixture,
+    registered_archive_cli,
+) -> None:
+    lifecycle = registered_archive_owner.store
+    before = lifecycle.snapshot()
+
+    def unexpected_inventory(*_args, **_kwargs):
+        pytest.fail("cadence observation must not walk candidate inventory")
+
+    monkeypatch.setattr(maintenance_module, "bounded_directory_usage", unexpected_inventory)
+    monkeypatch.setattr(lifecycle, "producer_runs", unexpected_inventory)
+    monkeypatch.setattr(lifecycle, "binding_for_source", unexpected_inventory)
+    result = server_module._maintenance_cadence_observation(
+        registered_archive_owner.runtime.state
+    )
+
+    assert result["read_only"]
+    projects = result["projects"]
+    assert len(projects) == 1
+    assert projects[0]["claims"]["value"]["revision"] == before.revision
+    assert "candidate_inventory" not in projects[0]
+    assert server_module._maintenance_cadence_inputs(result)
+    assert lifecycle.snapshot() == before
 
 
 def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
