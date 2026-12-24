@@ -41877,7 +41877,10 @@ class AppletStatusContractTest(unittest.TestCase):
         state = server_module.applet_action_state(
             offered, mock_usage.return_value, mock_admission.return_value
         )
-        token = server_module.issue_applet_action_token("start", "a1", state, b"k" * 32)
+        now = 1_800_000_000
+        token = server_module.issue_applet_action_token(
+            "start", "a1", state, b"k" * 32, now=now
+        )
         mock_observation.return_value = {
             **offered,
             "lease_state": "held",
@@ -41886,6 +41889,12 @@ class AppletStatusContractTest(unittest.TestCase):
 
         with (
             patch("the_hive.server.require_fleet_recovery_ready"),
+            patch(
+                "the_hive.server._resource_gate_composer_scope",
+                side_effect=contextlib.nullcontext,
+            ),
+            patch("the_hive.server.read_meta", return_value={}),
+            patch("the_hive.server.time.time", return_value=now),
             patch("the_hive.server._start_agent_with_lease_unlocked") as mock_start,
         ):
             with self.assertRaisesRegex(AgentError, "context token is stale"):
@@ -41953,9 +41962,19 @@ class AppletStatusContractTest(unittest.TestCase):
         state = server_module.applet_action_state(
             row, usage, admission, run_marker=None
         )
-        token = server_module.issue_applet_action_token("start", "a1", state, b"k" * 32)
+        now = 1_800_000_000
+        token = server_module.issue_applet_action_token(
+            "start", "a1", state, b"k" * 32, now=now
+        )
 
-        with patch("the_hive.server.require_fleet_recovery_ready"):
+        with (
+            patch("the_hive.server.require_fleet_recovery_ready"),
+            patch(
+                "the_hive.server._resource_gate_composer_scope",
+                side_effect=contextlib.nullcontext,
+            ),
+            patch("the_hive.server.time.time", return_value=now),
+        ):
             result = server_module.applet_action("start", "a1", token)
 
         self.assertEqual(
@@ -42584,47 +42603,24 @@ class AppletStatusContractTest(unittest.TestCase):
         self.assertEqual(mock_process_summary.call_count, 1)
         self.assertEqual(len(mock_run_tmux.call_args_list), 2)
 
+    @patch("the_hive.server._private_tmux_socket_for_session", return_value=None)
     @patch("the_hive.server.tmux_alive", return_value=True)
     @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_leading_zeros(
-        self, mock_run_tmux, _mock_tmux_alive
+    def test_pane_pid_rejects_malformed_display_message_output(
+        self, mock_run_tmux, _mock_tmux_alive, _mock_tmux_socket
     ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(
-            ["tmux"], 0, "00123\n", ""
-        )
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
-
-    @patch("the_hive.server.tmux_alive", return_value=True)
-    @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_overlong_numeric_text(
-        self, mock_run_tmux, _mock_tmux_alive
-    ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(
-            ["tmux"], 0, f"{'2' * 5000}\n", ""
-        )
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
-
-    @patch("the_hive.server.tmux_alive", return_value=True)
-    @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_unicode_digits(
-        self, mock_run_tmux, _mock_tmux_alive
-    ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(
-            ["tmux"], 0, "１２３\n", ""
-        )
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
-
-    @patch("the_hive.server.tmux_alive", return_value=True)
-    @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_zero(
-        self, mock_run_tmux, _mock_tmux_alive
-    ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(["tmux"], 0, "0\n", "")
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
+        session = AGENTS["a1"]["session"]
+        for case, output in (
+            ("leading zeros", "00123"),
+            ("overlong", "2" * 5000),
+            ("Unicode digits", "１２３"),
+            ("zero", "0"),
+        ):
+            with self.subTest(case=case):
+                mock_run_tmux.return_value = subprocess.CompletedProcess(
+                    ["tmux"], 0, f"{output}\n", ""
+                )
+                self.assertIsNone(pane_pid(session))
 
     @patch(
         "the_hive.server.agent_lease_status",
