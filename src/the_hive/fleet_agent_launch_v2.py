@@ -32,6 +32,7 @@ from the_hive.fleet_home_broker_client_seqpacket import (
 from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
     ChpbMessageKind,
+    _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
     agent_start_home_path_for_mcs,
 )
 from the_hive.fleet_home_broker_seqpacket import _remaining_agent_start_ns
@@ -192,6 +193,12 @@ def exec_attested_agent_start(
                 environment = dict(plan.environment)
                 # SQLite needs writable scratch inside the verified agent Home.
                 environment["SQLITE_TMPDIR"] = environment["HOME"]
+                if expected.principal_id and _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(
+                    expected.principal_id
+                ):
+                    # The sandbox builder keeps its mount registry in TMPDIR.
+                    # The Worker permission profile excludes TMPDIR as a write grant.
+                    environment["TMPDIR"] = environment["HOME"]
         if executable is None or executable <= 2 or os.get_inheritable(executable):
             raise LauncherError("agent start program is unavailable")
         with _lease_root_stdio(responder, verify_responder, deadline_ns) as (
