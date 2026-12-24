@@ -1504,6 +1504,7 @@ class StorageAccess:
             raise RepositoryError("storage_generation_changed")
         self._protection_pin = None
         self._directories: list[_OpenedDirectory] = []
+        self._repository_location: StorageLocation | None = None
         self._open = False
         self._used = False
         self._registered_borrow = False
@@ -1579,6 +1580,7 @@ class StorageAccess:
 
     def _close_owned(self):
         self._open = False
+        self._repository_location = None
         directories, self._directories = self._directories, []
         protection, self._protection_pin = getattr(self, "_protection_pin", None), None
         failure = None
@@ -1645,7 +1647,14 @@ class StorageAccess:
     def location(
         self, storage_class: StorageClass | str, *, object_id: str | None = None
     ) -> StorageLocation:
-        return self._location(self._registry._storage_parts(storage_class, object_id))
+        parts = self._registry._storage_parts(storage_class, object_id)
+        if parts != ("repo",):
+            return self._location(parts)
+        if self._repository_location is None:
+            self._repository_location = self._location(parts)
+        else:
+            self._repository_location.revalidate()
+        return self._repository_location
 
     def codegraph_index(self) -> StorageLocation:
         return self._location(("repo", ".codegraph"))
