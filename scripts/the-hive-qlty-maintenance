@@ -648,13 +648,13 @@ def precommit(
     if evidence_directory is None:
         logs = state_root / "logs"
     else:
+        logs = evidence_directory / "qlty"
         if (
             evidence_directory.resolve(strict=True) != evidence_directory
-            or evidence_directory.is_relative_to(repository)
+            or logs.is_relative_to(repository)
         ):
             raise ValueError("qlty_evidence_directory_invalid")
         private_directory(evidence_directory)
-        logs = evidence_directory / "qlty"
     private_directory(logs)
     logs = logs / uuid4().hex
     logs.mkdir(mode=0o700)

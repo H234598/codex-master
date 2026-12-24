@@ -583,6 +583,16 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "qlty_evidence_directory_invalid"):
             self.invoke_precommit(repo, evidence_directory=alias)
 
+        overlap = repo.parent / "overlapping-evidence"
+        overlap.mkdir(mode=0o700)
+        nested_repo = self.repository("-evidence-overlap").rename(overlap / "qlty")
+        nested_repo.chmod(0o700)
+        (nested_repo / "candidate.py").write_text("value = 1\n")
+        before = set(nested_repo.iterdir())
+        with self.assertRaisesRegex(ValueError, "qlty_evidence_directory_invalid"):
+            self.invoke_precommit(nested_repo, evidence_directory=overlap)
+        self.assertEqual(set(nested_repo.iterdir()), before)
+
         def verify_guard(arguments, _keywords):
             if arguments[0] == "check":
                 guards = maintenance.registered_state(repo, self.state)["guards"]
