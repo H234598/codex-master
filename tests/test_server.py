@@ -515,6 +515,42 @@ def fake_g5_start_scope_for_test(session: str) -> tuple[Any, PreparedAgentScope]
     )
 
 
+@contextlib.contextmanager
+def legacy_start_owner_for_test(root: Path):
+    from lifecycle_owner_fixture import create_owner_fixture
+
+    owner = create_owner_fixture(root / "owner")
+    owner.close()
+
+    def compose() -> server_module.ResourceGateRuntime:
+        # A completed start closes its invocation's repository context.
+        current = dataclass_replace(owner)
+        current.open()
+        return resource_runtime_for_test(root, typed_g5=False, owner=current.runtime)
+
+    with (
+        owner.bindings(),
+        legacy_install_directory_for_test(root / "broker-package"),
+        patch.object(server_module, "_compose_resource_gate_runtime", side_effect=compose),
+    ):
+        yield
+
+
+@contextlib.contextmanager
+def legacy_parallel_start_inputs_for_test(root: Path):
+    # These concurrency tests use a synthetic cwd and exercise the admission
+    # lock. Other tests cover the lifecycle owner and tracked worktree use.
+    with (
+        legacy_install_directory_for_test(root / "broker-package"),
+        patch.object(server_module, "_compose_resource_gate_runtime", return_value=None),
+        patch.object(
+            server_module, "_hold_server_lifecycle_inputs", side_effect=contextlib.nullcontext
+        ),
+        patch.object(server_module, "_begin_tracked_worktree_use", return_value=None),
+    ):
+        yield
+
+
 def write_codex_no_daemon_config_for_test(home: Path) -> None:
     config = home / "config.toml"
     if not config.exists():
@@ -5315,6 +5351,7 @@ class ServerHelpersTest(unittest.TestCase):
         }
         first_pipe_entered = threading.Event()
         release_first_pipe = threading.Event()
+        second_blocked_by_admission_lock = threading.Event()
         second_called = threading.Event()
         outcomes: dict[str, Any] = {}
         admission_calls = 0
@@ -5341,7 +5378,10 @@ class ServerHelpersTest(unittest.TestCase):
                 {"reason_codes": ["spawn_warmup_active"], "raw_output": "not_returned"},
             )
 
-        def fake_scope(session: str, *_target: Any) -> tuple[Any, PreparedAgentScope]:
+        def fake_scope(
+            session: str, _target: Any, *, held_native: bool
+        ) -> tuple[Any, PreparedAgentScope]:
+            self.assertFalse(held_native)
             return runtime, PreparedAgentScope(
                 unit_name="g5-test.scope",
                 socket_name="g5-0123456789abcdef0123",
@@ -5356,8 +5396,27 @@ class ServerHelpersTest(unittest.TestCase):
         ) -> subprocess.CompletedProcess[str]:
             if "pipe-pane" in args and "asession" in args:
                 first_pipe_entered.set()
-                self.assertTrue(release_first_pipe.wait(2))
+                self.assertTrue(release_first_pipe.wait(10))
             return subprocess.CompletedProcess(["tmux"], 0, "", "")
+
+        flock = server_module.fcntl.flock
+
+        def watch_spawn_lock(descriptor: int, operation: int) -> None:
+            if (
+                threading.current_thread() is second
+                and operation == server_module.fcntl.LOCK_EX
+                and os.path.samestat(
+                    os.fstat(descriptor), (state / "locks/spawn-admission.lock").stat()
+                )
+            ):
+                try:
+                    flock(descriptor, operation | server_module.fcntl.LOCK_NB)
+                except BlockingIOError:
+                    second_blocked_by_admission_lock.set()
+                else:
+                    flock(descriptor, server_module.fcntl.LOCK_UN)
+                    self.fail("second start acquired admission before first publication")
+            flock(descriptor, operation)
 
         previous = server_module._SPAWN_WARMUP_UNTIL_NS
         try:
@@ -5384,6 +5443,7 @@ class ServerHelpersTest(unittest.TestCase):
                         outcomes[agent] = exc
 
                 with (
+                    legacy_parallel_start_inputs_for_test(root),
                     attested_codex_model_reader_for_test("legacy-a", "legacy-b"),
                     patch.dict("the_hive.server.AGENTS", agents, clear=False),
                     patch("the_hive.server.STATE_ROOT", state),
@@ -5401,6 +5461,7 @@ class ServerHelpersTest(unittest.TestCase):
                         side_effect=fake_admission,
                     ),
                     patch("the_hive.server._g5_start_scope", side_effect=fake_scope),
+                    patch.object(server_module.fcntl, "flock", side_effect=watch_spawn_lock),
                     patch("the_hive.server.agent_base_args", return_value=[]),
                     patch("the_hive.server.prune_raw_logs"),
                     patch("the_hive.server.run_tmux", side_effect=fake_tmux),
@@ -5408,14 +5469,19 @@ class ServerHelpersTest(unittest.TestCase):
                     first = threading.Thread(target=start_in_thread, args=("a",))
                     second = threading.Thread(target=start_in_thread, args=("b",))
                     first.start()
-                    if not first_pipe_entered.wait(2):
-                        first.join(2)
-                        self.fail(f"first start did not reach pipe-pane: {outcomes!r}")
-                    second.start()
-                    self.assertFalse(second_called.wait(0.1))
-                    release_first_pipe.set()
-                    first.join(2)
-                    second.join(2)
+                    try:
+                        if not first_pipe_entered.wait(10):
+                            self.fail(f"first start did not reach pipe-pane: {outcomes!r}")
+                        second.start()
+                        self.assertTrue(second_blocked_by_admission_lock.wait(10), outcomes)
+                        self.assertFalse(second_called.is_set())
+                    finally:
+                        release_first_pipe.set()
+                        first.join(10)
+                        if second.ident is not None:
+                            second.join(10)
+                    self.assertFalse(first.is_alive())
+                    self.assertFalse(second.is_alive())
         finally:
             server_module._SPAWN_WARMUP_UNTIL_NS = previous
 
@@ -36189,7 +36255,7 @@ google_accounts:
         class LifecycleLock:
             def __enter__(self) -> None:
                 try:
-                    lifecycle_barrier.wait(2)
+                    lifecycle_barrier.wait(10)
                 except threading.BrokenBarrierError as exc:
                     raise AssertionError(
                         "parallel starts did not reach lifecycle locks"
@@ -36240,6 +36306,12 @@ google_accounts:
             except BaseException as exc:
                 failures.append(exc)
 
+        def fake_scope(
+            session: str, _target: Any, *, held_native: bool
+        ) -> tuple[Any, PreparedAgentScope]:
+            self.assertFalse(held_native)
+            return fake_g5_start_scope_for_test(session)
+
         process_summary = {
             "process_count": 0,
             "external_process_count": 0,
@@ -36267,6 +36339,7 @@ google_accounts:
                 for agent, runner in runners.items()
             }
             with (
+                legacy_parallel_start_inputs_for_test(root),
                 attested_codex_model_reader_for_test("legacy-a", "legacy-b"),
                 patch.dict("the_hive.server.AGENTS", agents, clear=True),
                 patch("the_hive.server.STATE_ROOT", state),
@@ -36295,9 +36368,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
-                        session
-                    ),
+                    side_effect=fake_scope,
                 ),
                 patch("the_hive.server._start_g5_warmup"),
                 patch("the_hive.server.run_tmux", side_effect=fake_run_tmux),
@@ -36308,11 +36379,12 @@ google_accounts:
                 second = threading.Thread(target=run, args=("b1", tmpdir))
                 first.start()
                 second.start()
-                first.join(2)
-                second.join(2)
+                first.join(10)
+                second.join(10)
 
         self.assertFalse(first.is_alive())
         self.assertFalse(second.is_alive())
+        self.assertEqual(failures, [])
         self.assertEqual(admission_lock.call_count, 2)
         self.assertEqual(capacity_gate.call_count, 2)
         self.assertEqual(capacity_seen_running_agents, [0, 1])
@@ -36322,7 +36394,6 @@ google_accounts:
         self.assertTrue(
             all(result["status"] == "started" for result in results.values())
         )
-        self.assertEqual(failures, [])
 
     def test_already_running_agent_does_not_consume_spawn_capacity(self) -> None:
         process_summary = {
@@ -37547,8 +37618,9 @@ google_accounts:
         )
 
         def fake_g5_start_scope(
-            session: str, *_target: Any
+            session: str, _target: Any, *, held_native: bool
         ) -> tuple[Any, PreparedAgentScope]:
+            self.assertFalse(held_native)
             return runtime, PreparedAgentScope(
                 unit_name="g5-test.scope",
                 socket_name=(
@@ -37595,6 +37667,7 @@ google_accounts:
                     "session": f"session-{agent}",
                 }
             with (
+                legacy_start_owner_for_test(root),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict("the_hive.server.AGENTS", agents, clear=True),
                 patch("the_hive.server.STATE_ROOT", state),
@@ -37621,7 +37694,6 @@ google_accounts:
                 patch("the_hive.server.release_agent") as release_agent_mock,
                 patch("the_hive.server.run_tmux", side_effect=fake_run_tmux),
                 patch("the_hive.server.write_meta"),
-                patch("the_hive.server.now_id", side_effect=["first", "second"]),
             ):
                 with self.assertRaisesRegex(AgentError, "tmux start failed"):
                     start_agent(
@@ -37630,12 +37702,12 @@ google_accounts:
                         lease={"held_by_this_server": True},
                         release_lease_on_failure=True,
                     )
-                first_raw_log_removed = not (state / "raw" / "first-a1.log").exists()
+                first_raw_log_removed = not list((state / "raw").glob("run-*.log"))
                 second = start_agent("a2", cwd=tmpdir)
-                second_raw_log_exists = (state / "raw" / "second-a2.log").is_file()
+                second_raw_logs = list((state / "raw").glob("run-*.log"))
 
         self.assertTrue(first_raw_log_removed)
-        self.assertTrue(second_raw_log_exists)
+        self.assertEqual(len(second_raw_logs), 1)
         self.assertEqual(started_sessions, ["session-a1", "session-a2"])
         self.assertEqual(
             [call.args for call in require_capacity.call_args_list],
