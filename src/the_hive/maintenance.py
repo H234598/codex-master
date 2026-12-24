@@ -2389,54 +2389,47 @@ def scan_candidates(
         )
         if binding is not None:
             try:
-                lifecycle_snapshot = lifecycle.snapshot()
-                binding_busy = any(
-                    use.binding == binding for use in lifecycle_snapshot.active_uses
-                ) or any(
-                    claim.candidate == binding
-                    for claim in lifecycle_snapshot.maintenance_claims
-                )
-                if not binding_busy:
-                    for producer in lifecycle.temporary_producers(binding):
-                        temp_path = Path(str(producer["path"]))
-                        if any(temp_path.is_relative_to(root) for root in policy.foreign_project_containers):
-                            continue
-                        ended_at = producer.get("ended_at")
-                        if type(ended_at) is not int or now < ended_at:
-                            continue
-                        age = now - ended_at
-                        if age < policy.temporary_age_seconds:
-                            continue
-                        try:
-                            entries = _tree_manifest(temp_path)
-                            digest = hashlib.sha256(_json_bytes(entries)).hexdigest()
-                            temp_info = temp_path.stat(follow_symlinks=False)
-                            temp_mount = int(producer["mount_id"])
-                            temp_identity = (
-                                temp_info.st_dev,
-                                temp_info.st_ino,
-                                temp_mount,
+                # The producer lookup checks active uses and claims in the same read.
+                for producer in lifecycle.temporary_producers(binding):
+                    temp_path = Path(str(producer["path"]))
+                    if any(temp_path.is_relative_to(root) for root in policy.foreign_project_containers):
+                        continue
+                    ended_at = producer.get("ended_at")
+                    if type(ended_at) is not int or now < ended_at:
+                        continue
+                    age = now - ended_at
+                    if age < policy.temporary_age_seconds:
+                        continue
+                    try:
+                        entries = _tree_manifest(temp_path)
+                        digest = hashlib.sha256(_json_bytes(entries)).hexdigest()
+                        temp_info = temp_path.stat(follow_symlinks=False)
+                        temp_mount = int(producer["mount_id"])
+                        temp_identity = (
+                            temp_info.st_dev,
+                            temp_info.st_ino,
+                            temp_mount,
+                        )
+                        reasons = (
+                            "temporary_producer_7_days",
+                            "eligible_for_archive_review",
+                        )
+                        result.append(
+                            MaintenanceCandidate(
+                                source=temp_path,
+                                reasons=reasons,
+                                eligible=True,
+                                archive_root=archive_root,
+                                binding=binding,
+                                last_use_ended_at=ended_at,
+                                allocated_bytes=_allocated_bytes(temp_path),
+                                source_identity=temp_identity,
+                                source_manifest_sha256=digest,
+                                temporary=True,
                             )
-                            reasons = (
-                                "temporary_producer_7_days",
-                                "eligible_for_archive_review",
-                            )
-                            result.append(
-                                MaintenanceCandidate(
-                                    source=temp_path,
-                                    reasons=reasons,
-                                    eligible=True,
-                                    archive_root=archive_root,
-                                    binding=binding,
-                                    last_use_ended_at=ended_at,
-                                    allocated_bytes=_allocated_bytes(temp_path),
-                                    source_identity=temp_identity,
-                                    source_manifest_sha256=digest,
-                                    temporary=True,
-                                )
-                            )
-                        except (OSError, MaintenanceError, ValueError, TypeError):
-                            continue
+                        )
+                    except (OSError, MaintenanceError, ValueError, TypeError):
+                        continue
             except (WorktreeLifecycleError, OSError, AttributeError, TypeError):
                 pass
     return tuple(result)

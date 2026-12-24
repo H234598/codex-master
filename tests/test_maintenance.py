@@ -1863,7 +1863,8 @@ def test_g5_temporary_producer_requires_verified_end_and_expires_after_seven_day
         end_evidence = RuntimeEndEvidence.observe(lease, now=now - 8 * 86400 + 2)
         lifecycle.end_use(lease, end_evidence, now=now - 8 * 86400 + 3)
 
-    candidates = scan_candidates((policy,), lifecycle, now=now)
+    with patch.object(lifecycle, "snapshot", side_effect=AssertionError("unnecessary global snapshot")):
+        candidates = scan_candidates((policy,), lifecycle, now=now)
     temp_candidates = [
         candidate for candidate in candidates if candidate.source == producer_path
     ]
