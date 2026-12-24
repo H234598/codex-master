@@ -11377,7 +11377,9 @@ def test_cli_continuation_options_reach_public_owner(monkeypatch, capsys, comman
     assert json.loads(capsys.readouterr().out)["status"] == result
 
 
-def _recovery_handoff_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _recovery_handoff_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, probe_already_failed: bool = True
+):
     sources = []
     for name in ("original", "owner"):
         source = tmp_path / name
@@ -11432,9 +11434,10 @@ def _recovery_handoff_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             state["Result"] = "success"
             if unit.endswith(".service"):
                 state.update(UnitFileState="static", ExecMainStatus="0")
-        value["manager_pre"][runtime_lifecycle._NEW_SERVICE].update(
-            ActiveState="failed", Result="exit-code", ExecMainStatus="1"
-        )
+        probe = value["manager_pre"][runtime_lifecycle._NEW_SERVICE]
+        probe["ActiveState"] = "inactive"
+        if probe_already_failed:
+            probe.update(ActiveState="failed", Result="exit-code", ExecMainStatus="1")
         value["plan_sha256"] = hashlib.sha256(
             runtime_lifecycle._d320_canonical_json(value["plan"])
         ).hexdigest()
@@ -11493,9 +11496,9 @@ def _recovery_handoff_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
                 )
         elif operation == "reset-failed":
             assert flags == []
-            states[unit].update(
-                ActiveState="inactive", Result="success", ExecMainStatus="0"
-            )
+            states[unit].update(ActiveState="inactive", Result="success")
+            if probe_already_failed:
+                states[unit]["ExecMainStatus"] = "0"
         else:
             raise AssertionError(arguments)
         return {}
@@ -11533,6 +11536,48 @@ def test_public_recover_explicitly_binds_original_source_owner_and_probe_status(
     assert [
         runtime_lifecycle._source_tree_binding(p) for p in (original, owner)
     ] == before
+
+
+@pytest.mark.parametrize("reset_failure", (False, True))
+def test_public_recover_accepts_probe_rejected_between_install_and_activation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reset_failure: bool
+) -> None:
+    kwargs, _payload, _journal, generation, _original, _owner, states, _actions = (
+        _recovery_handoff_fixture(tmp_path, monkeypatch, probe_already_failed=False)
+    )
+    probe = states[runtime_lifecycle._NEW_SERVICE]
+    if not reset_failure:
+        probe.update(ActiveState="failed", Result="exit-code")
+
+    result = runtime_lifecycle.cutover(**kwargs)
+
+    assert result["status"] == "runtime_lifecycle_recovery_complete", result
+    journal = runtime_lifecycle._v2_load_journal(kwargs["home"])
+    assert journal.payload["phase"] == "ROLLED_BACK"
+    assert not generation.exists()
+    assert probe["ActiveState"] == "inactive"
+    assert probe["ExecMainStatus"] == "64"
+
+
+@pytest.mark.parametrize("drift", ("other_exit", "other_unit"))
+def test_public_recover_rejects_unrelated_drift_after_probe_interruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, drift: str
+) -> None:
+    kwargs, _payload, journal, generation, _original, _owner, states, actions = (
+        _recovery_handoff_fixture(tmp_path, monkeypatch, probe_already_failed=False)
+    )
+    if drift == "other_exit":
+        states[runtime_lifecycle._NEW_SERVICE]["ExecMainStatus"] = "65"
+        kwargs["recovery_exec_main_status"] = 65
+    else:
+        states[runtime_lifecycle._NEW_TIMER]["ActiveState"] = "inactive"
+
+    result = runtime_lifecycle.cutover(**kwargs)
+
+    assert result["status"] == "runtime_lifecycle_recovery_hold"
+    assert runtime_lifecycle._v2_load_journal(kwargs["home"]) == journal
+    assert generation.exists()
+    assert not actions
 
 
 @pytest.mark.parametrize(
