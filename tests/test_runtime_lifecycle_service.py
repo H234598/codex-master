@@ -11570,7 +11570,7 @@ def test_public_recover_rejects_unrelated_drift_after_probe_interruption(
         states[runtime_lifecycle._NEW_SERVICE]["ExecMainStatus"] = "65"
         kwargs["recovery_exec_main_status"] = 65
     else:
-        states[runtime_lifecycle._NEW_TIMER]["ActiveState"] = "inactive"
+        states[runtime_lifecycle._PRICING_UNITS[0]]["ExecMainStatus"] = "64"
 
     result = runtime_lifecycle.cutover(**kwargs)
 
