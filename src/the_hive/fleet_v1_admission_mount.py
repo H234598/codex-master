@@ -314,12 +314,16 @@ def _remove_worker_project_mount(
                 info = os.fstat(target)
                 if mount_id != expected_mount_id or DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != expected:
                     raise ValueError("root_worker_project_mount_unverified")
-                _unmount_worker_view(f"/proc/self/fd/{runtime_fd}/{name}")
             elif mounted:
-                with lease_worker_project_mount(runtime_fd, mcs_pair, expected, writable=writable):
-                    _unmount_worker_view(f"/proc/self/fd/{runtime_fd}/{name}")
+                with lease_worker_project_mount(runtime_fd, mcs_pair, expected, writable=writable) as verified:
+                    if LocalFleetHomeV2Filesystem.mount_id(verified) != mount_id:
+                        raise ValueError("root_worker_project_mount_unverified")
         finally:
             os.close(target)
+        if mounted:
+            # The caller still holds the mount lock. An open descriptor on
+            # the verified view would make the kernel reject unmount with EBUSY.
+            _unmount_worker_view(f"/proc/self/fd/{runtime_fd}/{name}")
         placeholder = os.stat(name, dir_fd=runtime_fd, follow_symlinks=False)
         if not _worker_placeholder(placeholder):
             raise ValueError("root_worker_project_mount_unverified")

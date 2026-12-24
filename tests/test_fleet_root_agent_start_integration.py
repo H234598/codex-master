@@ -1895,6 +1895,57 @@ def test_worker_mount_publish_rolls_back_its_exact_mount_when_fsync_fails(monkey
         os.close(runtime)
 
 
+@pytest.mark.parametrize("writable", [True, False])
+@pytest.mark.parametrize("expected_mount_id", [42, None])
+def test_worker_mount_unmount_closes_its_view_descriptors(monkeypatch, tmp_path, writable, expected_mount_id):
+    from the_hive import fleet_v1_admission_mount as mounts
+
+    view = tmp_path / ("worker-view-c1,c9" if writable else "worker-source-c1,c9")
+    view.mkdir(mode=0o500)
+    info = view.stat()
+    identity = DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+    runtime = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    opened_views = []
+    unmounted = []
+    original_open = os.open
+
+    def open_path(path, flags, *args, **kwargs):
+        fd = original_open(path, flags, *args, **kwargs)
+        if path == view.name:
+            opened_views.append(fd)
+        return fd
+
+    def unmount(path):
+        assert path == f"/proc/self/fd/{runtime}/{view.name}"
+        assert len(opened_views) == (1 if expected_mount_id else 2)
+        for descriptor in opened_views:
+            with pytest.raises(OSError):
+                os.fstat(descriptor)
+        unmounted.append(path)
+
+    try:
+        monkeypatch.setattr(mounts, "_require_worker_runtime", lambda fd: None)
+        monkeypatch.setattr(mounts, "DIRECTORY_PATH", str(tmp_path))
+        monkeypatch.setattr(mounts, "_worker_placeholder", lambda info: stat.S_IMODE(info.st_mode) == 0o500)
+        monkeypatch.setattr(mounts.os, "open", open_path)
+        monkeypatch.setattr(
+            mounts.LocalFleetHomeV2Filesystem, "mount_id", lambda fd: 41 if fd == runtime else 42,
+        )
+        options = ("rw" if writable else "ro", "nosuid", "nodev", "noexec")
+        monkeypatch.setattr(mounts, "_mount_table", lambda: {42: ("42", "41", "", "/", str(view), options)})
+        monkeypatch.setattr(
+            mounts.os, "getxattr", lambda *_: b"system_u:object_r:the_hive_review_project_t:s0:c1,c9",
+        )
+        monkeypatch.setattr(mounts, "_unmount_worker_view", unmount)
+        mounts.remove_worker_project_mount(
+            runtime, "c1,c9", identity, writable=writable, expected_mount_id=expected_mount_id,
+        )
+        assert len(unmounted) == 1
+        assert not view.exists()
+    finally:
+        os.close(runtime)
+
+
 def test_worker_mount_rollback_refuses_a_replacement_with_the_same_worktree(monkeypatch, tmp_path):
     from the_hive import fleet_v1_admission_mount as mounts
 
