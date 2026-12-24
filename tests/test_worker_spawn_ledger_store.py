@@ -90,6 +90,43 @@ def _next(state, **changes):
     )
 
 
+def test_worker_start_rechecks_teamlead_and_spawn_ticket_under_registry_read(state_root):
+    from the_hive import fleet_root_system_bus as root
+    from the_hive.fleet_registry import FleetRuntimePrincipalV2, RunnerKind
+    from the_hive.hive.state import HiveStateError
+
+    harness = _build_harness()
+    binding = "hmac-sha256:" + "a" * 64
+    account = FleetAccountV2(
+        "account-teamlead", "Teamlead", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+        credential_binding_id=binding,
+    )
+    teamlead = FleetRuntimePrincipalV2(
+        "tl-00000000000000000000000000000001", account.account_id, "GPT1", binding,
+        "teamleiterin", "persistent", Provider.OPENAI_CHATGPT, RunnerKind.CODEX_CLI,
+        "gpt-6.2-sol", "low", True,
+    )
+    snapshot = replace(harness.registry.snapshot, accounts=(account,), runtime_principals=(teamlead,))
+    _write_private(state_root / "registry.json", _canonical_bytes(snapshot))
+    identity = _identity(state_root / _LOCK)
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=identity)
+    provider = SimpleNamespace(_registry=registry)
+    ledger = _store(state_root)
+
+    with registry._lease_current_snapshot() as pinned:
+        root._RootWorkerUsageProvider._require_worker_teamlead_enabled(provider, teamlead.principal_id)
+        assert ledger.read() == SpawnLedgerStateV2.empty()
+        assert registry.worker_port("dw-" + "0" * 32).read_snapshot() == pinned
+        with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
+            root._RootWorkerUsageProvider._require_worker_teamlead_enabled(provider, "absent")
+        with pytest.raises(HiveStateError, match="state_read_lock_already_held"):
+            with ledger._state.existing_pinned_locked((identity[0], identity[1] + 1), borrow_read=True):
+                pytest.fail("a different lock identity was borrowed")
+        with pytest.raises(WorkerSpawnLedgerStoreError, match="spawn_ledger_unavailable"):
+            ledger.compare_and_swap(LedgerRevision(0), _next(SpawnLedgerStateV2.empty()))
+
+
 def test_only_teamlead_installation_planning_can_offer_a_verified_masked_slot(tmp_path, monkeypatch):
     from the_hive import fleet_home_broker_successor_v2 as successor
 
@@ -2799,8 +2836,8 @@ def test_external_commit_after_lock_exit_cannot_make_old_identity_current(
     acquire = HiveStateStore.existing_pinned_locked
 
     @contextmanager
-    def interleave(self, identity, *, exclusive=False):
-        with acquire(self, identity, exclusive=exclusive):
+    def interleave(self, identity, *, exclusive=False, **read_options):
+        with acquire(self, identity, exclusive=exclusive, **read_options):
             yield
         if self is store._state and exclusive:
             durable = other.read()
