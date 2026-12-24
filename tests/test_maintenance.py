@@ -2229,8 +2229,8 @@ def test_maintenance_cadence_reads_bound_owner_without_inventory(
         pytest.fail("cadence observation must not walk candidate inventory")
 
     monkeypatch.setattr(maintenance_module, "bounded_directory_usage", unexpected_inventory)
-    monkeypatch.setattr(lifecycle, "producer_runs", unexpected_inventory)
-    monkeypatch.setattr(lifecycle, "binding_for_source", unexpected_inventory)
+    monkeypatch.setattr(WorktreeLifecycleStore, "producer_runs", unexpected_inventory)
+    monkeypatch.setattr(WorktreeLifecycleStore, "binding_for_source", unexpected_inventory)
     result = server_module._maintenance_cadence_observation(
         registered_archive_owner.runtime.state
     )
