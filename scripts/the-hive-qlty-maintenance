@@ -629,6 +629,7 @@ def precommit(
     *,
     owner: str,
     format_paths: list[str],
+    evidence_directory: Path | None = None,
 ) -> int:
     """Run one explicitly ordered check; there is no repository time claim."""
     repository = Path(repository_binding(repository)["repository"])
@@ -644,7 +645,16 @@ def precommit(
         ):
             raise ValueError("qlty_format_scope_invalid")
     private_directory(state_root)
-    logs = state_root / "logs"
+    if evidence_directory is None:
+        logs = state_root / "logs"
+    else:
+        logs = evidence_directory / "qlty"
+        if (
+            evidence_directory.resolve(strict=True) != evidence_directory
+            or logs.is_relative_to(repository)
+        ):
+            raise ValueError("qlty_evidence_directory_invalid")
+        private_directory(evidence_directory)
     private_directory(logs)
     logs = logs / uuid4().hex
     logs.mkdir(mode=0o700)
@@ -1009,7 +1019,14 @@ def main() -> int:
     parser.add_argument("--phase", choices=["work", "freeze", "test"], default="work")
     parser.add_argument("--guard-id")
     parser.add_argument("--format-path", action="append", default=[])
+    parser.add_argument(
+        "--evidence-directory",
+        type=Path,
+        help="Existing private project artifact directory for precommit output",
+    )
     args = parser.parse_args()
+    if args.evidence_directory is not None and args.operation != "precommit":
+        parser.error("--evidence-directory is only available for precommit")
     if args.operation == "upgrade":
         return upgrade(args.state_root, args.qlty)
     if (
@@ -1027,6 +1044,7 @@ def main() -> int:
             args.qlty,
             owner=args.owner,
             format_paths=args.format_path,
+            evidence_directory=args.evidence_directory,
         )
     if args.operation == "begin":
         result = begin_guard(

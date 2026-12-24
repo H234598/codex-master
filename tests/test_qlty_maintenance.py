@@ -322,13 +322,14 @@ class MaintenanceTests(unittest.TestCase):
 
         return repo, patch.object(maintenance.subprocess, "run", side_effect=execute)
 
-    def invoke_precommit(self, repo, paths=None):
+    def invoke_precommit(self, repo, paths=None, *, evidence_directory=None):
         return maintenance.precommit(
             repo,
             self.state,
             str(self.qlty),
             owner="queen-ordered-fixture",
             format_paths=paths or ["candidate.py"],
+            evidence_directory=evidence_directory,
         )
 
     def receipts(self):
@@ -570,6 +571,45 @@ class MaintenanceTests(unittest.TestCase):
                     for arg in check["command"]
                 )
             )
+        self.assertEqual(maintenance.registered_state(repo, self.state)["guards"], [])
+
+    def test_precommit_keeps_shared_guard_with_private_project_evidence(self):
+        repo, spy = self.precommit_fixture()
+        evidence = repo.parent / "project-evidence"
+        evidence.mkdir(mode=0o700)
+        alias = repo.parent / "project-evidence-alias"
+        alias.symlink_to(evidence, target_is_directory=True)
+
+        with self.assertRaisesRegex(ValueError, "qlty_evidence_directory_invalid"):
+            self.invoke_precommit(repo, evidence_directory=alias)
+
+        overlap = repo.parent / "overlapping-evidence"
+        overlap.mkdir(mode=0o700)
+        nested_repo = self.repository("-evidence-overlap").rename(overlap / "qlty")
+        nested_repo.chmod(0o700)
+        (nested_repo / "candidate.py").write_text("value = 1\n")
+        before = set(nested_repo.iterdir())
+        with self.assertRaisesRegex(ValueError, "qlty_evidence_directory_invalid"):
+            self.invoke_precommit(nested_repo, evidence_directory=overlap)
+        self.assertEqual(set(nested_repo.iterdir()), before)
+
+        def verify_guard(arguments, _keywords):
+            if arguments[0] == "check":
+                guards = maintenance.registered_state(repo, self.state)["guards"]
+                self.assertEqual([guard["phase"] for guard in guards], ["precommit"])
+            return 0
+
+        self.effect = verify_guard
+        with spy:
+            self.assertEqual(self.invoke_precommit(repo, evidence_directory=evidence), 0)
+
+        record, = (evidence / "qlty").glob("*/precommit.json")
+        receipt = json.loads(record.read_text())
+        self.assertEqual(receipt["status"], "complete")
+        for step in receipt["steps"]:
+            self.assertEqual(Path(step["stdout"]).parent, record.parent)
+            self.assertEqual(Path(step["stderr"]).parent, record.parent)
+        self.assertFalse((self.state / "logs").exists())
         self.assertEqual(maintenance.registered_state(repo, self.state)["guards"], [])
 
     def test_actual_producer_records_without_planner_text_complete(self):
