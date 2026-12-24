@@ -6355,6 +6355,49 @@ def test_owner_unit_view_requires_signed_worker_overlay(owner_unit_view_inputs, 
             _issue_owner_unit_view(inputs, **options)
 
 
+@pytest.mark.parametrize(("project_overlay", "worker_project"), (
+    (True, True), (True, False), (False, True), (False, False),
+))
+def test_owner_unit_view_binds_the_overlay_to_the_runner_role(
+    owner_unit_view_inputs, tmp_path, project_overlay, worker_project,
+):
+    from the_hive.fleet_control_release_v2 import (
+        WORKER_OPENAI_AGENT_OVERLAY, WORKER_PROJECT_AGENT_OVERLAY, _WORKER_PROJECT_SYSTEMD_MODES,
+    )
+    from test_fleet_control_release_v2 import UNIT_MEMBERS, _systemd_fixture
+
+    _, _, release, inputs = owner_unit_view_inputs
+    shared = b"[Service]\nBindReadOnlyPaths=/etc/shared:/etc/codex/requirements.toml\n"
+    project = b"[Service]\nBindReadOnlyPaths=/etc/project:/etc/codex/requirements.toml\n"
+    sources = dict(UNIT_MEMBERS) | {WORKER_OPENAI_AGENT_OVERLAY: shared, WORKER_PROJECT_AGENT_OVERLAY: project}
+    raw = _systemd_fixture(
+        entries=tuple((name, sources.get(name, b"fixture")) for name in sorted(_WORKER_PROJECT_SYSTEMD_MODES)),
+    )
+    release = replace(
+        release, payloads=(
+            *release.payloads[:-1], replace(release.payloads[-1], sha256=hashlib.sha256(raw).hexdigest()),
+        ),
+    )
+    unit = system_bus.agent_unit_name_for_mcs(PID1_AGENT_MCS)
+    path = system_bus._worker_openai_drop_in_path(unit)
+    target = tmp_path / path.lstrip("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    contents = project if project_overlay else shared
+    target.write_bytes(contents)
+    target.chmod(0o644)
+    spec = system_bus._Pid1UnitFileSpec(path, 0o644, hashlib.sha256(contents).hexdigest(), "host")
+    privileged = {key: value for key, value in inputs.items() if key not in {"host", "runner_units"}}
+    privileged.update(
+        _owner_view_manifest(release), systemd_units_payload=raw, worker_project=worker_project,
+        approved_host_drop_ins=(spec,), observed_drop_in_paths=(path,),
+    )
+    if project_overlay == worker_project:
+        assert system_bus._read_privileged_pid1_unit_view(**privileged).profile.drop_ins == (spec,)
+    else:
+        with pytest.raises(RootSystemBusError, match="pid1_worker_openai_overlay_unverified"):
+            system_bus._read_privileged_pid1_unit_view(**privileged)
+
+
 def test_worker_project_handoff_reauthorizes_outside_owner_connection(owner_unit_view_inputs, tmp_path, monkeypatch):
     from the_hive import fleet_v1_boot_owner
     from the_hive.dynamic_teamlead_pending_start import PendingStartBinding

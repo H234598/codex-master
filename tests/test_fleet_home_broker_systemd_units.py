@@ -1,4 +1,5 @@
 from pathlib import Path
+import tomllib
 
 
 REPO_ROOT = Path(__file__).parents[1]
@@ -54,6 +55,26 @@ def test_worker_relay_templates_keep_the_network_and_credentials_per_slot():
     )
     assert agent["Service"]["IPAddressDeny"] == ["any"]
     assert agent["Service"]["IPAddressAllow"] == ["127.0.0.1/32"]
+
+
+def test_project_worker_requirements_allow_the_scoped_write_profile():
+    root = REPO_ROOT / "systemd/v2"
+    project = _parse_unit(root / "openai-worker/project-agent.conf")
+    shared = _parse_unit(root / "openai-worker/agent.conf")
+    assert project["Service"].pop("BindReadOnlyPaths") == [
+        "/etc/the-hive/home-broker/openai-worker-requirements.toml:/etc/codex/requirements.toml",
+    ]
+    assert shared["Service"].pop("BindReadOnlyPaths") == [
+        "/etc/the-hive/home-broker/openai-gpt1-requirements.toml:/etc/codex/requirements.toml",
+    ]
+    assert project == shared
+    with (root / "openai-canary/openai-gpt1-requirements.toml").open("rb") as source:
+        shared_requirements = tomllib.load(source)
+    with (root / "openai-worker/openai-worker-requirements.toml").open("rb") as source:
+        project_requirements = tomllib.load(source)
+    assert shared_requirements.pop("allowed_sandbox_modes") == ["read-only"]
+    assert project_requirements.pop("allowed_sandbox_modes") == ["read-only", "workspace-write"]
+    assert project_requirements == shared_requirements
 
 
 def test_broker_socket_unit_has_the_bound_release_contract():

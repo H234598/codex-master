@@ -1,0 +1,9 @@
+allowed_approval_policies = ["never"]
+allowed_sandbox_modes = ["read-only", "workspace-write"]
+
+[application.network]
+enabled = true
+
+[application.network.domains]
+"chatgpt.com" = "allow"
+"auth.openai.com" = "allow"

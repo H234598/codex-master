@@ -146,9 +146,11 @@ def test_only_teamlead_installation_planning_can_offer_a_verified_masked_slot(tm
     parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         deadline = monotonic_ns() + 1_000_000_000
-        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline, allow_masked=True) == "c311,c634"
+        assert owner._available_managed_runner_slot(
+            principal, parent, parent, deadline_ns=deadline, allow_masked=True,
+        ) == "c311,c634"
         with pytest.raises(owner.BoundedProcessError, match="unit is masked"):
-            owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline)
+            owner._available_managed_runner_slot(principal, parent, parent, deadline_ns=deadline)
     finally:
         os.close(parent)
 
@@ -167,12 +169,51 @@ def test_teamlead_planning_skips_an_enrolled_slot_without_a_home(tmp_path, monke
     parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         deadline = monotonic_ns() + 1_000_000_000
-        assert owner._available_managed_runner_slot(principal, parent, deadline_ns=deadline) == expected_collision
+        assert owner._available_managed_runner_slot(
+            principal, parent, parent, deadline_ns=deadline,
+        ) == expected_collision
         checked.clear()
         alternative = owner._available_managed_runner_slot(
-            principal, parent, deadline_ns=deadline, excluded=frozenset({expected_collision}),
+            principal, parent, parent, deadline_ns=deadline, excluded=frozenset({expected_collision}),
         )
         assert alternative and alternative != expected_collision
+        assert checked == [owner.root.agent_unit_name_for_mcs(alternative)]
+    finally:
+        os.close(parent)
+
+
+@pytest.mark.parametrize(("principal_prefix", "symlink"), (("dw-", False), ("tl-", True)))
+def test_managed_runner_allocation_skips_a_slot_with_a_retained_role_overlay(
+    tmp_path, monkeypatch, principal_prefix, symlink,
+):
+    owner = fleet_v1_boot_owner
+    principal = principal_prefix + "3" * 32
+    checked = []
+
+    def observe(unit):
+        checked.append(unit)
+        return "", "", "retired"
+
+    lease_parent = owner._lease_parent
+    monkeypatch.setattr(owner, "worker_service_unit_snapshot", observe)
+    monkeypatch.setattr(owner, "_lease_parent", lambda fd, path, _owner: (
+        lease_parent(fd, path, (os.geteuid(), os.getegid()))
+    ))
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        deadline = monotonic_ns() + 1_000_000_000
+        candidate = owner._available_managed_runner_slot(principal, parent, parent, deadline_ns=deadline)
+        assert candidate is not None
+        previous_unit = owner.root.agent_unit_name_for_mcs(candidate)
+        overlay = tmp_path / owner.root._worker_openai_drop_in_path(previous_unit).lstrip("/")
+        overlay.parent.mkdir(parents=True)
+        if symlink:
+            overlay.symlink_to("missing")
+        else:
+            overlay.write_text("[Service]\nPrivateNetwork=yes\n")
+        checked.clear()
+        alternative = owner._available_managed_runner_slot(principal, parent, parent, deadline_ns=deadline)
+        assert alternative and alternative != candidate
         assert checked == [owner.root.agent_unit_name_for_mcs(alternative)]
     finally:
         os.close(parent)
@@ -742,7 +783,9 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
             _lease_current_snapshot=lambda: nullcontext(harness.registry.snapshot),
             _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: _encode_state(harness.backend.read())),
         )
-        authority = boot._InstalledWorkerProjectAuthority(1, directory, directory, registry, b"release", None, (1000, 1000))
+        authority = boot._InstalledWorkerProjectAuthority(
+            directory, directory, directory, registry, b"release", None, (1000, 1000),
+        )
         monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
         query = WorkerProjectReservationQuery(
             WorkerAssignmentQuery(
@@ -2524,21 +2567,28 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
         assert registry.load().runtime_principals == (reserved_worker,)
 
 
-@pytest.mark.parametrize("drift", (None, "reload", "canary_slot", "other_boot", "other_ticket", "active_unit", "archive"))
+@pytest.mark.parametrize("drift", (
+    None, "reload", "canary_slot", "other_boot", "other_ticket", "active_unit", "archive", "policy",
+))
 def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_root, monkeypatch, drift):
     from the_hive import fleet_root_system_bus as root
     from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
     from the_hive.fleet_control_release_v2 import (
-        WORKER_OPENAI_AGENT_OVERLAY, ControlReleaseV2Error, _WORKER_SYSTEMD_MODES,
+        WORKER_PROJECT_AGENT_OVERLAY, WORKER_PROJECT_REQUIREMENTS, WORKER_PROJECT_REQUIREMENTS_TARGET,
+        ControlReleaseV2Error, _WORKER_PROJECT_SYSTEMD_MODES,
     )
     from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
     from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
     from test_fleet_control_release_v2 import SPEC, UNIT_MEMBERS, _systemd_fixture
 
     source = b"[Service]\nPrivateNetwork=yes\n"
-    entries = dict(UNIT_MEMBERS) | {WORKER_OPENAI_AGENT_OVERLAY: source}
+    requirements = b'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
+    entries = dict(UNIT_MEMBERS) | {
+        WORKER_PROJECT_AGENT_OVERLAY: source,
+        WORKER_PROJECT_REQUIREMENTS: requirements,
+    }
     archive = _systemd_fixture(
-        entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_SYSTEMD_MODES)),
+        entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_PROJECT_SYSTEMD_MODES)),
     )
     release = replace(
         SPEC, payloads=(*SPEC.payloads[:-1], replace(SPEC.payloads[-1], sha256=sha256(archive).hexdigest())),
@@ -2620,9 +2670,17 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
 
         monkeypatch.setattr(fleet_v1_boot_owner, "_lease_parent", parent)
         monkeypatch.setattr(fleet_v1_boot_owner, "_install_host_asset_projection", publish)
-        monkeypatch.setattr(fleet_v1_boot_owner, "_read_host_asset_pin", lambda _fd, asset, _owner: (
-            fleet_v1_boot_owner._ControlReleaseHostAssetPin(asset.target, (1, 2), 0o644, sha256(source).hexdigest())
-        ))
+        def read_pin(_fd, asset, _owner):
+            if asset.target == WORKER_PROJECT_REQUIREMENTS_TARGET:
+                assert asset.member.data == requirements
+                assert asset.selinux_context == b"system_u:object_r:etc_t:s0"
+                if drift == "policy":
+                    raise fleet_v1_boot_owner._InstallStageError("release_host_assets_unverified")
+            return fleet_v1_boot_owner._ControlReleaseHostAssetPin(
+                asset.target, (1, 2), 0o644, sha256(asset.member.data).hexdigest(),
+            )
+
+        monkeypatch.setattr(fleet_v1_boot_owner, "_read_host_asset_pin", read_pin)
         deadline = root.monotonic_ns() + 10_000_000_000
 
         def systemctl(expires, *arguments):
@@ -2641,7 +2699,9 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
             assert reloads == ([unit] if drift == "reload" else [])
             assert regular is scope
         else:
-            error = ControlReleaseV2Error if drift == "archive" else root.RootSystemBusError
+            error = {
+                "archive": ControlReleaseV2Error, "policy": fleet_v1_boot_owner._InstallStageError,
+            }.get(drift, root.RootSystemBusError)
             with pytest.raises(error):
                 fleet_v1_boot_owner._publish_installed_worker_slot_overlay(*args, deadline_ns=deadline)
             assert not mounted
@@ -2696,6 +2756,7 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     project = root.DirectoryIdentity(7, 2, stat.S_IFDIR | 0o750)
 
     def verify_view(**values):
+        assert values["worker_project"] is True
         assert values["expected_manifest_sha256"] == regular.release_sha256
         assert values["systemd_units_payload"] == b"archive"
         assert values["observed_drop_in_paths"] == (vendor.target, overlay.target)

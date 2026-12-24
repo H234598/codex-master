@@ -52,6 +52,9 @@ from the_hive.hive_policy import load_common_policy
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     WORKER_OPENAI_AGENT_OVERLAY,
+    WORKER_PROJECT_AGENT_OVERLAY,
+    WORKER_PROJECT_REQUIREMENTS,
+    WORKER_PROJECT_REQUIREMENTS_TARGET,
     ReleasePayloadSourceV2,
     decode_control_release_v2,
     encode_control_release_v2,
@@ -1124,14 +1127,15 @@ def _publish_installed_worker_slot_overlay(
         ):
             root._fail("root_worker_unit_scope_unverified")
         pin = _publish_managed_runner_overlay(
-            pid1_root, binding.release, binding.identity.mcs_pair, systemd_archive, deadline_ns=deadline_ns,
+            pid1_root, binding.release, binding.identity.mcs_pair, systemd_archive,
+            deadline_ns=deadline_ns, worker_project=True,
         )
     return pin, scope
 
 
 def _publish_managed_runner_overlay(
     pid1_root: int, release: ControlReleaseSpecV2, mcs_pair: str, systemd_archive: bytes, *,
-    deadline_ns: int,
+    deadline_ns: int, worker_project: bool = False,
 ) -> _ControlReleaseHostAssetPin:
     """Project the signed OpenAI drop-in while the caller holds its role reservation."""
     root._pid1_now(deadline_ns)
@@ -1139,12 +1143,28 @@ def _publish_managed_runner_overlay(
     inactive = (("", "", "retired"), ("", "", "not-found"))
     if worker_service_unit_snapshot(unit) not in inactive:
         root._fail("root_worker_unit_scope_unverified")
-    members = verify_systemd_units_payload(release, systemd_archive, include_worker_overlay=True)
-    member = next((item for item in members if item.relative_path == WORKER_OPENAI_AGENT_OVERLAY), None)
-    if member is None:
+    members = {
+        item.relative_path: item
+        for item in verify_systemd_units_payload(release, systemd_archive, include_worker_overlay=True)
+    }
+    overlay_path = WORKER_PROJECT_AGENT_OVERLAY if worker_project else WORKER_OPENAI_AGENT_OVERLAY
+    member = members.get(overlay_path)
+    requirements = members.get(WORKER_PROJECT_REQUIREMENTS) if worker_project else None
+    if member is None or (worker_project and requirements is None):
         root._fail("root_worker_unit_scope_unverified")
+    policy_asset = None
+    policy_pin = None
     with ZipFile(BytesIO(systemd_archive), allowZip64=False) as archive:
         contents = archive.read(member.relative_path)
+        if requirements is not None:
+            policy_asset = _ControlReleaseHostAsset(
+                WORKER_PROJECT_REQUIREMENTS_TARGET,
+                ReleasePayloadSourceV2(
+                    requirements.relative_path, requirements.mode, archive.read(requirements.relative_path),
+                ),
+                b"system_u:object_r:etc_t:s0",
+            )
+            policy_pin = _read_host_asset_pin(pid1_root, policy_asset, (0, 0))
     asset = _ControlReleaseHostAsset(
         root._worker_openai_drop_in_path(unit),
         ReleasePayloadSourceV2(member.relative_path, member.mode, contents),
@@ -1166,6 +1186,7 @@ def _publish_managed_runner_overlay(
         reload_needed != b"no\n"
         or worker_service_unit_snapshot(unit) not in inactive
         or _read_host_asset_pin(pid1_root, asset, (0, 0)) != pin
+        or (policy_asset is not None and _read_host_asset_pin(pid1_root, policy_asset, (0, 0)) != policy_pin)
     ):
         root._fail("root_worker_unit_scope_unverified")
     return pin
@@ -1520,11 +1541,20 @@ class _WorkerProjectPlanOrder:
             raise root.RootSystemBusError("root_worker_project_plan_unverified") from error
 
 
+def _managed_runner_overlay_absent(pid1_root: int, unit: str) -> bool:
+    try:
+        with _lease_parent(pid1_root, root._worker_openai_drop_in_path(unit), (0, 0)) as (parent, name):
+            return LocalFleetHomeV2Filesystem()._lstat_absent(parent, name)
+    except FileNotFoundError:
+        return True
+
+
 def _available_managed_runner_slot(
-    principal_id: str, home_parent: int, *, deadline_ns: int, excluded: frozenset[str] = frozenset(),
+    principal_id: str, home_parent: int, pid1_root: int, *,
+    deadline_ns: int, excluded: frozenset[str] = frozenset(),
     allow_masked: bool = False,
 ) -> str | None:
-    """Find a candidate with no Home and no live unit under the caller's owner lease."""
+    """Find a slot with no Home, prior role overlay or live unit under the owner lease."""
     filesystem = LocalFleetHomeV2Filesystem()
     for attempt in range(32):
         root._pid1_now(deadline_ns)
@@ -1542,6 +1572,8 @@ def _available_managed_runner_slot(
         if not filesystem._lstat_absent(home_parent, home):
             continue
         unit = root.agent_unit_name_for_mcs(pair)
+        if not _managed_runner_overlay_absent(pid1_root, unit):
+            continue
         try:
             idle = worker_service_unit_snapshot(unit) in (("", "", "retired"), ("", "", "not-found"))
         except BoundedProcessError:
@@ -1613,7 +1645,7 @@ def plan_worker_project_once(
                 root._fail("root_worker_project_plan_unverified")
             require_broker()
             pair = _available_managed_runner_slot(
-                query.worker_id, authority.home_parent, deadline_ns=deadline_ns,
+                query.worker_id, authority.home_parent, authority.pid1_root, deadline_ns=deadline_ns,
                 excluded=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
             )
             if pair is None:
@@ -1758,8 +1790,11 @@ def _plan_teamlead_pool_enrollment(
     slot = confirmed_masked_slot
     if slot is None:
         slot = _available_managed_runner_slot(
-            principal_id, home_parent, deadline_ns=deadline_ns, allow_masked=True, excluded=excluded_slots,
+            principal_id, home_parent, pid1_root, deadline_ns=deadline_ns, allow_masked=True,
+            excluded=excluded_slots,
         )
+    elif not _managed_runner_overlay_absent(pid1_root, root.agent_unit_name_for_mcs(slot)):
+        root._fail("root_teamlead_pool_slot_unavailable")
     if slot is None:
         root._fail("root_teamlead_pool_slot_unavailable")
     slot_binding = ManagedTeamleadSlot(principal_id, profile_id, slot)
@@ -2198,7 +2233,8 @@ def prepare_installed_worker_start(
     if regular.boot_id != home.boot_id:
         root._fail("root_worker_unit_scope_unverified")
     view = _attest_managed_runner_view(
-        pid1_root, inspect_unit, binding, overlay, regular, systemd_archive, deadline_ns=deadline_ns,
+        pid1_root, inspect_unit, binding, overlay, regular, systemd_archive,
+        deadline_ns=deadline_ns, worker_project=True,
     )
     project = _publish_worker_project_views(
         runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
@@ -2210,7 +2246,7 @@ def prepare_installed_worker_start(
 def _attest_managed_runner_view(
     pid1_root: int, inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState],
     binding: PendingStartBinding, overlay: _ControlReleaseHostAssetPin,
-    regular: RegularV1Preparation, systemd_archive: bytes, *, deadline_ns: int,
+    regular: RegularV1Preparation, systemd_archive: bytes, *, deadline_ns: int, worker_project: bool = False,
 ) -> root._PrivilegedPid1UnitView:
     """Check PID1 loaded the exact overlay and current release template for the slot."""
     unit_name = root.agent_unit_name_for_mcs(binding.identity.mcs_pair)
@@ -2239,6 +2275,7 @@ def _attest_managed_runner_view(
         observed_fragment_path=unit.fragment,
         observed_drop_in_paths=unit.drop_ins,
         deadline_ns=deadline_ns,
+        worker_project=worker_project,
     )
     if view.boot_id != regular.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
         root._fail("root_worker_unit_scope_unverified")

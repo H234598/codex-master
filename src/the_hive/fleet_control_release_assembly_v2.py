@@ -16,6 +16,7 @@ from the_hive.fleet_control_release_v2 import (
     _CANARY_SYSTEMD_MODES,
     _RUNTIME_POLICY_PATHS,
     _WORKER_SYSTEMD_MODES,
+    _WORKER_PROJECT_SYSTEMD_MODES,
     build_control_release_v2,
 )
 
@@ -124,6 +125,10 @@ def assemble_control_release_v2(
     worker_paths = _WORKER_SYSTEMD_MODES.keys() - _CANARY_SYSTEMD_MODES.keys()
     worker_layout = any(_unit_source(path) in files for path in worker_paths)
     unit_modes = _WORKER_SYSTEMD_MODES if worker_layout else _CANARY_SYSTEMD_MODES
+    project_paths = _WORKER_PROJECT_SYSTEMD_MODES.keys() - _WORKER_SYSTEMD_MODES.keys()
+    if any(_unit_source(path) in files for path in project_paths):
+        worker_layout = True
+        unit_modes = _WORKER_PROJECT_SYSTEMD_MODES
     try:
         project = tomllib.loads(files["pyproject.toml"][1].decode("utf-8"))["project"]
         if project["name"] != "the-hive":

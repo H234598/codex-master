@@ -135,6 +135,8 @@ from the_hive.fleet_home_broker_selection_v2 import require_worker_project_start
 from the_hive.fleet_v1_admission_mount import lease_worker_project_mount
 from the_hive.fleet_control_release_v2 import (
     WORKER_OPENAI_AGENT_OVERLAY,
+    WORKER_PROJECT_AGENT_OVERLAY,
+    SystemdUnitMemberV2,
     WORKER_OPENAI_RELAY_UNITS,
     ControlReleaseSpecV2,
     ControlReleaseV2Error,
@@ -1727,6 +1729,23 @@ def _inspect_pid1_unit_files(
     return root_identity, tuple(files), boot_id
 
 
+def _require_managed_runner_overlay(
+    profile: _Pid1UnitFileProfile, members: tuple[SystemdUnitMemberV2, ...], *, worker_project: bool,
+) -> None:
+    drop_in = next(
+        (spec for spec in profile.drop_ins if spec.path == _worker_openai_drop_in_path(profile.unit_name)),
+        None,
+    )
+    if drop_in is None:
+        if worker_project:
+            _fail("pid1_worker_openai_overlay_unverified")
+        return
+    overlay_path = WORKER_PROJECT_AGENT_OVERLAY if worker_project else WORKER_OPENAI_AGENT_OVERLAY
+    overlay = next((entry for entry in members if entry.relative_path == overlay_path), None)
+    if overlay is None or (drop_in.mode, drop_in.sha256) != (overlay.mode, overlay.sha256):
+        _fail("pid1_worker_openai_overlay_unverified")
+
+
 def _read_privileged_pid1_unit_view(
     *,
     pid1_root_fd: int,
@@ -1739,6 +1758,7 @@ def _read_privileged_pid1_unit_view(
     observed_fragment_path: str,
     observed_drop_in_paths: tuple[str, ...],
     deadline_ns: int,
+    worker_project: bool = False,
 ) -> _PrivilegedPid1UnitView:
     """Verify one unit view for the privileged install or boot owner.
 
@@ -1794,17 +1814,7 @@ def _read_privileged_pid1_unit_view(
         approved_host_drop_ins,
     )
     _validate_pid1_unit_file_profile(release, unit, profile)
-    worker_drop_in = next(
-        (spec for spec in profile.drop_ins if spec.path == _worker_openai_drop_in_path(unit)),
-        None,
-    )
-    if worker_drop_in is not None:
-        overlay = next(
-            (entry for entry in members if entry.relative_path == WORKER_OPENAI_AGENT_OVERLAY),
-            None,
-        )
-        if overlay is None or (worker_drop_in.mode, worker_drop_in.sha256) != (overlay.mode, overlay.sha256):
-            _fail("pid1_worker_openai_overlay_unverified")
+    _require_managed_runner_overlay(profile, members, worker_project=worker_project)
     if (
         any(spec.source != "host" for spec in profile.drop_ins)
         or type(observed_fragment_path) is not str

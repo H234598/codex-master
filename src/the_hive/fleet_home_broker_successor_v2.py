@@ -24,6 +24,7 @@ from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     ReleasePayloadSourceV2,
     WORKER_OPENAI_AGENT_OVERLAY,
+    WORKER_PROJECT_REQUIREMENTS_TARGET,
     _CANARY_SYSTEMD_MODES,
     _WORKER_SYSTEMD_MODES,
     encode_control_release_v2,
@@ -479,6 +480,7 @@ def apply_prepared_teamlead_enrollment(
     from the_hive.fleet_root_system_bus import _pid1_now
     from the_hive.fleet_v1_boot_owner import (
         _PlannedTeamleadPoolEnrollment,
+        _managed_runner_overlay_absent,
         _plan_teamlead_pool_enrollment,
         _require_worker_home_parent,
     )
@@ -551,10 +553,12 @@ def apply_prepared_teamlead_enrollment(
             if staged is None:
                 raise stage._InstallStageError(error)
             staged_pin = stage._read_host_asset_pin(root, staged, _OWNER)
+            unit = agent_unit_name_for_mcs(evidence["mcs_pair"])
             if (
                 list(staged_pin.identity) != replacement["file"]
                 or staged_pin.sha256 != evidence["candidate_registry_sha256"]
-                or not _idle_masked_teamlead_unit(agent_unit_name_for_mcs(evidence["mcs_pair"]), deadline_ns)
+                or not _managed_runner_overlay_absent(root, unit)
+                or not _idle_masked_teamlead_unit(unit, deadline_ns)
             ):
                 raise stage._InstallStageError(error)
             base = selection._regular_pool_base_bytes(
@@ -1019,13 +1023,18 @@ def apply_prepared_control_release_successor(
         previous_assets = {asset.target: asset for asset in old}
         incoming_targets = {asset.target for asset in incoming_assets}
         additions = incoming_targets - previous_assets.keys()
-        if previous_assets.keys() - incoming_targets or additions not in (set(), _WORKER_RELAY_TEMPLATES):
+        new_relay_units = additions - {WORKER_PROJECT_REQUIREMENTS_TARGET}
+        if previous_assets.keys() - incoming_targets or new_relay_units not in (set(), _WORKER_RELAY_TEMPLATES):
             raise stage._InstallStageError("host_successor_layout_changed")
         for path in sorted(additions - record["replacements"].keys()):
             with host._lease_parent(root, path, _OWNER) as (parent, name):
                 if not LocalFleetHomeV2Filesystem()._lstat_absent(parent, name):
                     raise stage._InstallStageError("host_successor_asset_not_owned")
-        contexts = previous_contexts | dict.fromkeys(additions, _WORKER_RELAY_UNIT_CONTEXT)
+        contexts = previous_contexts | dict.fromkeys(new_relay_units, _WORKER_RELAY_UNIT_CONTEXT)
+        if WORKER_PROJECT_REQUIREMENTS_TARGET in additions:
+            contexts[WORKER_PROJECT_REQUIREMENTS_TARGET] = previous_contexts[
+                "/etc/the-hive/home-broker/openai-gpt1-requirements.toml"
+            ]
         new = host._labeled_host_assets(incoming_assets, contexts)
         observed = _read_retained_labels(root, install, incoming, incoming_tree)
         modes = {asset.target: stat.S_IFREG | asset.member.mode for asset in new} | {
