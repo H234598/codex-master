@@ -30,6 +30,7 @@ def _write(repo: Path, path: str, mode: int, data: bytes) -> None:
 @pytest.mark.parametrize(("missing", "worker_layout"), (
     (None, "absent"), ("helper", "absent"), (None, "complete"), (None, "partial"),
     ("policy", "complete"), ("legacy_policy", "absent"),
+    (None, "project"), (None, "partial_project"),
 ))
 def test_assembly_uses_the_pin_and_requires_the_v2_helper(tmp_path, missing, worker_layout):
     repo = tmp_path / "repository"
@@ -58,10 +59,14 @@ def test_assembly_uses_the_pin_and_requires_the_v2_helper(tmp_path, missing, wor
         source = assembly._unit_source(path)
         _write(repo, source, mode, f"fixture {source}\n".encode())
     worker_paths = sorted(assembly._WORKER_SYSTEMD_MODES.keys() - assembly._CANARY_SYSTEMD_MODES.keys())
+    project_paths = sorted(assembly._WORKER_PROJECT_SYSTEMD_MODES.keys() - assembly._WORKER_SYSTEMD_MODES.keys())
     if worker_layout != "absent":
-        for path in worker_paths if worker_layout == "complete" else worker_paths[:1]:
+        paths = worker_paths[:1] if worker_layout == "partial" else worker_paths
+        if worker_layout in {"project", "partial_project"}:
+            paths += project_paths if worker_layout == "project" else project_paths[:1]
+        for path in paths:
             source = assembly._unit_source(path)
-            _write(repo, source, assembly._WORKER_SYSTEMD_MODES[path], f"fixture {source}\n".encode())
+            _write(repo, source, assembly._WORKER_PROJECT_SYSTEMD_MODES[path], f"fixture {source}\n".encode())
     for extension in ("te", "fc"):
         _write(
             repo,
@@ -84,7 +89,7 @@ def test_assembly_uses_the_pin_and_requires_the_v2_helper(tmp_path, missing, wor
     compiled = b"independently pinned policy fixture"
     policy_digest = sha256(compiled).hexdigest()
     assemble = assembly.assemble_control_release_v2
-    if missing in {"helper", "policy"} or worker_layout == "partial":
+    if missing in {"helper", "policy"} or worker_layout in {"partial", "partial_project"}:
         with pytest.raises(
             assembly.ControlReleaseV2Error, match="control_v2_source_incomplete"
         ):
@@ -100,7 +105,10 @@ def test_assembly_uses_the_pin_and_requires_the_v2_helper(tmp_path, missing, wor
     assert verify_systemd_units_payload(release.spec, units)
     with ZipFile(BytesIO(units)) as archive:
         assert set(archive.namelist()).intersection(worker_paths) == (
-            set(worker_paths) if worker_layout == "complete" else set()
+            set(worker_paths) if worker_layout in {"complete", "project"} else set()
+        )
+        assert set(archive.namelist()).intersection(project_paths) == (
+            set(project_paths) if worker_layout == "project" else set()
         )
     _write(repo, "src/the_hive/__init__.py", 0o644, b"# dirty\n")
     _write(repo, "src/the_hive/untracked.py", 0o644, b"# untracked\n")

@@ -135,6 +135,7 @@ from the_hive.fleet_home_broker_selection_v2 import require_worker_project_start
 from the_hive.fleet_v1_admission_mount import lease_worker_project_mount
 from the_hive.fleet_control_release_v2 import (
     WORKER_OPENAI_AGENT_OVERLAY,
+    WORKER_PROJECT_AGENT_OVERLAY,
     WORKER_OPENAI_RELAY_UNITS,
     ControlReleaseSpecV2,
     ControlReleaseV2Error,
@@ -1739,6 +1740,7 @@ def _read_privileged_pid1_unit_view(
     observed_fragment_path: str,
     observed_drop_in_paths: tuple[str, ...],
     deadline_ns: int,
+    worker_project: bool = False,
 ) -> _PrivilegedPid1UnitView:
     """Verify one unit view for the privileged install or boot owner.
 
@@ -1798,9 +1800,12 @@ def _read_privileged_pid1_unit_view(
         (spec for spec in profile.drop_ins if spec.path == _worker_openai_drop_in_path(unit)),
         None,
     )
+    if worker_project and worker_drop_in is None:
+        _fail("pid1_worker_openai_overlay_unverified")
     if worker_drop_in is not None:
+        overlay_path = WORKER_PROJECT_AGENT_OVERLAY if worker_project else WORKER_OPENAI_AGENT_OVERLAY
         overlay = next(
-            (entry for entry in members if entry.relative_path == WORKER_OPENAI_AGENT_OVERLAY),
+            (entry for entry in members if entry.relative_path == overlay_path),
             None,
         )
         if overlay is None or (worker_drop_in.mode, worker_drop_in.sha256) != (overlay.mode, overlay.sha256):

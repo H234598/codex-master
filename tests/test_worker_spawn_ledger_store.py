@@ -2524,21 +2524,28 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
         assert registry.load().runtime_principals == (reserved_worker,)
 
 
-@pytest.mark.parametrize("drift", (None, "reload", "canary_slot", "other_boot", "other_ticket", "active_unit", "archive"))
+@pytest.mark.parametrize("drift", (
+    None, "reload", "canary_slot", "other_boot", "other_ticket", "active_unit", "archive", "policy",
+))
 def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_root, monkeypatch, drift):
     from the_hive import fleet_root_system_bus as root
     from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
     from the_hive.fleet_control_release_v2 import (
-        WORKER_OPENAI_AGENT_OVERLAY, ControlReleaseV2Error, _WORKER_SYSTEMD_MODES,
+        WORKER_PROJECT_AGENT_OVERLAY, WORKER_PROJECT_REQUIREMENTS, WORKER_PROJECT_REQUIREMENTS_TARGET,
+        ControlReleaseV2Error, _WORKER_PROJECT_SYSTEMD_MODES,
     )
     from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
     from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
     from test_fleet_control_release_v2 import SPEC, UNIT_MEMBERS, _systemd_fixture
 
     source = b"[Service]\nPrivateNetwork=yes\n"
-    entries = dict(UNIT_MEMBERS) | {WORKER_OPENAI_AGENT_OVERLAY: source}
+    requirements = b'allowed_sandbox_modes = ["read-only", "workspace-write"]\n'
+    entries = dict(UNIT_MEMBERS) | {
+        WORKER_PROJECT_AGENT_OVERLAY: source,
+        WORKER_PROJECT_REQUIREMENTS: requirements,
+    }
     archive = _systemd_fixture(
-        entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_SYSTEMD_MODES)),
+        entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_PROJECT_SYSTEMD_MODES)),
     )
     release = replace(
         SPEC, payloads=(*SPEC.payloads[:-1], replace(SPEC.payloads[-1], sha256=sha256(archive).hexdigest())),
@@ -2620,9 +2627,17 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
 
         monkeypatch.setattr(fleet_v1_boot_owner, "_lease_parent", parent)
         monkeypatch.setattr(fleet_v1_boot_owner, "_install_host_asset_projection", publish)
-        monkeypatch.setattr(fleet_v1_boot_owner, "_read_host_asset_pin", lambda _fd, asset, _owner: (
-            fleet_v1_boot_owner._ControlReleaseHostAssetPin(asset.target, (1, 2), 0o644, sha256(source).hexdigest())
-        ))
+        def read_pin(_fd, asset, _owner):
+            if asset.target == WORKER_PROJECT_REQUIREMENTS_TARGET:
+                assert asset.member.data == requirements
+                assert asset.selinux_context == b"system_u:object_r:etc_t:s0"
+                if drift == "policy":
+                    raise fleet_v1_boot_owner._InstallStageError("release_host_assets_unverified")
+            return fleet_v1_boot_owner._ControlReleaseHostAssetPin(
+                asset.target, (1, 2), 0o644, sha256(asset.member.data).hexdigest(),
+            )
+
+        monkeypatch.setattr(fleet_v1_boot_owner, "_read_host_asset_pin", read_pin)
         deadline = root.monotonic_ns() + 10_000_000_000
 
         def systemctl(expires, *arguments):
@@ -2641,7 +2656,9 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
             assert reloads == ([unit] if drift == "reload" else [])
             assert regular is scope
         else:
-            error = ControlReleaseV2Error if drift == "archive" else root.RootSystemBusError
+            error = {
+                "archive": ControlReleaseV2Error, "policy": fleet_v1_boot_owner._InstallStageError,
+            }.get(drift, root.RootSystemBusError)
             with pytest.raises(error):
                 fleet_v1_boot_owner._publish_installed_worker_slot_overlay(*args, deadline_ns=deadline)
             assert not mounted
@@ -2696,6 +2713,7 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     project = root.DirectoryIdentity(7, 2, stat.S_IFDIR | 0o750)
 
     def verify_view(**values):
+        assert values["worker_project"] is True
         assert values["expected_manifest_sha256"] == regular.release_sha256
         assert values["systemd_units_payload"] == b"archive"
         assert values["observed_drop_in_paths"] == (vendor.target, overlay.target)

@@ -24,6 +24,7 @@ from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     ReleasePayloadSourceV2,
     WORKER_OPENAI_AGENT_OVERLAY,
+    WORKER_PROJECT_REQUIREMENTS_TARGET,
     _CANARY_SYSTEMD_MODES,
     _WORKER_SYSTEMD_MODES,
     encode_control_release_v2,
@@ -1019,13 +1020,18 @@ def apply_prepared_control_release_successor(
         previous_assets = {asset.target: asset for asset in old}
         incoming_targets = {asset.target for asset in incoming_assets}
         additions = incoming_targets - previous_assets.keys()
-        if previous_assets.keys() - incoming_targets or additions not in (set(), _WORKER_RELAY_TEMPLATES):
+        new_relay_units = additions - {WORKER_PROJECT_REQUIREMENTS_TARGET}
+        if previous_assets.keys() - incoming_targets or new_relay_units not in (set(), _WORKER_RELAY_TEMPLATES):
             raise stage._InstallStageError("host_successor_layout_changed")
         for path in sorted(additions - record["replacements"].keys()):
             with host._lease_parent(root, path, _OWNER) as (parent, name):
                 if not LocalFleetHomeV2Filesystem()._lstat_absent(parent, name):
                     raise stage._InstallStageError("host_successor_asset_not_owned")
-        contexts = previous_contexts | dict.fromkeys(additions, _WORKER_RELAY_UNIT_CONTEXT)
+        contexts = previous_contexts | dict.fromkeys(new_relay_units, _WORKER_RELAY_UNIT_CONTEXT)
+        if WORKER_PROJECT_REQUIREMENTS_TARGET in additions:
+            contexts[WORKER_PROJECT_REQUIREMENTS_TARGET] = previous_contexts[
+                "/etc/the-hive/home-broker/openai-gpt1-requirements.toml"
+            ]
         new = host._labeled_host_assets(incoming_assets, contexts)
         observed = _read_retained_labels(root, install, incoming, incoming_tree)
         modes = {asset.target: stat.S_IFREG | asset.member.mode for asset in new} | {

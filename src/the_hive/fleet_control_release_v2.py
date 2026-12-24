@@ -71,6 +71,9 @@ _SELINUX_POLICY_MODES = {
 }
 _SYSTEMD_UNIT_MODES = dict.fromkeys(_SYSTEMD_UNIT_PATHS, _SYSTEMD_UNIT_MODE)
 WORKER_OPENAI_AGENT_OVERLAY = "systemd/openai-worker/agent.conf"
+WORKER_PROJECT_AGENT_OVERLAY = "systemd/openai-worker/project-agent.conf"
+WORKER_PROJECT_REQUIREMENTS = "systemd/openai-worker/openai-worker-requirements.toml"
+WORKER_PROJECT_REQUIREMENTS_TARGET = "/etc/the-hive/home-broker/openai-worker-requirements.toml"
 WORKER_OPENAI_RELAY_UNITS = (
     "the-hive-worker-openai-relay@.socket",
     "the-hive-worker-openai-namespace@.service",
@@ -104,10 +107,20 @@ _WORKER_SYSTEMD_MODES = {
         _SYSTEMD_UNIT_MODE,
     ),
 }
+_WORKER_PROJECT_SYSTEMD_MODES = {
+    **_WORKER_SYSTEMD_MODES,
+    WORKER_PROJECT_AGENT_OVERLAY: _SYSTEMD_UNIT_MODE,
+    WORKER_PROJECT_REQUIREMENTS: _SYSTEMD_UNIT_MODE,
+}
+_OPENAI_SYSTEMD_LAYOUTS = (
+    _CANARY_SYSTEMD_MODES,
+    _WORKER_SYSTEMD_MODES,
+    _WORKER_PROJECT_SYSTEMD_MODES,
+)
 _FIXED_ROLE_MODES = {
     "root_helpers": _CANARY_HELPER_MODES,
     "selinux_policy": _SELINUX_POLICY_MODES,
-    "systemd_units": _WORKER_SYSTEMD_MODES,
+    "systemd_units": _WORKER_PROJECT_SYSTEMD_MODES,
 }
 _BASE_ROLE_MODES = {
     "root_helpers": _ROOT_HELPER_MODES,
@@ -417,7 +430,10 @@ def _approved_role(
         if (
             members.keys() != _FIXED_ROLE_MODES[role].keys()
             and members.keys() != _BASE_ROLE_MODES.get(role, {}).keys()
-            and not (role == "systemd_units" and members.keys() == _CANARY_SYSTEMD_MODES.keys())
+            and not (
+                role == "systemd_units"
+                and any(members.keys() == layout.keys() for layout in _OPENAI_SYSTEMD_LAYOUTS)
+            )
         ):
             _invalid()
     else:
@@ -629,14 +645,14 @@ def verify_control_release_payload_v2(
 def verify_systemd_units_payload(
     spec: ControlReleaseSpecV2, raw: bytes, *, include_worker_overlay: bool = False,
 ) -> tuple[SystemdUnitMemberV2, ...]:
-    """Verify the role and return broker units and any requested Worker overlay."""
+    """Verify the role and return broker units and optional Worker startup assets."""
     if type(raw) is not bytes:
         _invalid()
     # The canonical trailer's member count selects between the known
     # layouts. The verifier still checks every entry and both ZIP headers.
     count = int.from_bytes(raw[-12:-10], "little") if len(raw) >= 22 else 0
     modes = next(
-        (layout for layout in (_SYSTEMD_UNIT_MODES, _CANARY_SYSTEMD_MODES, _WORKER_SYSTEMD_MODES)
+        (layout for layout in (_SYSTEMD_UNIT_MODES, *_OPENAI_SYSTEMD_LAYOUTS)
          if len(layout) == count),
         None,
     )
@@ -646,7 +662,9 @@ def verify_systemd_units_payload(
         SystemdUnitMemberV2(member.relative_path, member.sha256, member.mode)
         for member in _verify_archive(spec, "systemd_units", raw, modes)
         if member.relative_path in _SYSTEMD_UNIT_MODES
-        or (include_worker_overlay and member.relative_path == WORKER_OPENAI_AGENT_OVERLAY)
+        or (include_worker_overlay and member.relative_path in (
+            WORKER_OPENAI_AGENT_OVERLAY, WORKER_PROJECT_AGENT_OVERLAY, WORKER_PROJECT_REQUIREMENTS,
+        ))
     )
 
 
@@ -660,13 +678,10 @@ def verify_openai_canary_release_roles(
     """Require the complete network profile before preparing its activation."""
     helpers = _approved_role("root_helpers", approved_root_helpers)
     units = _approved_role("systemd_units", approved_systemd_units)
-    if (
-        helpers.keys() != _CANARY_HELPER_MODES.keys()
-        or units.keys() not in (_CANARY_SYSTEMD_MODES.keys(), _WORKER_SYSTEMD_MODES.keys())
-    ):
+    modes = next((layout for layout in _OPENAI_SYSTEMD_LAYOUTS if units.keys() == layout.keys()), None)
+    if helpers.keys() != _CANARY_HELPER_MODES.keys() or modes is None:
         _invalid()
     _verify_archive(spec, "root_helpers", root_helpers, _CANARY_HELPER_MODES, helpers)
-    modes = _WORKER_SYSTEMD_MODES if units.keys() == _WORKER_SYSTEMD_MODES.keys() else _CANARY_SYSTEMD_MODES
     _verify_archive(spec, "systemd_units", systemd_units, modes, units)
 
 

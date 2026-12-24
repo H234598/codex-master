@@ -492,7 +492,7 @@ def test_v1_regular_preparation_adopts_only_the_recorded_same_account_access(
     [None, "policy", "host_asset", "receipts", "credential_receipts", "expired_credential_receipts",
      "pointer", "parked_pointer", "registry_replaced",
      "context_drift", "invalid_layout", "ledger_intent", "ledger_published", "worker_registry_advanced", "worker_registry_tampered",
-     "worker_unit_added", "foreign_worker_unit"],
+     "worker_unit_added", "foreign_worker_unit", "worker_requirements_added", "foreign_worker_requirements"],
 )
 def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
     host, stage, selection = successor.host, successor.stage, successor.selection
@@ -513,7 +513,10 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     journal.mkdir(parents=True, mode=0o700)
     (install / "generations").mkdir()
     (install / stage._CURRENT_POINTER).symlink_to(f"generations/{previous}")
-    asset_path = root / "relay.socket"
+    requirements_change = interrupt in {"worker_requirements_added", "foreign_worker_requirements"}
+    old_target = "/etc/the-hive/home-broker/openai-gpt1-requirements.toml" if requirements_change else "/relay.socket"
+    asset_path = root / old_target.lstrip("/")
+    asset_path.parent.mkdir(parents=True, exist_ok=True)
     asset_path.write_bytes(b"old unit")
     asset_path.chmod(0o644)
     registry_path = root / "registry.json"
@@ -529,17 +532,19 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     def asset(path, data, mode):
         return stage._ControlReleaseHostAsset(path, ReleasePayloadSourceV2(Path(path).name, mode, data))
 
-    old_asset = asset("/relay.socket", b"old unit", 0o644)
-    new_asset = asset("/relay.socket", b"new unit", 0o644)
+    old_asset = asset(old_target, b"old unit", 0o644)
+    new_asset = asset(old_target, b"new unit", 0o644)
     worker_assets = tuple(
         asset(path, b"worker template", 0o644)
         for path in sorted(successor._WORKER_RELAY_TEMPLATES)
     ) if interrupt in {"worker_unit_added", "foreign_worker_unit"} else ()
+    if requirements_change:
+        worker_assets = (asset(successor.WORKER_PROJECT_REQUIREMENTS_TARGET, b"worker requirements", 0o644),)
     incoming_assets = (new_asset, *worker_assets)
     worker_files = tuple(root / item.target.lstrip("/") for item in worker_assets)
     if worker_files:
-        worker_files[0].parent.mkdir(parents=True)
-    if interrupt == "foreign_worker_unit":
+        worker_files[0].parent.mkdir(parents=True, exist_ok=True)
+    if interrupt in {"foreign_worker_unit", "foreign_worker_requirements"}:
         worker_files[0].write_bytes(worker_assets[0].member.data)
         worker_files[0].chmod(0o644)
     registry = replace(
@@ -628,7 +633,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             "scope": host._host_asset_scope(root_fd, (old_asset,), owner, previous, None),
             "owned": {old_asset.target: {
                 "file": list(stage._identity(asset_path.stat())),
-                "parent": list(stage._identity(root.stat())),
+                "parent": list(stage._identity(asset_path.parent.stat())),
                 "temporary": ".the-hive-v2-" + "c" * 32,
             }},
         })
@@ -660,7 +665,8 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             assert old_asset.target in modes and old_asset.target not in required
             return {
                 old_asset.target: "drift" if interrupt == "context_drift" else "fixture",
-                **{item.target: successor._WORKER_RELAY_UNIT_CONTEXT for item in worker_assets},
+                **{item.target: "fixture" if requirements_change else successor._WORKER_RELAY_UNIT_CONTEXT
+                   for item in worker_assets},
             }
 
         def verify_selection(*_args):
@@ -729,7 +735,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 and stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)[0] == incoming
                 and not (install / successor._PENDING_POINTER).is_symlink()
             )
-            after_worker_unit = interrupt == "worker_unit_added" and (
+            after_worker_unit = interrupt in {"worker_unit_added", "worker_requirements_added"} and (
                 info.st_ino == worker_files[0].parent.stat().st_ino and worker_files[0].exists()
             )
             if after_host_replace or after_parked_unlink or after_worker_unit:
@@ -816,11 +822,12 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             assert loaded(successor._RECEIPT) is None
             return
 
-        if interrupt in {"context_drift", "invalid_layout", "foreign_worker_unit"}:
+        if interrupt in {"context_drift", "invalid_layout", "foreign_worker_unit", "foreign_worker_requirements"}:
             expected_error = {
                 "context_drift": "host_policy_file_contexts_changed",
                 "invalid_layout": "host_layout_rules_unverified",
                 "foreign_worker_unit": "host_successor_asset_not_owned",
+                "foreign_worker_requirements": "host_successor_asset_not_owned",
             }[interrupt]
             foreign_inode = worker_files[0].stat().st_ino if worker_files else None
             with pytest.raises(stage._InstallStageError, match=expected_error):
@@ -841,7 +848,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             active_release, _ = stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)
             assert active_release == (incoming if interrupt in {"pointer", "parked_pointer"} else previous)
         assert apply() == incoming
-        if interrupt in {"host_asset", "parked_pointer", "worker_unit_added"}:
+        if interrupt in {"host_asset", "parked_pointer", "worker_unit_added", "worker_requirements_added"}:
             assert recovered_sync
         new_inode = asset_path.stat().st_ino
         worker_inodes = tuple(path.stat().st_ino for path in worker_files)

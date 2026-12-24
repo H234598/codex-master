@@ -29,6 +29,9 @@ from the_hive.fleet_control_release_v2 import (
     _CANARY_HELPER_MODES,
     _CANARY_SYSTEMD_MODES,
     _WORKER_SYSTEMD_MODES,
+    _WORKER_PROJECT_SYSTEMD_MODES,
+    WORKER_PROJECT_REQUIREMENTS,
+    WORKER_PROJECT_REQUIREMENTS_TARGET,
 )
 from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
 from the_hive.fleet_home_v2_cutover import (
@@ -129,6 +132,9 @@ def _project_control_release_host_assets(
         "systemd/openai-canary/agent.conf": f"/etc/systemd/system/{agent}.d/50-the-hive-v1-openai.conf",
         "systemd/openai-canary/openai-gpt1-requirements.toml": "/etc/the-hive/home-broker/openai-gpt1-requirements.toml",
     }
+    if WORKER_PROJECT_REQUIREMENTS.rsplit("/", 1)[1] in tree.get(("systemd", "openai-worker"), {}):
+        unit_modes = _WORKER_PROJECT_SYSTEMD_MODES
+        source_targets[WORKER_PROJECT_REQUIREMENTS] = WORKER_PROJECT_REQUIREMENTS_TARGET
     assets = []
     try:
         for path, target in source_targets.items():
