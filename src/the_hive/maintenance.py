@@ -2286,6 +2286,7 @@ def scan_candidates(
         source = policy.source_root
         reasons = []
         binding = None
+        use = None
         ended_at = None
         allocated = None
         identity = None
@@ -2321,7 +2322,12 @@ def scan_candidates(
                 and not reasons
                 and source_origins.excludes(canonical, info)
             ):
-                binding = lifecycle.binding_for_source(canonical)
+                if isinstance(lifecycle, WorktreeLifecycleStore):
+                    observed = lifecycle.source_use_status(canonical)
+                    if observed is not None:
+                        binding, use = observed
+                else:
+                    binding = lifecycle.binding_for_source(canonical)
             if binding is None or binding.canonical_source_path != canonical:
                 reasons.append("worktree_origin_unattested")
             elif policy.repository_id is not None and (
@@ -2331,7 +2337,8 @@ def scan_candidates(
                 reasons.append("worktree_repository_mismatch")
                 binding = None
             else:
-                use = lifecycle.use_status(binding)
+                if use is None:
+                    use = lifecycle.use_status(binding)
                 ended_at = use.last_use_ended_at
                 if ended_at is None:
                     reasons.append("runtime_end_evidence_unavailable")

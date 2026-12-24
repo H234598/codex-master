@@ -1584,6 +1584,11 @@ def test_lifecycle_exposes_only_recorded_runtime_end_time(
     store = owner.store
     assert store.use_status(binding) == WorktreeUseStatus(12, False, False)
     assert reads == [store]
+    reads.clear()
+    assert store.source_use_status(binding.canonical_source_path) == (
+        binding, WorktreeUseStatus(12, False, False),
+    )
+    assert reads == [store]
 
 
 def test_runtime_leader_exit_does_not_release_use_with_child_in_new_session(

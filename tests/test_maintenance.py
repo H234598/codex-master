@@ -3625,13 +3625,13 @@ def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrati
         },
     )
     fresh_lookups = []
-    lookup = lifecycle.binding_for_source
+    lookup = lifecycle.source_use_status
 
-    def fresh_binding(path):
+    def fresh_observation(path):
         fresh_lookups.append(path)
         return lookup(path)
 
-    monkeypatch.setattr(lifecycle, "binding_for_source", fresh_binding)
+    monkeypatch.setattr(lifecycle, "source_use_status", fresh_observation)
     policies = tuple(
         ProjectPolicy(source, (tmp_path,), tmp_path / "archive")
         for source in (move_target, previous, alias, new_source)
@@ -3650,7 +3650,15 @@ def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrati
         not candidate.eligible and candidate.binding is None for candidate in candidates
     )
 
+    reads = []
+
+    def read_document():
+        reads.append(document)
+        return document
+
+    monkeypatch.setattr(lifecycle, "_read_locked", read_document)
     (fresh,) = scan_candidates(policies[-1:], lifecycle, now=100)
+    assert len(reads) == 1
     (next_preview,) = scan_candidates(
         policies[-1:], lifecycle, now=100, source_origins=lifecycle.source_origin_snapshot(),
     )
