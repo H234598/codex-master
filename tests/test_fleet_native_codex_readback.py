@@ -454,6 +454,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     "permissions": "hive-assignment",
                     "runtimeWorkspaceRoots": ["/run/hive-project"],
                     "config": {
+                        "default_permissions": ":read-only",
                         "features.use_legacy_landlock": False,
                         "permissions": {
                             "hive-assignment": {
