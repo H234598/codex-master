@@ -1109,6 +1109,98 @@ def test_global_pilot_readiness_fail_closes_ambiguous_conflicting_mapping_and_ru
     assert readiness.candidate_count == 0
 
 
+@pytest.mark.parametrize(
+    ("sol_eligible", "worker_model", "expected_reasons"),
+    (
+        (True, "gpt-6-luna", ("model_capability_missing",)),
+        (False, "gpt-6-luna", ("pool_authority_unready", "model_policy_mismatch")),
+        (True, "gpt-6-sol", ("model_policy_mismatch",)),
+    ),
+)
+def test_pilot_readiness_classifies_worker_proof_when_leadership_proof_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+    sol_eligible: bool,
+    worker_model: str,
+    expected_reasons: tuple[str, ...],
+):
+    classes, config, models = _pilot_configuration()
+    evidence = _pilot_readiness_evidence(status="partial", model_id="gpt-6-luna")
+    (account,) = evidence.accounts
+    quota = usage_snapshot.CurrentQuotaV2(
+        NOW - timedelta(minutes=1), NOW + timedelta(minutes=14), 72.0,
+    )
+    account = replace(account, current_quota=quota)
+    (authority,) = evidence.pool_authorities
+    (capability,) = evidence.model_invocability.capabilities
+    evidence = replace(
+        evidence,
+        accounts=(account, replace(account, account_id="worker-pool")),
+        pool_authorities=(
+            replace(authority, hive_available=sol_eligible),
+            replace(authority, account_id="worker-pool", allowed_model_families=("luna",)),
+        ),
+        model_invocability=replace(
+            evidence.model_invocability,
+            capabilities=(
+                replace(capability, account_id="worker-pool", model_id=worker_model),
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        "the_hive.hive.runtime.read_usage_evidence_v2", lambda *, clock: evidence,
+    )
+    readiness = _read_global_pilot_readiness_for_config(
+        config=config, classes=classes, model_registry=models, now=lambda: NOW,
+    )
+    assert readiness.pilot == "blocked"
+    assert readiness.candidate_count == 0
+    assert readiness.reason_codes == expected_reasons
+
+
+@pytest.mark.parametrize(
+    ("sol_proof", "expected_pilot", "expected_reason"),
+    (
+        (None, "blocked", "model_capability_missing"),
+        ({"runner_invocable": False}, "blocked", "model_uninvocable"),
+        ({"supported_in_api": False}, "blocked", "model_policy_mismatch"),
+        ({}, "ready", None),
+    ),
+)
+def test_pilot_readiness_checks_proof_for_each_eligible_leadership_route(
+    monkeypatch, sol_proof, expected_pilot, expected_reason,
+):
+    classes, config, models = _pilot_configuration()
+    evidence = _pilot_readiness_evidence(model_id="gpt-6-luna")
+    (account,) = evidence.accounts
+    (authority,) = evidence.pool_authorities
+    (luna,) = evidence.model_invocability.capabilities
+    accounts = (account,)
+    authorities = (authority,)
+    capabilities = (luna,)
+    if sol_proof is not None:
+        # A second eligible account still waits for a Sol proof.
+        accounts += (replace(account, account_id="waiting-pool"),)
+        authorities += (replace(authority, account_id="waiting-pool"),)
+        capabilities += (replace(luna, model_id="gpt-6-sol", **sol_proof),)
+    evidence = replace(
+        evidence, accounts=accounts, pool_authorities=authorities,
+        model_invocability=replace(evidence.model_invocability, capabilities=capabilities),
+    )
+    monkeypatch.setattr(
+        "the_hive.hive.runtime.read_usage_evidence_v2", lambda *, clock: evidence,
+    )
+    readiness = _read_global_pilot_readiness_for_config(
+        config=config, classes=classes, model_registry=models, now=lambda: NOW,
+    )
+    assert readiness.pilot == expected_pilot
+    if expected_reason is None:
+        assert readiness.reason_codes == ()
+    else:
+        assert expected_reason in readiness.reason_codes
+        if sol_proof is not None:
+            assert "model_capability_missing" not in readiness.reason_codes
+
+
 def test_global_pilot_diagnostic_readiness_never_turns_runtime_authority_green(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
