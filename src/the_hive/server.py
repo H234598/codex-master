@@ -16676,6 +16676,8 @@ def _maintenance_status_project(
     runtime: HiveRuntime,
     repository_id: str,
     gate: ResourceGateRuntime,
+    *,
+    include_inventory: bool,
 ) -> tuple[dict[str, object], list[Path]]:
     from the_hive.maintenance import bounded_directory_usage, _mount_id
 
@@ -16733,6 +16735,10 @@ def _maintenance_status_project(
                 row["filesystem"] = observation(
                     None, "held_filesystem_observation_unavailable"
                 )
+            if not include_inventory:
+                access.revalidate()
+                runtime.config.revalidate_digest()
+                return row, paths
             occupancy = {}
             inventory_reason = None
             for name in names:
@@ -16792,6 +16798,8 @@ def _maintenance_status_lifecycle(
     projects: list[dict[str, object]],
     paths: Mapping[str, list[Path]],
     gate: ResourceGateRuntime,
+    *,
+    include_inventory: bool,
 ) -> None:
     from the_hive.worktree_lifecycle import WorktreeLifecycleError
 
@@ -16827,11 +16835,14 @@ def _maintenance_status_lifecycle(
         with lifecycle.hold_owner_inputs(), lifecycle._owner_entry(read_only=True):
             snapshot = lifecycle.snapshot()
             global_reasons = lifecycle.maintenance_global_reference_reasons()
-            producers = [
-                (run, lifecycle.producer_state(run))
-                for run in lifecycle.producer_runs()
-            ]
-            ram = lifecycle.ram_runs()
+            producers = ()
+            ram = ()
+            if include_inventory:
+                producers = tuple(
+                    (run, lifecycle.producer_state(run))
+                    for run in lifecycle.producer_runs()
+                )
+                ram = lifecycle.ram_runs()
             staged = []
             for row in projects:
                 project = row["repository_id"]
@@ -16851,6 +16862,21 @@ def _maintenance_status_lifecycle(
                     for claim in snapshot.maintenance_claims
                     if belongs(claim.candidate)
                 ]
+                observed_claims = observation(
+                    {
+                        "revision": snapshot.revision,
+                        "claims": [
+                            {
+                                "source": str(claim.candidate.canonical_source_path),
+                                "claimed_at": claim.claimed_at,
+                            }
+                            for claim in claims
+                        ],
+                    }
+                )
+                if not include_inventory:
+                    staged.append({"claims": observed_claims})
+                    continue
                 bindings = {
                     item.binding.canonical_source_path: item.binding
                     for item in snapshot.active_uses
@@ -16931,22 +16957,9 @@ def _maintenance_status_lifecycle(
                 for reason in global_reasons:
                     causes[reason] = {"scope": "global", "count": 1, "sources": []}
                 staged.append(
-                    (
-                        observation(
-                            {
-                                "revision": snapshot.revision,
-                                "claims": [
-                                    {
-                                        "source": str(
-                                            claim.candidate.canonical_source_path
-                                        ),
-                                        "claimed_at": claim.claimed_at,
-                                    }
-                                    for claim in claims
-                                ],
-                            }
-                        ),
-                        observation(
+                    dict(
+                        claims=observed_claims,
+                        reservations=observation(
                             {
                                 "local_ram_intents": sum(
                                     run.project_id == project for run in ram
@@ -16955,25 +16968,18 @@ def _maintenance_status_lifecycle(
                             },
                             "host_ram_totals_require_writable_owner",
                         ),
-                        observation(
+                        protected_candidates=observation(
                             {"revision": snapshot.revision, "candidates": candidates},
                             None
                             if row["candidate_inventory"]["state"] == "known"
                             else "candidate_inventory_incomplete",
                         ),
-                        causes,
+                        causes=causes,
                     )
                 )
         # Publish only after the original freshness and owner contexts exit.
-        for row, (claims, reservations, candidates, causes) in zip(
-            projects, staged, strict=True
-        ):
-            row.update(
-                claims=claims,
-                reservations=reservations,
-                protected_candidates=candidates,
-                causes=causes,
-            )
+        for row, observed in zip(projects, staged, strict=True):
+            row.update(observed)
             row["global_protection"] = observation(
                 {"scope": "all_projects", "reasons": list(global_reasons)}
             )
@@ -17005,7 +17011,7 @@ def _maintenance_status_resources(gate: ResourceGateRuntime) -> dict[str, object
         ).document()
 
 
-def _worktree_maintenance_status() -> dict[str, object]:
+def _worktree_maintenance_status(*, include_inventory: bool = True) -> dict[str, object]:
     """One read-only view; preview scans and writable maintenance guards excluded."""
     from the_hive.hive.runtime import HiveRuntimeError
     from the_hive.hive.state import HiveStateError
@@ -17044,7 +17050,9 @@ def _worktree_maintenance_status() -> dict[str, object]:
                 }
             else:
                 assert runtime is not None and gate is not None
-                row, paths = _maintenance_status_project(runtime, owned.repo_id, gate)
+                row, paths = _maintenance_status_project(
+                    runtime, owned.repo_id, gate, include_inventory=include_inventory
+                )
                 owned_projects.append(row)
                 sources[owned.repo_id] = paths
             row["maintenance_declaration_digest"] = declaration.config_digest
@@ -17057,7 +17065,10 @@ def _worktree_maintenance_status() -> dict[str, object]:
             projects.append(row)
         if gate is not None and runtime is not None:
             if owned_projects:
-                _maintenance_status_lifecycle(runtime, owned_projects, sources, gate)
+                _maintenance_status_lifecycle(
+                    runtime, owned_projects, sources, gate,
+                    include_inventory=include_inventory,
+                )
             resources = _maintenance_status_resources(gate)
             runtime.config.revalidate_digest()
         else:
@@ -17567,7 +17578,10 @@ def _require_worktree_maintenance_approval(
             or clock["mono"] < seen["mono"]
         ):
             raise AgentError("maintenance_cadence_clock_uncertain")
-        if _maintenance_cadence_inputs(_worktree_maintenance_status()) != inputs:
+        if (
+            _maintenance_cadence_inputs(_maintenance_cadence_observation(state))
+            != inputs
+        ):
             raise AgentError("maintenance_inputs_changed")
         if preview.get("caller_coverage") != _maintenance_caller_coverage():
             raise AgentError("caller_coverage_unavailable")
@@ -17937,6 +17951,19 @@ def _maintenance_cadence_valid_clock(value):
     )
 
 
+def _maintenance_cadence_observation(state: HiveStateStore) -> dict[str, object]:
+    # The scheduled run needs the same owner as the full preview. Standalone
+    # operator status retains its separate, strictly read-only construction.
+    with _resource_gate_composer_scope(probe_cgroup=False):
+        gate = _RESOURCE_GATE_RUNTIME.get()
+        if (
+            isinstance(gate, ResourceGateRuntime)
+            and gate.state.physical_identity != state.physical_identity
+        ):
+            raise AgentError("maintenance_state_owner_mismatch")
+        return _worktree_maintenance_status(include_inventory=False)
+
+
 def _maintenance_cadence_inputs(observation):
     from the_hive.storage_policy import STORAGE_POLICY
 
@@ -18157,13 +18184,7 @@ def _run_worktree_maintenance() -> dict[str, object]:
 
     try:
         with _worktree_maintenance_run_guard() as state:
-            gate = _RESOURCE_GATE_RUNTIME.get()
-            if (
-                isinstance(gate, ResourceGateRuntime)
-                and gate.state.physical_identity != state.physical_identity
-            ):
-                raise AgentError("maintenance_state_owner_mismatch")
-            observation = _worktree_maintenance_status()
+            observation = _maintenance_cadence_observation(state)
             inputs = _maintenance_cadence_inputs(observation)
             now = _maintenance_cadence_clock()
             record = _maintenance_cadence_read(state)
@@ -18239,7 +18260,9 @@ def _run_worktree_maintenance() -> dict[str, object]:
                 ):
                     raise AgentError("maintenance_preview_invalid")
                 if (
-                    _maintenance_cadence_inputs(_worktree_maintenance_status())
+                    _maintenance_cadence_inputs(
+                        _maintenance_cadence_observation(state)
+                    )
                     != inputs
                 ):
                     raise AgentError("maintenance_inputs_changed")
