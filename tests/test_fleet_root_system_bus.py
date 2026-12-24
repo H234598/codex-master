@@ -17,7 +17,7 @@ import socket
 import stat
 import subprocess
 import sys
-from threading import Event, Lock, Thread
+from threading import Event, Lock, Thread, current_thread
 from types import SimpleNamespace
 from typing import Callable
 import xml.etree.ElementTree as ET
@@ -31,6 +31,7 @@ import the_hive.fleet_home_broker_runtime as runtime
 import the_hive.fleet_home_broker_system as broker_system
 import the_hive.dynamic_teamlead_a3_runner as runner
 from the_hive.dynamic_teamlead_a3_registry import FleetV2RegistryOperations
+from the_hive.hive.state import HiveStateStore
 from the_hive.dynamic_teamlead_a3_runtime_provider import (
     DynamicTeamleadA3RuntimeContext,
 )
@@ -214,6 +215,76 @@ def test_managed_worker_start_reports_primary_failure(capsys, worker_project):
         assert failure.startswith(
             "HIVE_CONTROL2_FAILURE root_worker_project_start_unverified location=the_hive.fleet_root_system_bus:"
         )
+
+
+@pytest.mark.parametrize("authorized", (True, False))
+def test_worker_checks_pinned_authority_on_selection_owner_before_pid1_job(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    authorized: bool,
+) -> None:
+    host = reconciled_host()
+    owner = current_thread()
+    deadline = system_bus.monotonic_ns() + 5_000_000_000
+    active = Event()
+    adapter_closed = Event()
+    submissions = []
+    unit = "the-hive-agent@c1\\x2cc2.service"
+    state = HiveStateStore(tmp_path / "broker")
+    with state.locked():
+        lock_stat = state._lock_path.stat()
+    lock_identity = (lock_stat.st_dev, lock_stat.st_ino)
+    requester_state = HiveStateStore(state._root, create=False)
+
+    def require_current() -> None:
+        with requester_state.existing_pinned_locked(
+            lock_identity, nonblocking=True, borrow_read=True,
+        ):
+            assert current_thread() is owner
+        if not authorized:
+            raise system_bus.RootSystemBusError("root_worker_requester_unverified")
+
+    def start_unit(name: str, mode: str) -> None:
+        assert current_thread() is not owner
+        submissions.append((name, mode))
+        active.set()
+
+    def close_adapter() -> None:
+        adapter_closed.set()
+        active.set()
+
+    def serve_claim(*_args):
+        assert active.wait(2)
+        assert not adapter_closed.is_set()
+        return None, None, None
+
+    adapter = SimpleNamespace(close=close_adapter, close_and_wait=lambda _deadline: True)
+    job = SimpleNamespace(start_unit=start_unit, unit_is_active=lambda _unit: True)
+    monkeypatch.setattr(system_bus, "_DBusSystemdJobConnection", lambda *_a, **_kw: adapter)
+    monkeypatch.setattr(system_bus, "_SystemdJobOperations", lambda *_a, **_kw: job)
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    attempt._observer = SimpleNamespace(_host=host, _owner=":1.9")
+    attempt._activity = host.begin_principal_or_agent()
+    attempt._control2 = None
+    attempt._closed = False
+    attempt._lock = Lock()
+    attempt._deadline_ns = deadline
+    attempt._job_bus = object()
+    attempt._stdio_cancelled = Event()
+    attempt._managed_check = require_current
+    monkeypatch.setattr(attempt, "_serve_claim", serve_claim)
+
+    pending = SimpleNamespace(unit_name=unit)
+    with state.existing_pinned_locked(lock_identity, nonblocking=True):
+        if authorized:
+            assert attempt._run_prepared(None, pending, "c1,c2", None) is None
+            assert submissions == [(unit, "fail")]
+        else:
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="root_worker_requester_unverified",
+            ):
+                attempt._run_prepared(None, pending, "c1,c2", None)
+            assert not submissions
 
 
 def test_runner_executor_requires_factory_and_linux_labels_use_bounded_fds(

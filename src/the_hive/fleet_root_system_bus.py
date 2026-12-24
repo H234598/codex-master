@@ -5674,9 +5674,15 @@ class _RootAgentStartAttempt(_NonTransferable):
             return session
 
     def _require_active(self) -> None:
+        self._require_managed_authority()
+        self._require_live_attempt()
+
+    def _require_managed_authority(self) -> None:
         check = getattr(self, "_managed_check", None)
         if check is not None:
             check()
+
+    def _require_live_attempt(self) -> None:
         with self._lock:
             if self._closed:
                 _fail("root_agent_start_attempt_closed")
@@ -5711,7 +5717,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self, adapter: _DBusSystemdJobConnection, mcs_pair: str, unit: str
     ) -> None:
         try:
-            self._require_active()
+            self._require_live_attempt()
             timeout = (self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
             job = _SystemdJobOperations(
                 adapter, mcs_pair, self._observer._owner, timeout=timeout
@@ -6183,6 +6189,10 @@ class _RootAgentStartAttempt(_NonTransferable):
                     self._job_adapter = adapter
                     if self._closed:
                         _fail("root_agent_start_attempt_closed")
+                # The selection owner holds the pinned Registry read through
+                # StartUnit. The dispatcher checks the live attempt again and
+                # PendingStart guards the actual submission under host authority.
+                self._require_managed_authority()
                 job = jobs.submit(self._run_job, adapter, mcs_pair, pending.unit_name)
                 with ExitStack() as stdio_leases:
                     envelope, post, pidfd = self._serve_claim(
