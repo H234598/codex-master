@@ -32758,24 +32758,39 @@ google_accounts:
                 events.append(("unlock", self.agent))
                 return False
 
-        mock_lock.side_effect = lambda agent: FakeLock(agent)
+        def lock_agent(agent: str, *, timeout_seconds: float | None = None):
+            self.assertIsNone(timeout_seconds)
+            return FakeLock(agent)
+
+        def start_under_lock(agent: str, *_args, **_kwargs):
+            self.assertEqual(events, [("lock", agent)])
+            events.append(("start", agent))
+            return {"agent": agent, "status": "started"}
+
+        mock_lock.side_effect = lock_agent
+        mock_start_agent.side_effect = start_under_lock
 
         with (
             attested_codex_model_reader_for_test("legacy-a"),
             patch("the_hive.server.ensure_agent_not_blocked_by_codex_usage"),
+            patch("the_hive.server.require_fleet_recovery_ready"),
+            patch(
+                "the_hive.server._resource_gate_composer_scope",
+                side_effect=contextlib.nullcontext,
+            ),
         ):
             result = call_tool(
                 "agent_start", {"agent": "a", "cwd": "/tmp/work", "prompt": "hi"}
             )
 
         self.assertEqual(result["results"][0]["agent"], "a1")
-        self.assertEqual(result["results"][0]["status"], "started")
+        self.assertEqual(result["results"][0].get("status"), "started", result)
         self.assertEqual(
             result["results"][0]["auth_gate"]["auth_state"], "present_regular"
         )
         self.assertEqual(
             events,
-            [("lock", "a1"), ("unlock", "a1")],
+            [("lock", "a1"), ("start", "a1"), ("unlock", "a1")],
         )
         mock_claim.assert_called_once_with("a1")
         mock_start_agent.assert_called_once_with(
@@ -39647,7 +39662,10 @@ google_accounts:
                 {"code": "session_metrics_unavailable", "title": "coverage unavailable"}
             ],
         }
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+        ):
             home = Path(tmpdir)
             runner = home / "codex"
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -41877,7 +41895,10 @@ class AppletStatusContractTest(unittest.TestCase):
         state = server_module.applet_action_state(
             offered, mock_usage.return_value, mock_admission.return_value
         )
-        token = server_module.issue_applet_action_token("start", "a1", state, b"k" * 32)
+        now = 1_800_000_000
+        token = server_module.issue_applet_action_token(
+            "start", "a1", state, b"k" * 32, now=now
+        )
         mock_observation.return_value = {
             **offered,
             "lease_state": "held",
@@ -41886,6 +41907,12 @@ class AppletStatusContractTest(unittest.TestCase):
 
         with (
             patch("the_hive.server.require_fleet_recovery_ready"),
+            patch(
+                "the_hive.server._resource_gate_composer_scope",
+                side_effect=contextlib.nullcontext,
+            ),
+            patch("the_hive.server.read_meta", return_value={}),
+            patch("the_hive.server.time.time", return_value=now),
             patch("the_hive.server._start_agent_with_lease_unlocked") as mock_start,
         ):
             with self.assertRaisesRegex(AgentError, "context token is stale"):
@@ -41953,9 +41980,19 @@ class AppletStatusContractTest(unittest.TestCase):
         state = server_module.applet_action_state(
             row, usage, admission, run_marker=None
         )
-        token = server_module.issue_applet_action_token("start", "a1", state, b"k" * 32)
+        now = 1_800_000_000
+        token = server_module.issue_applet_action_token(
+            "start", "a1", state, b"k" * 32, now=now
+        )
 
-        with patch("the_hive.server.require_fleet_recovery_ready"):
+        with (
+            patch("the_hive.server.require_fleet_recovery_ready"),
+            patch(
+                "the_hive.server._resource_gate_composer_scope",
+                side_effect=contextlib.nullcontext,
+            ),
+            patch("the_hive.server.time.time", return_value=now),
+        ):
             result = server_module.applet_action("start", "a1", token)
 
         self.assertEqual(
@@ -42013,15 +42050,33 @@ class AppletStatusContractTest(unittest.TestCase):
         )
         token = server_module.issue_applet_action_token("stop", "a1", state, b"k" * 32)
 
-        result = server_module.applet_action("stop", "a1", token)
+        for owner_held in (False, True):
+            mock_claim.reset_mock()
+            mock_stop.reset_mock()
+            with (
+                self.subTest(owner_held=owner_held),
+                patch(
+                    "the_hive.server._optional_agent_owner_prefix",
+                    return_value=contextlib.nullcontext(owner_held),
+                ) as owner_prefix,
+                patch("the_hive.server._end_tracked_worktree_use_for_agent") as end_use,
+            ):
+                result = server_module.applet_action("stop", "a1", token)
 
-        self.assertEqual(result["state"], "sleeping")
-        mock_claim.assert_called_once_with(
-            "a1", ttl_seconds=60, enforce_recovery_gate=False
-        )
-        mock_stop.assert_called_once_with("a1")
-        self.assertNotIn("lease", result)
-        self.assertNotIn("account", json.dumps(result, sort_keys=True))
+                self.assertEqual(result["state"], "sleeping")
+                owner_prefix.assert_called_once_with(tolerate_unavailable=True)
+                mock_claim.assert_called_once_with(
+                    "a1", ttl_seconds=60, enforce_recovery_gate=False
+                )
+                mock_stop.assert_called_once_with(
+                    "a1", preserve_lifecycle_references=not owner_held
+                )
+                if owner_held:
+                    end_use.assert_called_once_with("a1")
+                else:
+                    end_use.assert_not_called()
+                self.assertNotIn("lease", result)
+                self.assertNotIn("account", json.dumps(result, sort_keys=True))
 
     def test_applet_status_schema_v1_rejects_empty_agents(self) -> None:
         with self.assertRaisesRegex(AgentError, "1 to 6"):
@@ -42566,47 +42621,24 @@ class AppletStatusContractTest(unittest.TestCase):
         self.assertEqual(mock_process_summary.call_count, 1)
         self.assertEqual(len(mock_run_tmux.call_args_list), 2)
 
+    @patch("the_hive.server._private_tmux_socket_for_session", return_value=None)
     @patch("the_hive.server.tmux_alive", return_value=True)
     @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_leading_zeros(
-        self, mock_run_tmux, _mock_tmux_alive
+    def test_pane_pid_rejects_malformed_display_message_output(
+        self, mock_run_tmux, _mock_tmux_alive, _mock_tmux_socket
     ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(
-            ["tmux"], 0, "00123\n", ""
-        )
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
-
-    @patch("the_hive.server.tmux_alive", return_value=True)
-    @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_overlong_numeric_text(
-        self, mock_run_tmux, _mock_tmux_alive
-    ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(
-            ["tmux"], 0, f"{'2' * 5000}\n", ""
-        )
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
-
-    @patch("the_hive.server.tmux_alive", return_value=True)
-    @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_unicode_digits(
-        self, mock_run_tmux, _mock_tmux_alive
-    ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(
-            ["tmux"], 0, "１２３\n", ""
-        )
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
-
-    @patch("the_hive.server.tmux_alive", return_value=True)
-    @patch("the_hive.server.run_tmux")
-    def test_pane_pid_returns_none_for_zero(
-        self, mock_run_tmux, _mock_tmux_alive
-    ) -> None:
-        mock_run_tmux.return_value = subprocess.CompletedProcess(["tmux"], 0, "0\n", "")
-
-        self.assertIsNone(pane_pid(AGENTS["a1"]["session"]))
+        session = AGENTS["a1"]["session"]
+        for case, output in (
+            ("leading zeros", "00123"),
+            ("overlong", "2" * 5000),
+            ("Unicode digits", "１２３"),
+            ("zero", "0"),
+        ):
+            with self.subTest(case=case):
+                mock_run_tmux.return_value = subprocess.CompletedProcess(
+                    ["tmux"], 0, f"{output}\n", ""
+                )
+                self.assertIsNone(pane_pid(session))
 
     @patch(
         "the_hive.server.agent_lease_status",
@@ -55403,7 +55435,10 @@ def test_d244_send_agent_blocks_toctou_mismatched_runner_evidence_before_tmux_ef
 
 
 def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
-    with tempfile.TemporaryDirectory() as tmpdir:
+    with (
+        tempfile.TemporaryDirectory() as tmpdir,
+        _native_registry_lifecycle_owner(Path(tmpdir) / "owner"),
+    ):
         root = Path(tmpdir)
         runner = root / "codex"
         runner.write_text("#!/bin/sh\n", encoding="utf-8")
@@ -55423,6 +55458,12 @@ def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
         def red_evidence(**_kwargs: object) -> UsageEvidenceV2:
             assert events == ["log-prepared", "scope-prepared"]
             return _d204_model_invocability_evidence(projection_status="stale")
+
+        def prepare_scope(session: str, _runner: object, *, held_native: bool):
+            assert session == "a1-session"
+            assert not held_native
+            events.append("scope-prepared")
+            return object(), SimpleNamespace(socket_name="d204-socket")
 
         with contextlib.ExitStack() as patch_stack:
             patch_stack.enter_context(
@@ -55509,10 +55550,7 @@ def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
                 patch.object(
                     server_module,
                     "_g5_start_scope",
-                    side_effect=lambda *_args: (
-                        events.append("scope-prepared") or object(),
-                        SimpleNamespace(socket_name="d204-socket"),
-                    ),
+                    side_effect=prepare_scope,
                 )
             )
             patch_stack.enter_context(
@@ -55534,6 +55572,7 @@ def test_d204_final_recheck_blocks_tmux_sink_after_start_preparation() -> None:
             ) as raised:
                 server_module._start_agent_unlocked(
                     "a1",
+                    cwd=tmpdir,
                     lease=lease,
                     release_lease_on_failure=True,
                 )
