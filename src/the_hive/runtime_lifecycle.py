@@ -6624,6 +6624,18 @@ def _v2_recovery_input(
         raise _error("runtime_lifecycle_recovery_hold") from exc
     expected = {unit: dict(state) for unit, state in payload["manager_pre"].items()}
     service = expected[_NEW_SERVICE]
+    recorded_failure = (
+        service.get("ActiveState") == "failed" and service.get("Result") == "exit-code"
+    )
+    # Between install and activation the old probe can see the new runtime pin.
+    # A reset of that failed probe clears Result but can retain ExecMainStatus.
+    interrupted_probe = status == 64 and service == {
+        "LoadState": "loaded",
+        "UnitFileState": "static",
+        "ActiveState": "inactive",
+        "Result": "success",
+        "ExecMainStatus": "0",
+    }
     if (
         not canonical
         or not stat.S_ISDIR(info.st_mode)
@@ -6633,14 +6645,20 @@ def _v2_recovery_input(
         or type(status) is not int
         or not 1 <= status <= 255
         or service.get("LoadState") != "loaded"
-        or service.get("ActiveState") != "failed"
-        or service.get("Result") != "exit-code"
+        or not (recorded_failure or interrupted_probe)
     ):
         raise _error("runtime_lifecycle_recovery_hold")
     service["ExecMainStatus"] = str(status)
     owner = list(_source_tree_binding(Path(__file__).resolve().parents[2]))
     bound = _bind_systemd_states(_bind_cutover_inputs(home, source=source), systemctl)
-    if dict(bound.states) != expected:
+    observed = dict(bound.states)
+    if observed != expected and (
+        not interrupted_probe
+        or observed != {
+            **expected,
+            _NEW_SERVICE: {**service, "ActiveState": "failed", "Result": "exit-code"},
+        }
+    ):
         raise _error("runtime_lifecycle_recovery_hold")
     admitted = {
         "journal_id": payload["journal_id"],
@@ -6649,7 +6667,7 @@ def _v2_recovery_input(
         "original_source": [bound.source_commit, bound.source_tree_digest],
         "original_source_path": str(source),
         "executing_owner": owner,
-        "manager_states": expected,
+        "manager_states": observed,
     }
     return bound, hashlib.sha256(_d320_canonical_json(admitted)).hexdigest()
 
