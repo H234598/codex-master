@@ -122,12 +122,15 @@ test "$actual" = "$APPROVED_HOOK_INSTALLER_SHA256"
    > "$STAGE_DIR/root-state-before.json")
 ```
 
-Verify that this complete read-only result has the reviewed
-`APPROVED_ROOT_STATE_SHA256`. Before invoking the installer, retain the
+Compare the snapshot's `root_state_sha256` field with the independently
+reviewed `APPROVED_ROOT_STATE_SHA256`. The field hashes the canonical encoding
+of `root_state`: ASCII JSON with sorted keys, compact separators, and a
+trailing newline. Before invoking the installer, retain the complete,
 unchanged `root-state-before.json` in the protected, durable release evidence
-for this generation and verify it by reading the retained copy. Keep the
-document accessible to the Root operator for as long as a committed marker
-references its digest. The staging directory under `/run` is lost at reboot.
+for this generation. Read back the retained copy and compare its bytes with
+the verified staging file. Keep the document accessible to the Root operator
+for as long as a committed marker references its digest. The staging
+directory under `/run` is lost at reboot.
 The Root owner's `--rebind-committed-root-state` mode reads the complete
 `RootHookAbiStateSnapshotV1` document from standard input and validates it
 against the committed marker. A digest or a snapshot taken after installation
