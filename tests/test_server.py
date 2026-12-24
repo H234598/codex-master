@@ -42013,15 +42013,33 @@ class AppletStatusContractTest(unittest.TestCase):
         )
         token = server_module.issue_applet_action_token("stop", "a1", state, b"k" * 32)
 
-        result = server_module.applet_action("stop", "a1", token)
+        for owner_held in (False, True):
+            mock_claim.reset_mock()
+            mock_stop.reset_mock()
+            with (
+                self.subTest(owner_held=owner_held),
+                patch(
+                    "the_hive.server._optional_agent_owner_prefix",
+                    return_value=contextlib.nullcontext(owner_held),
+                ) as owner_prefix,
+                patch("the_hive.server._end_tracked_worktree_use_for_agent") as end_use,
+            ):
+                result = server_module.applet_action("stop", "a1", token)
 
-        self.assertEqual(result["state"], "sleeping")
-        mock_claim.assert_called_once_with(
-            "a1", ttl_seconds=60, enforce_recovery_gate=False
-        )
-        mock_stop.assert_called_once_with("a1")
-        self.assertNotIn("lease", result)
-        self.assertNotIn("account", json.dumps(result, sort_keys=True))
+                self.assertEqual(result["state"], "sleeping")
+                owner_prefix.assert_called_once_with(tolerate_unavailable=True)
+                mock_claim.assert_called_once_with(
+                    "a1", ttl_seconds=60, enforce_recovery_gate=False
+                )
+                mock_stop.assert_called_once_with(
+                    "a1", preserve_lifecycle_references=not owner_held
+                )
+                if owner_held:
+                    end_use.assert_called_once_with("a1")
+                else:
+                    end_use.assert_not_called()
+                self.assertNotIn("lease", result)
+                self.assertNotIn("account", json.dumps(result, sort_keys=True))
 
     def test_applet_status_schema_v1_rejects_empty_agents(self) -> None:
         with self.assertRaisesRegex(AgentError, "1 to 6"):
