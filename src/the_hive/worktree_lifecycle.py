@@ -3096,7 +3096,7 @@ class WorktreeLifecycleStore:
         if type(binding) is not WorktreeBinding:
             raise WorktreeLifecycleError("worktree_binding_invalid")
         _validate_live_binding(binding)
-        with self._owner_entry():
+        with self._owner_entry(read_only=claim is None):
             document = self._read_locked()
             tree = self._get_tree(
                 document, _binding_key(binding), binding, create=False
