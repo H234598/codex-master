@@ -1368,6 +1368,33 @@ def test_storage_accesses_share_the_registry_metadata_pin(worker_project_owner, 
         assert registry._metadata_pin.source_fd is not None
 
 
+def test_repeated_repository_locations_reuse_owned_descriptors(worker_project_owner):
+    registry = worker_project_owner.runtime.repositories
+    binding = registry.get("repo-one")
+    assert binding.common_git_identity is not None
+    with registry.storage_access(
+        binding.repo_id, common_git_identity=binding.common_git_identity.key,
+    ) as access:
+        location = access.location("repo")
+        descriptor = location.dir_fd
+        owned_count = len(access._directories)
+        for _ in range(3):
+            assert access.location("repo").dir_fd == descriptor
+        assert len(access._directories) == owned_count
+        assert location.canonical_path == binding.local_root
+
+        displaced = binding.local_root.with_name("moved-repo")
+        binding.local_root.rename(displaced)
+        try:
+            with pytest.raises(RepositoryError):
+                access.location("repo")
+        finally:
+            displaced.rename(binding.local_root)
+
+    with pytest.raises(RepositoryError, match="storage_access_closed"):
+        _ = location.dir_fd
+
+
 def _create_registered_temporary_producer(
     owner: OwnerFixture, lease: UseLease, *, run_id: str, now: int,
 ) -> Path:
