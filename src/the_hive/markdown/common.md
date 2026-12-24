@@ -586,10 +586,11 @@ Ist die CLI konkret nicht nutzbar oder nicht sicher installierbar, den
 tatsächlichen Fehler an die zuständige Leitung berichten und den vorhandenen
 PR-Pfad mit Qltychecks verwenden. Fehlende CLIprüfung ist kein grüner Check.
 
-Der gemeinsame lokale Qualitätsowner ist der geprüfte Runner
-`<UID-Home>/the_hive/scripts/the-hive-qlty-maintenance`, auf diesem Host also
-`python3 /home/teladi/the_hive/scripts/the-hive-qlty-maintenance`. Er verwendet
-das Betriebssystem-Benutzerhome für CLI und Zustand. Produktive Aufrufe dürfen
+Der gemeinsame lokale Qualitätsowner ist der geprüfte Runner aus
+`ExecStart` der installierten Benutzer-Unit `the-hive-qlty-maintenance.service`.
+Auf diesem Host liegt er unter
+`/home/teladi/.local/libexec/the-hive-qlty/the-hive-qlty-maintenance`.
+Er verwendet das Betriebssystem-Benutzerhome für CLI und Zustand. Produktive Aufrufe dürfen
 `--state-root` oder `--qlty` nicht auf Ersatzpfade umlenken, um gemeinsame
 Guards zu umgehen. Abweichende Pfade sind nur in privaten Tests zulässig.
 
@@ -617,8 +618,12 @@ Exits, geprüfte Dateien und Findings werden sourcegebunden übergeben.
 Versionsausgaben oder Null-Dateien-Ergebnisse gelten nicht als Fertigprüfung.
 
 Vor JEDEM Commit veranlasst die Königin einen frischen vollständigen
-`precommit --repo <Repositorypfad> --owner <Assignmentkennung>`-Lauf dieses
-Owners. Jeder erlaubte mutierende Commitpfad wird einzeln als
+`precommit --repo <Repositorypfad> --owner <Assignmentkennung>
+--evidence-directory <registriertes Artefaktverzeichnis des Laufs>`-Lauf dieses
+Owners. Das bereits angelegte Artefaktverzeichnis liegt im bestätigten
+Projektcontainer und ist dem Lauf privat zugeordnet. Es nimmt die
+Laufausgaben und Prüfbelege auf. Der gemeinsame Guard verwendet weiterhin
+seinen üblichen Zustandspfad. Jeder erlaubte mutierende Commitpfad wird einzeln als
 `--format-path <vaultunabhängiger relativer Repositorypfad>` angegeben.
 Diese Pfade müssen durch den tatsächlichen Auftrag freigegeben sein. Die
 Formatphase verwendet nur die aktiven Formatter aus der Schnittmenge des
