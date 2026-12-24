@@ -638,6 +638,9 @@ def _worker_thread_permissions(
         "permissions": NATIVE_WRITE_PERMISSION_PROFILE,
         "runtimeWorkspaceRoots": [workspace.path],
         "config": {
+            # Codex rebuilds the retained config for ChatGPT workspace routing.
+            # That rebuild does not carry the thread/start permission selector.
+            "default_permissions": NATIVE_WRITE_PERMISSION_BASE,
             "features.use_legacy_landlock": False,
             "permissions": {
                 NATIVE_WRITE_PERMISSION_PROFILE: {
