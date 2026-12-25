@@ -5091,6 +5091,8 @@ class _RootWorkerUsageProvider(_NonTransferable):
             source_id, order = request.runtime_teamlead_id, request.order
             origin, origin_pidfd = request.peer, request.pidfd
             if native_assignment:
+                from the_hive.worker_model_resolution import WorkerPoolUnavailable
+
                 configured_aliases = {
                     profile.profile_id: profile.metered_account_id for _, profile in self._profiles
                     if profile.usage_account_id is not None
@@ -5159,7 +5161,18 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 return result
 
             if native_assignment:
-                evidence, resume = resolve_current(approval.package)
+                try:
+                    evidence, resume = resolve_current(approval.package)
+                except WorkerPoolUnavailable as error:
+                    require_requester()
+                    if read_approval() != approval:
+                        _fail("root_worker_requester_unverified")
+                    # The same request might already have a durable start ticket.
+                    if coordinator.ledger.read(teamlead_assignment_request_id(order.request_id)) is not None:
+                        raise
+                    reason = str(error)
+                    _report_control2_failure(RootSystemBusError(reason))
+                    return {"status": "not_started", "reason": reason}
                 if read_approval() != approval:
                     _fail("root_worker_requester_unverified")
                 ticket, resolution = coordinator.ledger._insert_teamlead_assignment(

@@ -13,7 +13,9 @@ from the_hive.usage_snapshot import (
     AccountUsageEvidenceV2, CurrentQuotaV2, ModelInvocabilityProjectionV1, ModelInvocabilityV1,
     PoolAuthorityV2, UsageEvidenceV2,
 )
-from the_hive.worker_model_resolution import load_worker_selection_policy, resolve_worker_assignment
+from the_hive.worker_model_resolution import (
+    WorkerPoolUnavailable, load_worker_selection_policy, resolve_worker_assignment,
+)
 
 
 @pytest.mark.parametrize(("models", "complexity", "latest_min", "expected"), (
@@ -59,7 +61,7 @@ def test_worker_resolution_uses_the_central_policy_and_qualified_pool_tuples(mod
     args = (package, selection_policy, classes, model_catalog, snapshot, usage, profiles)
     kwargs = {"principal_id": "dw-" + "7" * 32, "now": now}
     if expected is None:
-        with pytest.raises(ValueError, match="worker_pool_selection_unavailable"):
+        with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
             resolve_worker_assignment(*args, **kwargs)
         return
     result = resolve_worker_assignment(*args, **kwargs)
@@ -68,5 +70,5 @@ def test_worker_resolution_uses_the_central_policy_and_qualified_pool_tuples(mod
     assert result.policy_digest == selection_policy.digest()
     validate_resolution_decision_offer(result.decision, result.offer)
     stale = replace(usage, model_invocability=replace(usage.model_invocability, status="stale"))
-    with pytest.raises(ValueError, match="worker_pool_selection_unavailable"):
+    with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
         resolve_worker_assignment(*args[:-2], stale, profiles, **kwargs)
