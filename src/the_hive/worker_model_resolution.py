@@ -19,6 +19,10 @@ from the_hive.worker_resolution_carrier import WorkerResolutionEvidenceV2
 from the_hive.worker_spawn_ledger import FenceEpoch, Generation
 
 
+class WorkerPoolUnavailable(ValueError):
+    """The current Worker pool cannot offer an assignment."""
+
+
 def load_worker_selection_policy(
     policy: WorkerSelectionPolicy,
 ) -> tuple[tuple[AgentClassPolicy, ...], tuple[ModelPolicy, ...]]:
@@ -35,7 +39,7 @@ def resolve_worker_assignment(
     profiles: tuple[tuple[str, ProfileBinding], ...], *, principal_id: str, now: datetime,
 ) -> WorkerResolutionEvidenceV2:
     if not usage.generation_id:
-        raise ValueError("worker_pool_generation_unavailable")
+        raise WorkerPoolUnavailable("worker_pool_generation_unavailable")
     available = frozenset(item.model_id for item in models if item.family in {"luna", "sol"})
     classes = tuple(
         item for item in classes if not item.allowed_model_ids or available.intersection(item.allowed_model_ids)
@@ -53,7 +57,7 @@ def resolve_worker_assignment(
         if accounts:
             eligible[option] = accounts
     if not eligible:
-        raise ValueError("worker_pool_selection_unavailable")
+        raise WorkerPoolUnavailable("worker_pool_selection_unavailable")
 
     scope = "write" if package.write_paths else "read"
     complexity = package.resource_profile.get("complexity", "unknown")

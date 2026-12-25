@@ -3018,6 +3018,67 @@ def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch
         sessions.close()
 
 
+@pytest.mark.parametrize("existing_ticket", (False, True))
+def test_native_worker_order_requires_a_fresh_claim_to_report_not_started(monkeypatch, capsys, existing_ticket):
+    from the_hive.worker_model_resolution import WorkerPoolUnavailable
+
+    root = system_bus
+    provider = object.__new__(root._RootWorkerUsageProvider)
+    provider._principal_id = "dw-" + "7" * 32
+    provider._profiles = ()
+    order = root.TeamleadWorkerOrder("1" * 32, "codex-master", "workpackage-one", 7)
+    principal = "tl-" + "7" * 32
+    origin = root.GatewaySocketPeer(18, 65534, 65534, 1, 3)
+    package = object()
+    approval = SimpleNamespace(
+        worker_id=provider._principal_id, profile_usage_accounts=(), teamlead=object(), package=package,
+    )
+    requester_checks = []
+
+    def require_origin(source, peer, pidfd):
+        assert (source, peer, pidfd) == (principal, origin, 12)
+        requester_checks.append(source)
+
+    def read_assignment(request, *, deadline_ns):
+        assert request is accepted and deadline_ns == 500
+        return approval
+
+    provider._sessions = SimpleNamespace(
+        require_teamlead_origin=require_origin, read_worker_assignment=read_assignment,
+    )
+    accepted = root._AcceptedWorkerOrder(order, principal, origin, 12, provider._sessions)
+
+    def read_ticket(request_id):
+        assert request_id == root.teamlead_assignment_request_id(order.request_id)
+        return object() if existing_ticket else None
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("No assignment, capacity request or launch is allowed without a pool offer")
+
+    ledger = SimpleNamespace(read=read_ticket, _insert_teamlead_assignment=unexpected)
+    monkeypatch.setattr(provider, "coordinator", lambda *_args, **_kwargs: SimpleNamespace(ledger=ledger))
+    monkeypatch.setattr(provider, "_require_worker_teamlead_enabled", lambda source: None)
+
+    def resolve(seen_package):
+        assert seen_package is package
+        raise WorkerPoolUnavailable("worker_pool_selection_unavailable")
+
+    args = dict(
+        accepted_order=accepted, deadline_ns=500, resolve=resolve, delegable_classes=frozenset({"arbeitsbiene"}),
+        issue_capacity=unexpected, projection=object(), home=object(), prepare=unexpected, launch=unexpected,
+    )
+    if existing_ticket:
+        with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
+            provider.start_worker(**args)
+        assert capsys.readouterr().err == ""
+    else:
+        assert provider.start_worker(**args) == {
+            "status": "not_started", "reason": "worker_pool_selection_unavailable",
+        }
+        assert capsys.readouterr().err == "HIVE_CONTROL2_FAILURE worker_pool_selection_unavailable\n"
+    assert requester_checks == [principal, principal]
+
+
 def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
