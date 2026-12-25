@@ -32,6 +32,7 @@ WORKER_HOME_CLEANUP_FRAME = b"D"
 TEAMLEAD_RUNNER_PREPARE_FRAME = b"L"
 WORKER_AUTHORIZATION_FRAME = b"A"
 WORKER_PLAN_PROJECT_FRAME = b"W"
+WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE = b"worktree_disk_reserve_unavailable"
 WORKER_BIND_PROJECT_FRAME = b"B"
 WORKER_RETURN_PROJECT_FRAME = b"T"
 WORKER_CAPACITY_FRAME = b"K"
@@ -57,6 +58,11 @@ _PEERSEC_LIMIT = 255
 
 class WorkerProjectHandoffError(ValueError):
     """The privileged owner could not verify the project handoff."""
+
+
+class WorkerProjectDiskReserveUnavailable(WorkerProjectHandoffError):
+    """The project owner refused to create the requested worktree."""
+
 
 
 def worker_project_socket_policy_loaded() -> bool:
