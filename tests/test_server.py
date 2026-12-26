@@ -36960,7 +36960,8 @@ google_accounts:
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             runner = Path(tmpdir) / "codex"
-            write_managed_codex_launcher_for_test(runner, Path(tmpdir))
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
 
             def fake_run_tmux(args, **_kwargs):
                 command = args[2] if args[:1] == ["-L"] else args[0]
@@ -36977,6 +36978,7 @@ google_accounts:
 
             mock_run_tmux.side_effect = fake_run_tmux
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
@@ -36998,7 +37000,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
+                    side_effect=lambda session, *_target, **_options: fake_g5_start_scope_for_test(
                         session
                     ),
                 ),
@@ -37033,7 +37035,8 @@ google_accounts:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             runner = root / "codex"
-            write_managed_codex_launcher_for_test(runner, root)
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
             summaries = [
                 {
                     "process_count": 0,
@@ -37053,6 +37056,7 @@ google_accounts:
                 return subprocess.CompletedProcess(["tmux", *args], code, "", "")
 
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
@@ -37085,7 +37089,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
+                    side_effect=lambda session, *_target, **_options: fake_g5_start_scope_for_test(
                         session
                     ),
                 ),
@@ -37111,13 +37115,15 @@ google_accounts:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             runner = root / "codex"
-            write_managed_codex_launcher_for_test(runner, root)
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
 
             def fake_run_tmux(args, **_kwargs):
                 return subprocess.CompletedProcess(["tmux", *args], 0, "", "")
 
             mock_run_tmux.side_effect = fake_run_tmux
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
@@ -37139,7 +37145,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
+                    side_effect=lambda session, *_target, **_options: fake_g5_start_scope_for_test(
                         session
                     ),
                 ),
@@ -37514,13 +37520,15 @@ google_accounts:
             tmp_path = Path(tmpdir)
             runner = tmp_path / "codex"
             raw_dir = tmp_path / "raw"
-            write_managed_codex_launcher_for_test(runner, tmp_path)
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
             raw_dir.mkdir()
             mock_run_tmux.return_value = subprocess.CompletedProcess(
                 ["tmux"], 0, "", ""
             )
 
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
@@ -37536,7 +37544,6 @@ google_accounts:
                 ),
                 patch("the_hive.server.RAW_DIR", raw_dir),
                 patch("the_hive.server.META_DIR", tmp_path / "meta"),
-                patch("the_hive.server.now_id", return_value="fixed"),
                 patch(
                     "the_hive.server.agent_home_process_summary",
                     return_value={
@@ -37554,7 +37561,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
+                    side_effect=lambda session, *_target, **_options: fake_g5_start_scope_for_test(
                         session
                     ),
                 ),
@@ -37563,28 +37570,32 @@ google_accounts:
             ):
                 result = start_agent("a", cwd=tmpdir)
 
-            raw_log_path = str(raw_dir / "fixed-a.log")
+            raw_log_path = mock_write_meta.call_args.args[1]["raw_log"]
+            recorded_log = Path(raw_log_path)
+            self.assertEqual(recorded_log.parent, raw_dir)
+            self.assertTrue(recorded_log.is_file())
 
         self.assertEqual(result["raw_log"], "not_returned")
         self.assertNotIn(raw_log_path, json.dumps(result, sort_keys=True))
-        self.assertEqual(mock_write_meta.call_args.args[1]["raw_log"], raw_log_path)
         mock_prune.assert_called_once_with()
 
     @patch("the_hive.server.ensure_state")
     @patch("the_hive.server.write_meta")
     @patch("the_hive.server.tmux_alive", return_value=False)
     @patch("the_hive.server.run_tmux")
-    def test_start_agent_removes_raw_log_when_new_session_fails(
+    def test_start_agent_removes_raw_log_when_send_keys_fails(
         self, mock_run_tmux, _mock_alive, _mock_write_meta, _mock_ensure_state
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             runner = Path(tmpdir) / "codex"
-            write_managed_codex_launcher_for_test(runner, Path(tmpdir))
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
             mock_run_tmux.return_value = subprocess.CompletedProcess(
-                ["tmux", "new-session"], 1, "", "start failed"
+                ["tmux", "send-keys"], 1, "", "start failed"
             )
 
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
@@ -37622,7 +37633,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
+                    side_effect=lambda session, *_target, **_options: fake_g5_start_scope_for_test(
                         session
                     ),
                 ),
@@ -37835,17 +37846,19 @@ google_accounts:
     @patch("the_hive.server.write_meta")
     @patch("the_hive.server.tmux_alive", return_value=False)
     @patch("the_hive.server.run_tmux")
-    def test_start_agent_does_not_kill_session_when_new_session_fails(
+    def test_start_agent_only_cleans_private_scope_when_send_keys_fails(
         self, mock_run_tmux, _mock_alive, _mock_write_meta, _mock_ensure_state
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             runner = Path(tmpdir) / "codex"
-            write_managed_codex_launcher_for_test(runner, Path(tmpdir))
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
             mock_run_tmux.return_value = subprocess.CompletedProcess(
-                ["tmux", "new-session"], 1, "", "duplicate session"
+                ["tmux", "send-keys"], 1, "", "duplicate session"
             )
 
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
@@ -37878,7 +37891,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
+                    side_effect=lambda session, *_target, **_options: fake_g5_start_scope_for_test(
                         session
                     ),
                 ),
@@ -37977,13 +37990,17 @@ google_accounts:
             runner = Path(tmpdir) / "codex"
             raw_dir = Path(tmpdir) / "raw"
             target = Path(tmpdir) / "target.log"
-            link = raw_dir / "fixed-a.log"
-            write_managed_codex_launcher_for_test(runner, Path(tmpdir))
+            run_token = server_module.uuid.UUID(int=42)
+            link = raw_dir / f"run-{run_token.hex}.log"
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
             raw_dir.mkdir()
             target.write_text("external\n", encoding="utf-8")
             link.symlink_to(target)
 
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
+                attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
                     {
@@ -38009,7 +38026,7 @@ google_accounts:
                         "raw_output": "not_returned",
                     },
                 ),
-                patch("the_hive.server.now_id", return_value="fixed"),
+                patch("the_hive.server.uuid.uuid4", return_value=run_token),
                 patch(
                     "the_hive.server.require_spawn_capacity",
                     return_value=ADMITTED_SPAWN_DECISION,
