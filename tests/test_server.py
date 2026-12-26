@@ -551,6 +551,41 @@ def synthetic_legacy_start_inputs_for_test(root: Path):
         yield
 
 
+@contextlib.contextmanager
+def synthetic_managed_start_authority_for_test(root: Path, payload_path: Path):
+    lease = {"lease_id": "fixture-lease"}
+    admission = SimpleNamespace(
+        resource=SimpleNamespace(agent_id="a", model_id=DEFAULT_AGENT_MODEL),
+        repo_id="fixture-repo",
+        lease_context=SimpleNamespace(
+            expected_state="claimed", lease_id=lease["lease_id"]
+        ),
+    )
+    root_stat = root.stat()
+    runtime = Mock(spec=server_module.ResourceGateRuntime)
+    runtime.native_start_binding.return_value = server_module.WorktreeBinding(
+        "fixture-common-git",
+        root,
+        root / "common.git",
+        root_stat.st_dev,
+        root_stat.st_ino,
+        1,
+    )
+    registrar = SimpleNamespace(codex_payload=SimpleNamespace(path=payload_path))
+    owner = SimpleNamespace(registrar=registrar)
+    with (
+        synthetic_legacy_start_inputs_for_test(root),
+        patch(
+            "the_hive.admission_runtime.current_native_execution",
+            return_value=(owner, admission),
+        ),
+        patch("the_hive.native_owner_dispatch.current_native_owner", return_value=owner),
+        patch.object(server_module, "_RESOURCE_GATE_RUNTIME", Mock(get=lambda: runtime)),
+        patch.object(server_module, "_require_agent_lease_binding"),
+    ):
+        yield lease
+
+
 def write_codex_no_daemon_config_for_test(home: Path) -> None:
     config = home / "config.toml"
     if not config.exists():
@@ -24533,7 +24568,12 @@ google_accounts:
             "external_processes_truncated": False,
             "raw_output": "not_returned",
         }
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            synthetic_managed_start_authority_for_test(
+                Path(tmpdir), Path(tmpdir) / "protected-codex"
+            ) as lease,
+        ):
             root = Path(tmpdir)
             write_codex_no_daemon_config_for_test(root)
             runner = root / "codex"
@@ -24562,12 +24602,12 @@ google_accounts:
             writable.chmod(0o722)
             raw_dir.mkdir()
             cases = (
-                ("managed_codex_runner_invalid", script, None),
-                ("managed_codex_runner_invalid", bad_magic, None),
+                ("managed_codex_replacement_unqualified", script, None),
+                ("managed_codex_replacement_unqualified", bad_magic, None),
                 ("managed_codex_runner_metadata_invalid", link, None),
                 ("managed_codex_runner_invalid", hardlink, None),
                 ("managed_codex_runner_invalid", writable, None),
-                ("managed_codex_runner_changed", native, "swap"),
+                ("managed_codex_replacement_unqualified", native, "swap"),
             )
             for code, target, mutation in cases:
                 with self.subTest(code=code, mutation=mutation):
@@ -24625,11 +24665,7 @@ google_accounts:
                             "the_hive.server.require_spawn_capacity",
                             return_value=ADMITTED_SPAWN_DECISION,
                         ),
-                        patch(
-                            "the_hive.server._g5_start_scope",
-                            side_effect=lambda session,
-                            *_target: fake_g5_start_scope_for_test(session),
-                        ),
+                        patch("the_hive.server._g5_start_scope") as start_scope,
                         patch("the_hive.server._start_g5_warmup"),
                         patch("the_hive.server.prune_raw_logs"),
                         patch(
@@ -24637,12 +24673,16 @@ google_accounts:
                             return_value=subprocess.CompletedProcess(
                                 ["tmux"], 0, "", ""
                             ),
-                        ),
+                        ) as run_tmux,
                         patch("the_hive.server.write_meta"),
                         open_patch,
                     ):
                         with self.assertRaisesRegex(AgentError, f"^{code}$"):
-                            start_agent("a", cwd=tmpdir)
+                            server_module._start_agent_unlocked("a", cwd=tmpdir, lease=lease)
+                    start_scope.assert_not_called()
+                    run_tmux.assert_not_called()
+                    if mutation == "swap":
+                        self.assertTrue(swapped)
                     server_module.close_runner_execution_fd("a")
 
     def test_start_agent_rejects_wrapper_swap_after_open(self) -> None:
@@ -33485,7 +33525,9 @@ google_accounts:
             admission = SimpleNamespace(
                 resource=SimpleNamespace(agent_id=descriptor.agent_id, model_id=server_module.DEFAULT_AGENT_MODEL),
                 repo_id="fixture-repo",
-                lease_context=SimpleNamespace(expected_state="claimed", lease_id=lease["lease_id"]),
+                lease_context=SimpleNamespace(
+            expected_state="claimed", lease_id=lease["lease_id"]
+        ),
             )
             resources = Mock(spec=server_module.ResourceGateRuntime)
             with (
@@ -36680,6 +36722,7 @@ google_accounts:
                 }
 
             with (
+                synthetic_managed_start_authority_for_test(root, root / "protected-codex") as lease,
                 patch.dict(
                     "the_hive.server.AGENTS",
                     {
@@ -36702,21 +36745,17 @@ google_accounts:
                     "the_hive.server.require_spawn_capacity",
                     return_value=ADMITTED_SPAWN_DECISION,
                 ),
-                patch(
-                    "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
-                        session
-                    ),
-                ),
+                patch("the_hive.server._g5_start_scope") as start_scope,
                 patch("the_hive.server._start_g5_warmup"),
                 patch("the_hive.server.prune_raw_logs"),
                 patch("the_hive.server.write_meta"),
             ):
                 with self.assertRaisesRegex(AgentError, "managed_codex_runner_changed"):
-                    start_agent("a", cwd=tmpdir)
+                    server_module._start_agent_unlocked("a", cwd=tmpdir, lease=lease)
 
             self.assertTrue(original.exists())
             self.assertTrue(runner.exists())
+            start_scope.assert_not_called()
             mock_run_tmux.assert_not_called()
 
     @patch("the_hive.server.ensure_state")
