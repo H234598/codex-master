@@ -3098,24 +3098,34 @@ class WorktreeLifecycleStore:
         _validate_live_binding(binding)
         with self._owner_entry(read_only=claim is None):
             document = self._read_locked()
-            tree = self._get_tree(
-                document, _binding_key(binding), binding, create=False
-            )
-            if tree is None or tree.get("origin") is None:
+            rows = self._temporary_producer_rows(document, binding, claim=claim)
+        return tuple(self._verified_temporary_producers(rows))
+
+    def _temporary_producer_rows(
+        self,
+        document: dict[str, object],
+        binding: WorktreeBinding,
+        *,
+        claim: MaintenanceClaim | None = None,
+    ) -> tuple[Mapping[str, object], ...]:
+        tree = self._get_tree(document, _binding_key(binding), binding, create=False)
+        if tree is None or tree.get("origin") is None or tree["active_uses"]:
+            return ()
+        if claim is None:
+            if tree.get("maintenance_claim") is not None:
                 return ()
-            if tree["active_uses"]:
-                return ()
-            if claim is None:
-                if tree.get("maintenance_claim") is not None:
-                    return ()
-            elif (
-                type(claim) is not MaintenanceClaim
-                or claim.candidate != binding
-                or tree.get("maintenance_claim") != _claim_payload(claim)
-            ):
-                raise WorktreeLifecycleError("maintenance_claim_mismatch")
-            rows = [dict(row) for row in tree["temporary_producers"]]
-        result = []
+        elif (
+            type(claim) is not MaintenanceClaim
+            or claim.candidate != binding
+            or tree.get("maintenance_claim") != _claim_payload(claim)
+        ):
+            raise WorktreeLifecycleError("maintenance_claim_mismatch")
+        return tuple(dict(row) for row in tree["temporary_producers"])
+
+    @staticmethod
+    def _verified_temporary_producers(
+        rows: tuple[Mapping[str, object], ...],
+    ) -> Iterator[Mapping[str, object]]:
         for row in rows:
             path_text = row.get("path")
             if not isinstance(path_text, str) or row["ended_at"] is None:
@@ -3135,8 +3145,7 @@ class WorktreeLifecycleStore:
                     continue
             except OSError:
                 continue
-            result.append(row)
-        return tuple(result)
+            yield row
 
     def abort_temporary_producer_before_spawn(
         self, lease: UseLease, producer_path: Path, *, now: int
@@ -3312,6 +3321,19 @@ class WorktreeLifecycleStore:
         if binding is None:
             return None
         return binding, self._use_status_from_document(document, binding)
+
+    def source_maintenance_status(
+        self, source: Path
+    ) -> tuple[
+        WorktreeBinding, WorktreeUseStatus, Iterator[Mapping[str, object]]
+    ] | None:
+        """Observe use and producer records from the same read-only revision."""
+        binding, document = self._read_source_binding(source)
+        if binding is None:
+            return None
+        use = self._use_status_from_document(document, binding)
+        rows = self._temporary_producer_rows(document, binding)
+        return binding, use, self._verified_temporary_producers(rows)
 
     def _read_source_binding(
         self, source: Path
