@@ -4,6 +4,63 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_project_plan_child_reports_only_classified_failures(self):
+        from io import BytesIO
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import native_worker_project_owner as owner
+
+        output = BytesIO()
+        with patch.object(owner.sys, "stdout", SimpleNamespace(buffer=output)):
+            with patch.object(
+                owner, "_serve_project_plan_child",
+                side_effect=owner.WorkerProjectHandoffError("worker_project_scope_changed"),
+            ):
+                self.assertEqual(owner.serve_project_plan_child(), owner.WORKER_PROJECT_PLAN_FAILED_EXIT)
+            self.assertEqual(output.getvalue(), b"worker_project_scope_changed")
+            with patch.object(
+                owner, "_serve_project_plan_child",
+                side_effect=owner.WorkerProjectHandoffError("private input"),
+            ), self.assertRaises(owner.WorkerProjectHandoffError):
+                owner.serve_project_plan_child()
+            self.assertEqual(output.getvalue(), b"worker_project_scope_changed")
+
+    def test_worker_project_parent_distinguishes_plan_errors_from_protocol_failures(self):
+        from subprocess import CompletedProcess, TimeoutExpired
+        from time import monotonic_ns
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import native_worker_project_owner as owner
+
+        body = b"worker_project_scope_changed"
+        for result, expected in (
+            (CompletedProcess([], owner.WORKER_PROJECT_PLAN_FAILED_EXIT, body), body.decode()),
+            (CompletedProcess([], owner.WORKER_PROJECT_PLAN_FAILED_EXIT, b"private input"),
+             "worker_project_reservation_unverified"),
+            (CompletedProcess([], 0, body), "worker_project_reservation_unverified"),
+            (TimeoutExpired([], 1), "worker_project_owner_deadline"),
+        ):
+            with (
+                self.subTest(expected=expected, result=result),
+                patch.object(owner.os, "geteuid", return_value=0),
+                patch.object(owner, "sys", SimpleNamespace(executable="python3", flags=SimpleNamespace(isolated=1))),
+                patch.object(owner.WorkerProjectReservationQuery, "decode", return_value=SimpleNamespace(assignment=None)),
+                patch.object(owner, "_vault_observer_process_options", return_value={}),
+                patch.object(
+                    owner, "run_worker_host_mount_operation",
+                    side_effect=(result if isinstance(result, Exception) else None),
+                    return_value=result,
+                ),
+                self.assertRaisesRegex(owner.WorkerProjectHandoffError, f"^{expected}$"),
+            ):
+                owner.plan_operator_worker_project(
+                    b"request", 100, 4, monotonic_ns() + 10**9,
+                    image=Path("/image"), uid=1000, gid=1000, home="/home/operator",
+                    user="operator", projection=(1000, 1, "c1,c2"),
+                )
+
     def test_worker_project_runtime_respects_inherited_descriptor_limits(self):
         import resource
         from unittest.mock import patch

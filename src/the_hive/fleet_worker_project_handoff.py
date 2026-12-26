@@ -33,6 +33,7 @@ TEAMLEAD_RUNNER_PREPARE_FRAME = b"L"
 WORKER_AUTHORIZATION_FRAME = b"A"
 WORKER_PLAN_PROJECT_FRAME = b"W"
 WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE = b"worktree_disk_reserve_unavailable"
+WORKER_PROJECT_PLAN_FAILED_EXIT = 78
 WORKER_BIND_PROJECT_FRAME = b"B"
 WORKER_RETURN_PROJECT_FRAME = b"T"
 WORKER_CAPACITY_FRAME = b"K"
@@ -58,6 +59,35 @@ _PEERSEC_LIMIT = 255
 
 class WorkerProjectHandoffError(ValueError):
     """The privileged owner could not verify the project handoff."""
+
+
+WORKER_PROJECT_DIAGNOSTIC_CODES = frozenset({
+    "native_worker_project_lease_unverified",
+    "worker_assignment_changed",
+    "worker_assignment_owner_deadline",
+    "worker_assignment_owner_unverified",
+    "worker_authorization_invalid",
+    "worker_project_handoff_invalid",
+    "worker_project_origin_unverified",
+    "worker_project_owner_deadline",
+    "worker_project_owner_unverified",
+    "worker_project_permission_receipt_changed",
+    "worker_project_plan_io_failure",
+    "worker_project_receipt_location_unverified",
+    "worker_project_receipt_scope_unverified",
+    "worker_project_receipt_unverified",
+    "worker_project_reservation_unverified",
+    "worker_project_runtime_unverified",
+    "worker_project_scope_changed",
+})
+
+
+def worker_project_diagnostic_code(error: Exception) -> str | None:
+    if len(error.args) == 1:
+        detail = error.args[0]
+        if type(detail) is str and detail in WORKER_PROJECT_DIAGNOSTIC_CODES:
+            return detail
+    return None
 
 
 class WorkerProjectDiskReserveUnavailable(WorkerProjectHandoffError):

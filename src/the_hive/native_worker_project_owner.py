@@ -34,8 +34,9 @@ from the_hive.fleet_worker_assignment_handoff import (
 )
 from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_READY, WORKER_CAPACITY_UNAVAILABLE, WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE,
+    WORKER_PROJECT_DIAGNOSTIC_CODES, WORKER_PROJECT_PLAN_FAILED_EXIT,
     WorkerProjectHandoff, WorkerProjectHandoffError, WorkerRuntimeUse, _read_worker_project_permissions,
-    lease_project_peer_fd, send_worker_permission_bytes,
+    lease_project_peer_fd, send_worker_permission_bytes, worker_project_diagnostic_code,
 )
 from the_hive.native_owner_witness import (
     WORKER_PUBLICATION_BYTES, WORKER_PUBLICATION_REPLY_BYTES, WORKER_PUBLICATION_SECONDS,
@@ -669,6 +670,25 @@ def _worker_project_runtime() -> "HiveRuntime":
 
 
 def serve_project_plan_child() -> int:
+    from the_hive.fleet_worker_project_permissions import WorkerProjectPermissionError
+    from the_hive.server import AgentError
+    from the_hive.worktree_lifecycle import WorktreeLifecycleError
+
+    try:
+        return _serve_project_plan_child()
+    except (AgentError, WorkerProjectHandoffError, WorkerProjectPermissionError,
+            WorktreeLifecycleError, OSError) as error:
+        code = (
+            "worker_project_plan_io_failure" if isinstance(error, OSError)
+            else worker_project_diagnostic_code(error)
+        )
+        if code is None:
+            raise
+        sys.stdout.buffer.write(code.encode("ascii"))
+        return WORKER_PROJECT_PLAN_FAILED_EXIT
+
+
+def _serve_project_plan_child() -> int:
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
     from the_hive.server import AgentError, STATE_ROOT
 
@@ -728,16 +748,23 @@ def plan_operator_worker_project(
     if remaining <= 0:
         raise WorkerProjectHandoffError("worker_project_owner_deadline")
     native, operator = socket.socketpair(type=socket.SOCK_SEQPACKET)
-    with native, operator:
-        child = run_worker_host_mount_operation(partial(
-            subprocess.run,
-            [sys.executable, "-I", "-B", "-c", _PROJECT_PLAN_CHILD, str(image / "src"),
-             str(operator.fileno()), str(broker_pid), str(broker_pidfd), *(str(value) for value in projection)],
-            pass_fds=(operator.fileno(), broker_pidfd),
-            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=remaining / 1e9, check=False,
-            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
-        ))
+    try:
+        with native, operator:
+            child = run_worker_host_mount_operation(partial(
+                subprocess.run,
+                [sys.executable, "-I", "-B", "-c", _PROJECT_PLAN_CHILD, str(image / "src"),
+                 str(operator.fileno()), str(broker_pid), str(broker_pidfd), *(str(value) for value in projection)],
+                pass_fds=(operator.fileno(), broker_pidfd),
+                input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=remaining / 1e9, check=False,
+                **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
+            ))
+    except subprocess.TimeoutExpired as error:
+        raise WorkerProjectHandoffError("worker_project_owner_deadline") from error
+    if child.returncode == WORKER_PROJECT_PLAN_FAILED_EXIT and len(child.stdout) <= 96:
+        code = child.stdout.decode("ascii", errors="replace")
+        if code in WORKER_PROJECT_DIAGNOSTIC_CODES:
+            raise WorkerProjectHandoffError(code)
     if projection[2] and child.returncode == 0 and child.stdout == WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE:
         _live_identity(broker_pidfd, broker_pid)
         return child.stdout

@@ -309,6 +309,7 @@ from the_hive.fleet_worker_project_handoff import (
     receive_worker_authorization,
     send_worker_owner_request,
     send_worker_project_handoff,
+    worker_project_diagnostic_code,
 )
 from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
@@ -5516,31 +5517,20 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
     print(f"HIVE_V1_NATIVE_COMPLETION {line}", flush=True)
 
 
-_WORKER_PROJECT_DIAGNOSTIC_CODES = frozenset({
-    "native_worker_project_lease_unverified",
-    "worker_assignment_owner_deadline",
-    "worker_assignment_owner_unverified",
-    "worker_authorization_invalid",
-    "worker_project_handoff_invalid",
-    "worker_project_owner_deadline",
-    "worker_project_owner_unverified",
-    "worker_project_permission_receipt_changed",
-    "worker_project_reservation_unverified",
-    "worker_project_runtime_unverified",
-    "worker_project_scope_changed",
-})
-
-
 def _report_control2_failure(error: Exception, *, include_location: bool = False) -> None:
+    if type(error) is DynamicWorkerCoordinatorDenied:
+        cause = error.__cause__
+        if type(cause) is RootSystemBusError or (
+            type(cause) is WorkerProjectHandoffError and worker_project_diagnostic_code(cause) is not None
+        ):
+            error = cause
     code = type(error).__name__
     if type(error) is RootSystemBusError:
         code = error.code
     elif type(error) is NativeCodexReadbackError and error.stage is not None:
         code = error.stage
-    elif type(error) is WorkerProjectHandoffError and len(error.args) == 1:
-        detail = error.args[0]
-        if type(detail) is str and detail in _WORKER_PROJECT_DIAGNOSTIC_CODES:
-            code = detail
+    elif type(error) is WorkerProjectHandoffError:
+        code = worker_project_diagnostic_code(error) or code
     if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
         location = None
         if include_location:

@@ -181,6 +181,22 @@ def test_worker_start_diagnostic_reports_source_location_without_exception_text(
     ]
 
 
+def test_worker_start_diagnostic_preserves_safe_prestart_cause(capsys):
+    for cause in (
+        system_bus.WorkerProjectHandoffError("worker_project_scope_changed"),
+        system_bus.WorkerProjectHandoffError("private_token"),
+        system_bus.RootSystemBusError("root_worker_project_plan_unverified"),
+    ):
+        with pytest.raises(system_bus.DynamicWorkerCoordinatorDenied) as raised:
+            raise system_bus.DynamicWorkerCoordinatorDenied("private input") from cause
+        system_bus._report_control2_failure(raised.value)
+    assert capsys.readouterr().err.splitlines() == [
+        "HIVE_CONTROL2_FAILURE worker_project_scope_changed",
+        "HIVE_CONTROL2_FAILURE DynamicWorkerCoordinatorDenied",
+        "HIVE_CONTROL2_FAILURE root_worker_project_plan_unverified",
+    ]
+
+
 @pytest.mark.parametrize("worker_project", [None, object()], ids=["teamlead", "worker"])
 def test_managed_worker_start_reports_primary_failure(capsys, worker_project):
     def fail_start():
