@@ -1906,8 +1906,16 @@ def test_g5_temporary_producer_requires_verified_end_and_expires_after_seven_day
         end_evidence = RuntimeEndEvidence.observe(lease, now=now - 8 * 86400 + 2)
         lifecycle.end_use(lease, end_evidence, now=now - 8 * 86400 + 3)
 
-    with patch.object(lifecycle, "snapshot", side_effect=AssertionError("unnecessary global snapshot")):
+    with (
+        patch.object(
+            lifecycle,
+            "snapshot",
+            side_effect=AssertionError("unnecessary global snapshot"),
+        ),
+        patch.object(lifecycle, "_read_locked", wraps=lifecycle._read_locked) as read,
+    ):
         candidates = scan_candidates((policy,), lifecycle, now=now)
+    assert read.call_count == 1
     temp_candidates = [
         candidate for candidate in candidates if candidate.source == producer_path
     ]
@@ -3613,7 +3621,6 @@ def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrati
     lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path, read_only=True))
     monkeypatch.setattr(lifecycle, "_owner_entry", lambda *, read_only: nullcontext())
     monkeypatch.setattr(lifecycle, "_read_locked", lambda: document)
-    monkeypatch.setattr(lifecycle, "temporary_producers", lambda binding: ())
     source_origins = lifecycle.source_origin_snapshot()
 
     previous.rename(move_target)
@@ -3652,13 +3659,13 @@ def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrati
         },
     )
     fresh_lookups = []
-    lookup = lifecycle.source_use_status
+    lookup = lifecycle.source_maintenance_status
 
     def fresh_observation(path):
         fresh_lookups.append(path)
         return lookup(path)
 
-    monkeypatch.setattr(lifecycle, "source_use_status", fresh_observation)
+    monkeypatch.setattr(lifecycle, "source_maintenance_status", fresh_observation)
     policies = tuple(
         ProjectPolicy(source, (tmp_path,), tmp_path / "archive")
         for source in (move_target, previous, alias, new_source)

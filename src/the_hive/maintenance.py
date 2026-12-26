@@ -2287,6 +2287,7 @@ def scan_candidates(
         reasons = []
         binding = None
         use = None
+        temporary_producers = None
         ended_at = None
         allocated = None
         identity = None
@@ -2323,9 +2324,9 @@ def scan_candidates(
                 and source_origins.excludes(canonical, info)
             ):
                 if isinstance(lifecycle, WorktreeLifecycleStore):
-                    observed = lifecycle.source_use_status(canonical)
+                    observed = lifecycle.source_maintenance_status(canonical)
                     if observed is not None:
-                        binding, use = observed
+                        binding, use, temporary_producers = observed
                 else:
                     binding = lifecycle.binding_for_source(canonical)
             if binding is None or binding.canonical_source_path != canonical:
@@ -2396,8 +2397,9 @@ def scan_candidates(
         )
         if binding is not None:
             try:
-                # The producer lookup checks active uses and claims in the same read.
-                for producer in lifecycle.temporary_producers(binding):
+                if temporary_producers is None:
+                    temporary_producers = lifecycle.temporary_producers(binding)
+                for producer in temporary_producers:
                     temp_path = Path(str(producer["path"]))
                     if any(temp_path.is_relative_to(root) for root in policy.foreign_project_containers):
                         continue
