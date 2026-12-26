@@ -23805,13 +23805,15 @@ google_accounts:
             tmp_path = Path(tmpdir)
             runner = tmp_path / "codex"
             raw_dir = tmp_path / "raw"
-            write_managed_codex_launcher_for_test(runner, tmp_path)
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
             raw_dir.mkdir()
             mock_run_tmux.return_value = subprocess.CompletedProcess(
                 ["tmux"], 0, "", ""
             )
 
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 attested_codex_model_reader_for_test("legacy-a"),
                 patch.dict(
                     "the_hive.server.AGENTS",
@@ -23827,7 +23829,6 @@ google_accounts:
                 ),
                 patch("the_hive.server.RAW_DIR", raw_dir),
                 patch("the_hive.server.META_DIR", tmp_path / "meta"),
-                patch("the_hive.server.now_id", return_value="fixed"),
                 patch(
                     "the_hive.server.agent_home_process_summary",
                     return_value={
@@ -23845,7 +23846,7 @@ google_accounts:
                 ),
                 patch(
                     "the_hive.server._g5_start_scope",
-                    side_effect=lambda session, *_target: fake_g5_start_scope_for_test(
+                    side_effect=lambda session, *_target, **_options: fake_g5_start_scope_for_test(
                         session
                     ),
                 ),
@@ -23875,8 +23876,8 @@ google_accounts:
                     "a",
                     cwd=tmpdir,
                     prompt="START_TASK",
-                    model="gpt-6-sol",
-                    model_reasoning_effort="xhigh",
+                    model=DEFAULT_AGENT_MODEL,
+                    model_reasoning_effort="high",
                     agent_class="spezialistin",
                     name="Seraphina",
                 )
@@ -36501,8 +36502,10 @@ google_accounts:
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             runner = Path(tmpdir) / "codex"
-            write_managed_codex_launcher_for_test(runner, Path(tmpdir))
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 patch.dict(
                     "the_hive.server.AGENTS",
                     {
@@ -37794,8 +37797,14 @@ google_accounts:
             root = Path(tmpdir)
             state = root / "state"
             runner = root / "codex"
-            write_managed_codex_launcher_for_test(runner, root)
+            runner.write_text("#!/bin/sh\n", encoding="utf-8")
+            runner.chmod(0o700)
+            def reject_scope(*_args, **_kwargs):
+                self.assertEqual(len(list((state / "raw").glob("run-*.log"))), 1)
+                raise scope_error
+
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 patch.dict(
                     "the_hive.server.AGENTS",
                     {
@@ -37820,14 +37829,13 @@ google_accounts:
                     return_value=process_summary,
                 ),
                 patch("the_hive.server.prune_raw_logs"),
-                patch("the_hive.server._g5_start_scope", side_effect=scope_error),
+                patch("the_hive.server._g5_start_scope", side_effect=reject_scope),
                 patch(
                     "the_hive.server.agent_lease_status",
                     return_value={"held_by_this_server": True},
                 ),
                 patch("the_hive.server.release_agent") as release_agent_mock,
                 patch("the_hive.server.run_tmux") as run_tmux_mock,
-                patch("the_hive.server.now_id", return_value="scope"),
             ):
                 with self.assertRaisesRegex(AgentCapacityError, "capacity unavailable"):
                     start_agent(
@@ -37836,7 +37844,7 @@ google_accounts:
                         lease={"held_by_this_server": True},
                         release_lease_on_failure=True,
                     )
-                raw_log_removed = not (state / "raw" / "scope-a.log").exists()
+                raw_log_removed = not any((state / "raw").glob("*.log"))
 
         self.assertTrue(raw_log_removed)
         release_agent_mock.assert_called_once_with("a", force=True)
