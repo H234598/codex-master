@@ -537,9 +537,9 @@ def legacy_start_owner_for_test(root: Path):
 
 
 @contextlib.contextmanager
-def legacy_parallel_start_inputs_for_test(root: Path):
-    # These concurrency tests use a synthetic cwd and exercise the admission
-    # lock. Other tests cover the lifecycle owner and tracked worktree use.
+def synthetic_legacy_start_inputs_for_test(root: Path):
+    # These tests use a synthetic cwd. The tracked worktree integration
+    # tests exercise the real lifecycle owner separately.
     with (
         legacy_install_directory_for_test(root / "broker-package"),
         patch.object(server_module, "_compose_resource_gate_runtime", return_value=None),
@@ -4443,6 +4443,7 @@ class ServerHelpersTest(unittest.TestCase):
             runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
             state = root / "state"
             with (
+                synthetic_legacy_start_inputs_for_test(root),
                 patch.dict(
                     "the_hive.server.AGENTS",
                     {
@@ -5443,7 +5444,7 @@ class ServerHelpersTest(unittest.TestCase):
                         outcomes[agent] = exc
 
                 with (
-                    legacy_parallel_start_inputs_for_test(root),
+                    synthetic_legacy_start_inputs_for_test(root),
                     attested_codex_model_reader_for_test("legacy-a", "legacy-b"),
                     patch.dict("the_hive.server.AGENTS", agents, clear=False),
                     patch("the_hive.server.STATE_ROOT", state),
@@ -36379,7 +36380,7 @@ google_accounts:
                 for agent, runner in runners.items()
             }
             with (
-                legacy_parallel_start_inputs_for_test(root),
+                synthetic_legacy_start_inputs_for_test(root),
                 attested_codex_model_reader_for_test("legacy-a", "legacy-b"),
                 patch.dict("the_hive.server.AGENTS", agents, clear=True),
                 patch("the_hive.server.STATE_ROOT", state),
@@ -36549,6 +36550,7 @@ google_accounts:
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
             runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
                 patch.dict(
                     "the_hive.server.AGENTS",
                     {
@@ -37907,13 +37909,20 @@ google_accounts:
             runner.write_text("#!/bin/sh\n", encoding="utf-8")
             runner.chmod(runner.stat().st_mode | stat.S_IXUSR)
             mock_run_tmux.return_value = subprocess.CompletedProcess(
-                ["tmux", "new-session"],
+                ["tmux", "send-keys"],
                 1,
                 "",
                 f"OPENAI_API_KEY=sk-testtoken1234567890 SECRET_START_OUTPUT_SHOULD_NOT_RETURN {tmpdir}",
             )
 
             with (
+                synthetic_legacy_start_inputs_for_test(Path(tmpdir)),
+                attested_codex_model_reader_for_test("legacy-a"),
+                patch.object(
+                    server_module,
+                    "_g5_start_scope",
+                    return_value=fake_g5_start_scope_for_test("test_session"),
+                ),
                 patch.dict(
                     "the_hive.server.AGENTS",
                     {
@@ -37944,9 +37953,14 @@ google_accounts:
                     return_value=ADMITTED_SPAWN_DECISION,
                 ),
             ):
-                with self.assertRaises(AgentError) as raised:
+                with self.assertRaisesRegex(
+                    AgentError, r"^tmux start failed for agent a$"
+                ) as raised:
                     start_agent("a", cwd=tmpdir)
 
+        self.assertTrue(
+            any("send-keys" in call.args[0] for call in mock_run_tmux.call_args_list)
+        )
         error_text = str(raised.exception)
         self.assertNotIn("sk-testtoken1234567890", error_text)
         self.assertNotIn("OPENAI_API_KEY", error_text)
