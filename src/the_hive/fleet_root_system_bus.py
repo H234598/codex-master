@@ -298,7 +298,9 @@ from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_RELEASED,
     WORKER_CAPACITY_REQUEST,
     WORKER_PLAN_PROJECT_FRAME,
+    WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE,
     WORKER_RETURN_PROJECT_FRAME,
+    WorkerProjectDiskReserveUnavailable,
     WorkerProjectHandoff,
     WorkerProjectHandoffError,
     WorkerRuntimeUse,
@@ -4550,6 +4552,8 @@ class _RootManagedPoolSessions:
             or identity.fencing_epoch != ticket.fence_epoch.value or identity.mcs_pair != mcs_pair
         ):
             _fail("root_worker_project_start_unverified")
+        if body == WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE:
+            raise WorkerProjectDiskReserveUnavailable()
         header, _, plan = body.partition(b"\n")
         lease = _decode_lease(header)
         if (
@@ -5195,7 +5199,22 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 except SpawnDenied:
                     exc.add_note("worker order denial could not be confirmed")
                 raise
-            reserved = coordinator.coordinate(ticket, resolution)
+            try:
+                reserved = coordinator.coordinate(ticket, resolution)
+            except DynamicWorkerCoordinatorDenied as error:
+                if not native_assignment or type(error.__cause__) is not WorkerProjectDiskReserveUnavailable:
+                    raise
+                observed = coordinator.ledger.read(ticket.request_id)
+                if (
+                    observed is None or observed.ticket_id != ticket.ticket_id
+                    or observed.fence_epoch != ticket.fence_epoch
+                    or observed.phase is not SpawnPhase.ROLLED_BACK
+                ):
+                    raise
+                require_requester()
+                reason = WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE.decode("ascii")
+                _report_control2_failure(RootSystemBusError(reason))
+                return {"status": "not_started", "reason": reason}
 
             def require_current_order() -> None:
                 require_requester()

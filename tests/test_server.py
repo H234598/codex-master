@@ -35616,8 +35616,44 @@ google_accounts:
         }
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            pool, descriptor, inventory = write_managed_class_home_for_test(root)
+            model = "gpt-6.2-sol"
+            pool, descriptor, inventory = write_managed_class_home_for_test(
+                root, model=model
+            )
+            lease = {"lease_id": "fixture-lease"}
+            admission = SimpleNamespace(
+                resource=SimpleNamespace(agent_id=descriptor.agent_id, model_id=model),
+                repo_id="fixture-repo",
+                lease_context=SimpleNamespace(
+                    expected_state="claimed", lease_id=lease["lease_id"]
+                ),
+            )
+            resources = Mock(spec=server_module.ResourceGateRuntime)
+            root_stat = root.stat()
+            resources.native_start_binding.return_value = server_module.WorktreeBinding(
+                "fixture-common-git", root, root / "common.git",
+                root_stat.st_dev, root_stat.st_ino, 1,
+            )
+            payload = SimpleNamespace(path=root / "codex-native")
+            owner = SimpleNamespace(registrar=SimpleNamespace(codex_payload=payload))
             with (
+                patch(
+                    "the_hive.admission_runtime.current_native_execution",
+                    return_value=(object(), admission),
+                ),
+                patch(
+                    "the_hive.native_owner_dispatch.current_native_owner",
+                    return_value=owner,
+                ),
+                patch.object(
+                    server_module, "_RESOURCE_GATE_RUNTIME", Mock(get=lambda: resources)
+                ),
+                patch.object(server_module, "_require_agent_lease_binding") as lease_guard,
+                patch.object(
+                    server_module, "_hold_server_lifecycle_inputs",
+                    new=contextlib.nullcontext,
+                ),
+                patch.object(server_module, "spawn_admission_lock", new=contextlib.nullcontext),
                 patch.object(server_module, "AGENT_POOL_ROOT", pool),
                 patch.dict(
                     server_module.AGENTS,
@@ -35649,21 +35685,25 @@ google_accounts:
                     server_module,
                     "_materialize_managed_codex_runtime_class",
                     side_effect=AgentError("agent_class_materialization_failed"),
-                ),
+                ) as materialize,
                 patch.object(server_module, "_g5_start_scope") as g5_start,
                 patch.object(server_module, "run_tmux") as run_tmux_mock,
             ):
                 with self.assertRaisesRegex(
                     AgentError, "^agent_class_materialization_failed$"
                 ):
-                    start_agent(
-                        "a",
+                    server_module._start_agent_unlocked(
+                        descriptor.agent_id,
                         cwd=str(root),
-                        model="gpt-5.6-terra",
-                        model_reasoning_effort="xhigh",
+                        lease=lease,
+                        model=model,
+                        model_reasoning_effort="low",
                         agent_class="arbeitsbiene",
                     )
 
+            resources.native_start_binding.assert_called_once_with(admission.repo_id, root)
+            lease_guard.assert_called_once_with(descriptor.agent_id, lease)
+            materialize.assert_called_once()
             g5_start.assert_not_called()
             run_tmux_mock.assert_not_called()
 
@@ -35806,14 +35846,14 @@ google_accounts:
         refreshed = server_module._home_refresh_config(
             home,
             b'service_tier = "auto"\n',
-            model="gpt-5.6-sol",
+            model="gpt-6.2-sol",
             reasoning_effort="high",
         )
         self.assertIn(b'service_tier = "default"', refreshed)
         explicit = server_module._home_refresh_config(
             home,
             b'service_tier = "default"\n',
-            model="gpt-5.6-sol",
+            model="gpt-6.2-sol",
             reasoning_effort="high",
         )
         self.assertIn(b'service_tier = "default"', explicit)
@@ -35825,7 +35865,7 @@ google_accounts:
                 server_module._home_refresh_config(
                     home,
                     b'service_tier = "priority"\n',
-                    model="gpt-5.6-sol",
+                    model="gpt-6.2-sol",
                     reasoning_effort="high",
                 )
 

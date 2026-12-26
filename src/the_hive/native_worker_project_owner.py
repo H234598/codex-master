@@ -33,7 +33,7 @@ from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery, WorkerSelectionPolicy,
 )
 from the_hive.fleet_worker_project_handoff import (
-    WORKER_CAPACITY_READY, WORKER_CAPACITY_UNAVAILABLE,
+    WORKER_CAPACITY_READY, WORKER_CAPACITY_UNAVAILABLE, WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE,
     WorkerProjectHandoff, WorkerProjectHandoffError, WorkerRuntimeUse, _read_worker_project_permissions,
     lease_project_peer_fd, send_worker_permission_bytes,
 )
@@ -670,7 +670,7 @@ def _worker_project_runtime() -> "HiveRuntime":
 
 def serve_project_plan_child() -> int:
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
-    from the_hive.server import STATE_ROOT
+    from the_hive.server import AgentError, STATE_ROOT
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 7:
         raise WorkerProjectHandoffError("worker_project_owner_unverified")
@@ -695,10 +695,17 @@ def serve_project_plan_child() -> int:
                 )
                 sys.stdout.buffer.write(b"OK")
                 return 0
-            lease, plan = _plan_worker_worktree(
-                runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd,
-                broker_gid=broker_gid, mcs_pair=sys.argv[6], generation=generation, now=int(time()),
-            )
+            try:
+                lease, plan = _plan_worker_worktree(
+                    runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd,
+                    broker_gid=broker_gid, mcs_pair=sys.argv[6], generation=generation, now=int(time()),
+                )
+            except AgentError as error:
+                if str(error) != WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE.decode("ascii"):
+                    raise
+                _live_identity(broker_pidfd, broker_pid)
+                sys.stdout.buffer.write(WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE)
+                return 0
     result = _encode_lease(lease) + b"\n" + plan
     if len(result) > MAX_HIVE_STATE_BYTES:
         raise WorkerProjectHandoffError("worker_project_reservation_unverified")
@@ -731,6 +738,9 @@ def plan_operator_worker_project(
             timeout=remaining / 1e9, check=False,
             **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
         ))
+    if projection[2] and child.returncode == 0 and child.stdout == WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE:
+        _live_identity(broker_pidfd, broker_pid)
+        return child.stdout
     header, _, plan = child.stdout.partition(b"\n")
     if not projection[2] and child.returncode == 0 and child.stdout == b"OK":
         return child.stdout

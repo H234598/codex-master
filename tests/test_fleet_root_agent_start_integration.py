@@ -3079,6 +3079,68 @@ def test_native_worker_order_requires_a_fresh_claim_to_report_not_started(monkey
     assert requester_checks == [principal, principal]
 
 
+@pytest.mark.parametrize("rolled_back", (False, True))
+def test_native_worker_disk_denial_requires_confirmed_rollback(monkeypatch, rolled_back):
+    root = system_bus
+    provider = object.__new__(root._RootWorkerUsageProvider)
+    provider._principal_id = "dw-" + "7" * 32
+    provider._profiles = ()
+    order = root.TeamleadWorkerOrder("1" * 32, "codex-master", "workpackage-one", 7)
+    principal = "tl-" + "7" * 32
+    origin = root.GatewaySocketPeer(18, 65534, 65534, 1, 3)
+    teamlead, package, resolution = object(), object(), object()
+    approval = SimpleNamespace(
+        worker_id=provider._principal_id, profile_usage_accounts=(), teamlead=teamlead,
+        package=package, topic_digest="sha256:" + "2" * 64,
+    )
+    requester_checks = []
+    provider._sessions = SimpleNamespace(
+        require_teamlead_origin=lambda *_: requester_checks.append(True),
+        read_worker_assignment=lambda *_, **_options: approval,
+    )
+    accepted = root._AcceptedWorkerOrder(order, principal, origin, 12, provider._sessions)
+    request_id = root.teamlead_assignment_request_id(order.request_id)
+    ticket = SimpleNamespace(request_id=request_id, ticket_id="ticket", fence_epoch=1)
+
+    def coordinate(seen_ticket, seen_resolution):
+        assert seen_ticket is ticket and seen_resolution is resolution
+        try:
+            raise root.WorkerProjectDiskReserveUnavailable()
+        except root.WorkerProjectDiskReserveUnavailable as error:
+            raise root.DynamicWorkerCoordinatorDenied("not coordinated") from error
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("A Worker must not start after the project owner refuses its worktree")
+
+    def read_ticket(seen_request_id):
+        assert seen_request_id == request_id
+        return SimpleNamespace(
+            ticket_id=ticket.ticket_id, fence_epoch=ticket.fence_epoch,
+            phase=root.SpawnPhase.ROLLED_BACK if rolled_back else root.SpawnPhase.QUARANTINED,
+        )
+
+    ledger = SimpleNamespace(
+        read=read_ticket, _insert_teamlead_assignment=lambda *_: (ticket, resolution),
+    )
+    coordinator = SimpleNamespace(teamlead=teamlead, ledger=ledger, coordinate=coordinate)
+    monkeypatch.setattr(provider, "coordinator", lambda *_, **_options: coordinator)
+    monkeypatch.setattr(provider, "_require_worker_teamlead_enabled", lambda _: None)
+    args = dict(
+        accepted_order=accepted, deadline_ns=500, resolve=lambda _: (resolution, False),
+        delegable_classes=frozenset({"arbeitsbiene"}), issue_capacity=unexpected,
+        projection=object(), home=object(), prepare=unexpected, launch=unexpected,
+    )
+    if rolled_back:
+        assert provider.start_worker(**args) == {
+            "status": "not_started", "reason": "worktree_disk_reserve_unavailable",
+        }
+        assert len(requester_checks) == 4
+    else:
+        with pytest.raises(root.DynamicWorkerCoordinatorDenied):
+            provider.start_worker(**args)
+        assert len(requester_checks) == 3
+
+
 def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_path, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
