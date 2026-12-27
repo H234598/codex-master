@@ -187,6 +187,9 @@ def test_worker_start_diagnostic_preserves_safe_prestart_cause(capsys):
         system_bus.WorkerProjectHandoffError("private_token"),
         system_bus.RootSystemBusError("root_worker_project_plan_unverified"),
         system_bus._WorkerHomeNotPublished("Worker credential changed"),
+        system_bus._WorkerHomeNotPublished("Worker lease expired before Home publication"),
+        system_bus._WorkerHomeNotPublished("Worker backend binding unverified"),
+        system_bus._WorkerHomeNotPublished("Worker signing keys unavailable"),
         system_bus._WorkerHomeNotPublished("private input"),
     ):
         with pytest.raises(system_bus.DynamicWorkerCoordinatorDenied) as raised:
@@ -197,6 +200,9 @@ def test_worker_start_diagnostic_preserves_safe_prestart_cause(capsys):
         "HIVE_CONTROL2_FAILURE DynamicWorkerCoordinatorDenied",
         "HIVE_CONTROL2_FAILURE root_worker_project_plan_unverified",
         "HIVE_CONTROL2_FAILURE worker_home_credential_changed",
+        "HIVE_CONTROL2_FAILURE worker_home_lease_expired",
+        "HIVE_CONTROL2_FAILURE worker_home_backend_unverified",
+        "HIVE_CONTROL2_FAILURE worker_home_signing_keys_unavailable",
         "HIVE_CONTROL2_FAILURE worker_home_not_published",
     ]
 

@@ -1302,21 +1302,22 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 return receipt
 
             native.setattr(boot, "_publish_worker_home", publish)
+            native.setattr(boot, "_require_worker_home_parent", lambda fd: None)
+            native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_args: True)
             if renewed:
                 native.setattr(queen_launch, "_queen_usage_account", lambda *_args: {
                     "backend_account_id": "different-backend",
                 })
-                with pytest.raises(boot.root.RootSystemBusError, match="root_worker_(gpt1|renewal)_backend_unverified"):
-                    boot.commit_worker_home_once(
-                        order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
-                        require_broker=lambda: None, deadline_ns=100,
-                    )
+                assert boot.commit_worker_home_once(
+                    order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                    require_broker=lambda: None, deadline_ns=100,
+                ) == boot._worker_home_rejection(order.encode(), "Worker backend binding unverified")
                 native.setattr(queen_launch, "_queen_usage_account", read_usage)
-            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
-                boot.commit_worker_home_once(
-                    replace(order, usage_account_id="Another_Account").encode(), operator_home=Path("/home/operator"),
-                    operator_uid=1000, operator_gid=1000, require_broker=lambda: None, deadline_ns=100,
-                )
+            wrong_account = replace(order, usage_account_id="Another_Account").encode()
+            assert boot.commit_worker_home_once(
+                wrong_account, operator_home=Path("/home/operator"),
+                operator_uid=1000, operator_gid=1000, require_broker=lambda: None, deadline_ns=100,
+            ) == boot._worker_home_rejection(wrong_account, "Worker backend binding unverified")
             opened.clear()
             assert boot.commit_worker_home_once(
                 order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
@@ -1330,8 +1331,6 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 with pytest.raises(OSError):
                     os.fstat(fd)
 
-            native.setattr(boot, "_require_worker_home_parent", lambda fd: None)
-            native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_args: True)
             if renewed:
                 for failure in (FileNotFoundError(), boot.CredentialAuthorityError("credential_openai_signing_keys_unverified")):
                     def keys_unavailable(_root_fd):
@@ -1342,14 +1341,14 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                     assert boot.commit_worker_home_once(
                         order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
                         require_broker=lambda: None, deadline_ns=100,
-                    ) == boot._worker_home_credential_rejection(order.encode())
+                    ) == boot._worker_home_rejection(order.encode(), "Worker signing keys unavailable")
                 native.setattr(boot, "_worker_openai_access_verifier", lambda _root_fd: verifier)
                 native.setattr(boot, "_publish_worker_home", publish)
             stale = replace(order, lease_expires_at_utc=(datetime.now(UTC) - timedelta(seconds=1)).isoformat()).encode()
             assert boot.commit_worker_home_once(
                 stale, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
                 require_broker=lambda: None, deadline_ns=100,
-            ) == boot._worker_home_credential_rejection(stale)
+            ) == boot._worker_home_rejection(stale, "Worker lease expired before Home publication")
 
             def changed_credential(*_args, **_kwargs):
                 raise boot.CredentialAuthorityError("credential_binding_mismatch")
@@ -1366,7 +1365,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 }
                 if target_absent:
                     refusal = boot.commit_worker_home_once(order.encode(), **arguments)
-                    assert refusal == boot._worker_home_credential_rejection(order.encode())
+                    assert refusal == boot._worker_home_rejection(order.encode(), "Worker credential changed")
                 else:
                     with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
                         boot.commit_worker_home_once(order.encode(), **arguments)
@@ -1384,10 +1383,12 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             remote.commit(current, identity, reservation)
         assert not held
 
-        monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: refusal)
-        with pytest.raises(boot._WorkerHomeNotPublished, match="Worker credential changed"):
-            remote.commit(current, identity, reservation)
-        assert not held
+        for reason in boot._WORKER_HOME_REFUSAL_CODES:
+            response = boot._worker_home_rejection(order.encode(), reason)
+            monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, response=response, **_kw: response)
+            with pytest.raises(boot._WorkerHomeNotPublished, match=reason):
+                remote.commit(current, identity, reservation)
+            assert not held
 
         def expired_before_send(*_args):
             raise boot.AllocationDenied("runtime account allocation denied")

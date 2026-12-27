@@ -88,6 +88,7 @@ from the_hive.dynamic_worker_coordinator import (
     PreStartReceiptV1,
     WorkerStartProjection,
     _WorkerHomeNotPublished,
+    _WORKER_HOME_REFUSAL_CODES,
     _DynamicWorkerAllocationPortV1,
     _DynamicWorkerHomePortV1,
     _DynamicWorkerProjectionPortV1,
@@ -5546,11 +5547,7 @@ def _control2_failure_diagnostic(error: Exception) -> tuple[Exception, str]:
     elif type(error) is WorkerProjectHandoffError:
         code = worker_project_diagnostic_code(error) or code
     elif type(error) is _WorkerHomeNotPublished:
-        code = (
-            "worker_home_credential_changed"
-            if error.args == ("Worker credential changed",)
-            else "worker_home_not_published"
-        )
+        code = _WORKER_HOME_REFUSAL_CODES.get(str(error), "worker_home_not_published")
     return error, code
 
 

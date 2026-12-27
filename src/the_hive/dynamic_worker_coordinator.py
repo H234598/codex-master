@@ -51,6 +51,14 @@ class _WorkerHomeNotPublished(ValueError):
     """The Home owner confirmed rejection before publishing the reserved Home."""
 
 
+_WORKER_HOME_REFUSAL_CODES = {
+    "Worker backend binding unverified": "worker_home_backend_unverified",
+    "Worker credential changed": "worker_home_credential_changed",
+    "Worker lease expired before Home publication": "worker_home_lease_expired",
+    "Worker signing keys unavailable": "worker_home_signing_keys_unavailable",
+}
+
+
 class _WorkerHomeLeaseEnded(ValueError):
     """The Home owner confirmed publication before the broker could close the lease check."""
 
