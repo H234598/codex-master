@@ -4,6 +4,60 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_project_bind_reuses_owner_inputs_for_lookup_and_commit(self):
+        from contextlib import contextmanager, nullcontext
+        from io import BytesIO
+        from socket import AF_UNIX, SOCK_SEQPACKET
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from the_hive import native_worker_project_owner as owner
+
+        request = SimpleNamespace(assignment_id="work-example", lease_id="lease-example", principal_id="dw-example")
+        observed = SimpleNamespace(project=request, process=object())
+        lease = object()
+        lifecycle = Mock()
+        operations = []
+
+        @contextmanager
+        def hold_inputs():
+            operations.append("open")
+            yield
+            operations.append("close")
+
+        def find_lease(*args, **kwargs):
+            operations.append("lookup")
+            return lease
+
+        def bind_lease(*args, **kwargs):
+            operations.append("bind")
+            return lease
+
+        lifecycle.hold_owner_inputs.side_effect = hold_inputs
+        lifecycle.active_use_for_assignment.side_effect = find_lease
+        lifecycle.bind_worker_runtime.side_effect = bind_lease
+        channel = Mock(family=AF_UNIX, type=SOCK_SEQPACKET)
+        channel.getsockopt.return_value = owner._CREDENTIALS.pack(42, 0, 0)
+        output = BytesIO()
+        process = SimpleNamespace(
+            flags=SimpleNamespace(isolated=1), argv=["bind", "3", "4", "5", "6", "7"],
+            stdin=SimpleNamespace(buffer=BytesIO(b"observed")), stdout=SimpleNamespace(buffer=output),
+        )
+        with (
+            patch.object(owner, "sys", process),
+            patch.object(owner.os, "geteuid", return_value=1000),
+            patch.object(owner.os, "set_inheritable"),
+            patch.object(owner.socket, "socket", return_value=nullcontext(channel)),
+            patch.object(owner.WorkerRuntimeUse, "decode", return_value=observed),
+            patch.object(owner.WorkerProjectHandoff, "from_lease", return_value=request),
+            patch.object(owner, "_worker_project_runtime", return_value=nullcontext(SimpleNamespace(state=object()))),
+            patch.object(owner, "WorktreeLifecycleStore", return_value=lifecycle),
+            patch.object(owner, "_encode_lease", return_value=b"bound"),
+        ):
+            self.assertEqual(owner.serve_project_bind_child(), 0)
+        self.assertEqual(operations, ["open", "lookup", "bind", "close"])
+        self.assertEqual(output.getvalue(), b"bound")
+
     def test_worker_project_plan_child_reports_only_classified_failures(self):
         from io import BytesIO
         from types import SimpleNamespace
