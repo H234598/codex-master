@@ -1358,9 +1358,17 @@ def encode_worker_runtime_order(observed: WorkerRuntimeUse, home: bytes) -> byte
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class WorkerExecutorBinding:
+    permissions: WorkerPermissionReceipt
+    mcs_pair: str
+    executable_fd: int
+
+
 def bind_worker_project_once(
     raw: bytes, *,
-    bind: Callable[[WorkerRuntimeUse, int, int, int], bytes],
+    bind: Callable[[WorkerRuntimeUse, int, int, int], bytes] | None = None,
+    bind_executor: Callable[[WorkerRuntimeUse, int, int, int, WorkerExecutorBinding], bytes] | None = None,
     require_broker: Callable[[], None], deadline_ns: int,
 ) -> bytes:
     """Witness the actual systemd main process and pass only its verified descriptors."""
@@ -1373,6 +1381,8 @@ def bind_worker_project_once(
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise root.RootSystemBusError("root_worker_runtime_unverified") from error
+    if (bind is None) == (bind_executor is None):
+        root._fail("root_worker_runtime_unverified")
     post, request = observed.process, observed.project
     mcs_pair = order.identity.mcs_pair
     unit = root.agent_unit_name_for_mcs(mcs_pair)
@@ -1394,7 +1404,7 @@ def bind_worker_project_once(
     ):
         registry = authority.registry
         with registry._lease_current_snapshot() as snapshot:
-            worker, _, ticket = read_worker_project_start(
+            worker, permissions, ticket = read_worker_project_start(
                 snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
                 request.principal_id, assignment_id=request.assignment_id,
             )
@@ -1418,7 +1428,23 @@ def bind_worker_project_once(
                     root._fail("root_worker_runtime_unverified")
 
             revalidate()
-            result = bind(observed, worker_fd, group_fd, workspace_fd)
+            if bind_executor is None:
+                assert bind is not None
+                result = bind(observed, worker_fd, group_fd, workspace_fd)
+            else:
+                from the_hive.fleet_agent_launcher import _check_v2_program
+
+                with process._lease(partial(os.open, "exe", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)) as program:
+                    executable = os.fstat(program)
+                    mode = stat.S_IMODE(executable.st_mode)
+                    if mode not in (0o555, 0o755):
+                        root._fail("root_worker_runtime_unverified")
+                    _check_v2_program(program, order.executable, mode)
+                    result = bind_executor(
+                        observed, worker_fd, group_fd, workspace_fd, WorkerExecutorBinding(permissions, mcs_pair, program),
+                    )
+                    if not os.path.samestat(executable, os.stat("exe", dir_fd=proc_fd)):
+                        root._fail("root_worker_runtime_unverified")
             revalidate()
             return result
 

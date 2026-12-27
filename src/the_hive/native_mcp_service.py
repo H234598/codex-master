@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 import ctypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import errno
 import fcntl
 from functools import partial
@@ -18,7 +19,7 @@ import socket
 import stat
 import sys
 from time import monotonic_ns
-from typing import ClassVar
+from typing import ClassVar, TYPE_CHECKING
 
 from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release, verify_protected_mcp_view
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
@@ -34,6 +35,11 @@ from the_hive.native_owner_witness import (
     require_native_mcp_peer_pidfd,
 )
 from the_hive.native_witness_supervisor import NativeWitnessSupervisor
+
+if TYPE_CHECKING:
+    from the_hive.fleet_v1_boot_owner import WorkerExecutorBinding
+    from the_hive.fleet_worker_project_handoff import WorkerRuntimeUse
+    from the_hive.worktree_lifecycle import UseLease
 
 ROOT_WITNESS_SOCKET = ROOT_MCP_SOCKET.with_name("native-admission-witness.sock")
 _SERVICE_CONFIG_CREDENTIAL = "native-mcp-generation"
@@ -201,11 +207,103 @@ def _pool_status_refresh() -> Callable[[], None]:
     return refresh
 
 
+@contextmanager
+def _lease_bound_worker_executor(
+    listener: socket.socket, broker_pid: int, observed: WorkerRuntimeUse, worker_fd: int, group_fd: int,
+    proof: WorkerExecutorBinding, bound: UseLease, source: int, producer: int, permission_bytes: bytes,
+) -> Iterator[Future[None]]:
+    from the_hive import fleet_root_system_bus as root
+    from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
+    from the_hive.fleet_v1_admission_mount import run_worker_host_mount_operation
+    from the_hive.fleet_v1_boot_owner import admit_worker_executor
+    from the_hive.fleet_worker_executor import lease_executor_scratch, lease_worker_executor
+    from the_hive.fleet_worker_executor_bridge import lease_worker_executor_consumer
+    from the_hive.fleet_worker_executor_endpoint import require_worker_executor_listener_scope
+    from the_hive.fleet_worker_project_permissions import _decode_worker_permission_plan
+    from the_hive.runtime_process import worker_service_unit_snapshot
+
+    require_worker_executor_listener_scope(listener, broker_pid, proof.mcs_pair)
+    pending = replace(
+        bound, revision=observed.project.revision, fence=observed.project.fence,
+        runtime_scope=None, runtime_process=None,
+    )
+    plan = _decode_worker_permission_plan(permission_bytes, pending, proof.mcs_pair)
+    workspace = NativeWorkerWorkspace.from_project_view(pending, plan, proof.mcs_pair, source)
+    post = observed.process
+    identity = post.agent_uid, post.agent_gid
+    group = f"/system.slice/{post.unit_name}"
+    label = f"system_u:system_r:the_hive_agent_t:s0:{proof.mcs_pair}".encode("ascii")
+    process = root._NativePid1ProcessOperations()
+    with ExitStack() as held:
+        def duplicate(descriptor: int) -> int:
+            retained = os.dup(descriptor)
+            held.callback(os.close, retained)
+            return retained
+
+        worker = duplicate(worker_fd)
+        cgroup = duplicate(group_fd)
+        project = duplicate(source)
+        scratch_root = duplicate(producer)
+        executable = duplicate(proof.executable_fd)
+        endpoint = held.enter_context(listener.dup())
+        proc_root = held.enter_context(process.lease_proc_root())
+        main_proc = held.enter_context(process.lease_proc_pid(proc_root, post.main_process.pid))
+
+        def require_worker() -> None:
+            root._require_control2_pidfd(worker, post.main_process.pid)
+            if (
+                root.pidfs_identity(worker) != observed.pidfs
+                or process.read_pid1_start_proc(main_proc) != root._Pid1StartProcObservation(
+                    post.main_process.start_time, *identity, group,
+                )
+                or process.read_proc_label(main_proc) != label
+                or process.cgroup_identity(cgroup) != (post.cgroup_dev, post.cgroup_ino)
+                or worker_service_unit_snapshot(post.unit_name) != (group, post.invocation_id, "loaded")
+            ):
+                raise NativeBindingError("native_worker_executor_scope_unverified")
+
+        def authorize(credentials: tuple[int, int, int], peer_pidfd: int) -> None:
+            peer, uid, gid = credentials
+            if (uid, gid) != identity or peer == post.main_process.pid:
+                raise NativeBindingError("native_worker_executor_peer_unverified")
+            try:
+                with process.lease_proc_pid(proc_root, peer) as peer_proc:
+                    info = process.read_pid1_start_proc(peer_proc)
+                    if (
+                        (info.effective_uid, info.effective_gid, info.cgroup_path) != (*identity, group)
+                        or process.read_proc_label(peer_proc) != label
+                    ):
+                        raise NativeBindingError("native_worker_executor_peer_unverified")
+                    root._require_control2_pidfd(peer_pidfd, peer)
+            except (OSError, root.RootSystemBusError) as error:
+                raise NativeBindingError("native_worker_executor_peer_unverified") from error
+            require_worker()
+
+        @contextmanager
+        def open_executor() -> Iterator[socket.socket]:
+            side, child = socket.socketpair()
+            with side, child, ExitStack() as running:
+                scratch = running.enter_context(lease_executor_scratch(scratch_root, identity))
+                executor = lease_worker_executor(
+                    workspace, project, executable, scratch, identity=identity, transport=child,
+                    admit=partial(admit_worker_executor, worker=post, group_fd=cgroup, require_current=require_worker),
+                )
+                run_worker_host_mount_operation(partial(running.enter_context, executor))
+                child.close()
+                yield side
+
+        require_worker()
+        yield held.enter_context(lease_worker_executor_consumer(
+            endpoint, worker, Path(workspace.path), authorize=authorize, open_executor=open_executor,
+        ))
+
+
 def _managed_worker_project_owner(
     image: Path, account: pwd.struct_passwd, *, manifest_digest: str,
 ) -> Callable[[socket.socket], None] | None:
     from the_hive.fleet_worker_project_handoff import (
         WORKER_AUTHORIZATION_FRAME,
+        WORKER_BIND_EXECUTOR_FRAME,
         WORKER_BIND_PROJECT_FRAME,
         WORKER_CAPACITY_FRAME,
         WORKER_CAPACITY_READY,
@@ -219,6 +317,7 @@ def _managed_worker_project_owner(
         TEAMLEAD_RUNNER_PREPARE_FRAME,
         _NativeEnforcement,
         _OWNER_REQUEST_FRAMES,
+        lease_received_worker_executor_listener,
         lease_worker_owner_peer,
         receive_worker_owner_request,
         send_worker_authorization,
@@ -268,6 +367,55 @@ def _managed_worker_project_owner(
         WORKER_HOME_CLEANUP_FRAME: cleanup_worker_home_once,
         TEAMLEAD_RUNNER_PREPARE_FRAME: prepare_teamlead_runner_once,
     }
+
+    def serve_executor_binding(
+        connection: socket.socket, order: bytes, broker_pidfd: int,
+        credentials: tuple[int, int, int], deadline: int,
+    ) -> None:
+        prepared: Future[None] | None = None
+
+        def bind_executor(
+            observed: WorkerRuntimeUse, worker_fd: int, group_fd: int,
+            workspace_fd: int, proof: WorkerExecutorBinding,
+        ) -> bytes:
+            def prepare(bound: UseLease, source: int, producer: int, permission_bytes: bytes) -> None:
+                nonlocal prepared
+                if prepared is not None:
+                    raise NativeBindingError("native_worker_executor_already_prepared")
+                prepared = staged.enter_context(_lease_bound_worker_executor(
+                    listener, credentials[0], observed, worker_fd, group_fd, proof, bound, source, producer, permission_bytes,
+                ))
+
+            with host_operator() as operator:
+                return bind_operator_worker_runtime(
+                    observed, (broker_pidfd, worker_fd, group_fd, workspace_fd), deadline,
+                    prepare_executor=prepare, permissions=proof.permissions, mcs_pair=proof.mcs_pair, **operator,
+                )
+
+        with (
+            ExitStack() as staged,
+            lease_received_worker_executor_listener(
+                connection, broker_pidfd, credentials, deadline_ns=deadline,
+            ) as listener,
+        ):
+            reply = bind_worker_project_once(
+                order, bind_executor=bind_executor, require_broker=partial(_require_live, broker_pidfd),
+                deadline_ns=deadline,
+            )
+            if prepared is None or prepared.done():
+                raise NativeBindingError("native_worker_executor_preparation_unavailable")
+            send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+            lifetime = staged.pop_all()
+
+        def finished(result: Future[None]) -> None:
+            try:
+                result.result()
+            except Exception as error:
+                _report_control2_failure(error)
+            finally:
+                lifetime.close()
+
+        prepared.add_done_callback(finished)
 
     def serve_operation(connection: socket.socket) -> None:
         received_at = monotonic_ns()
@@ -326,6 +474,9 @@ def _managed_worker_project_owner(
 
                 reply = plan_worker_project_once(order, plan=plan, require_broker=require_broker, deadline_ns=deadline)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
+            elif operation == WORKER_BIND_EXECUTOR_FRAME:
+                serve_executor_binding(connection, order, broker_pidfd, credentials, deadline)
                 return
             elif operation == WORKER_BIND_PROJECT_FRAME:
                 def bind(observed, worker_fd: int, group_fd: int, workspace_fd: int) -> bytes:

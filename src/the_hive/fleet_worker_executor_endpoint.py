@@ -1,12 +1,14 @@
 """Worker-side entry point for the broker-owned executor stream."""
 
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
 import socket
 import stat
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, ExitStack, suppress
 from threading import Thread
 
 from the_hive.fleet_home_broker_protocol import WORKER_EXECUTOR_ENVIRONMENT_ID, agent_unit_name_for_mcs
@@ -18,6 +20,7 @@ WORKER_EXECUTOR_CONFIG = "environments.toml"
 WORKER_EXECUTOR_SOCKET_NAME = "worker-executor.sock"
 _RUNTIME = Path("/run/the-hive-home-broker")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_EXECUTOR_DIRECTORY_LOCK = ".worker-executor.lock"
 
 
 def worker_executor_socket(mcs_pair: str) -> Path:
@@ -36,6 +39,28 @@ def worker_executor_config(mcs_pair: str) -> bytes:
         f'args = ["worker-executor-stdio", {json.dumps(mcs_pair)}]\n'
         'cwd = "/"\n'
     ).encode("ascii")
+
+
+def require_worker_executor_listener_scope(listener: socket.socket, broker_pid: int, mcs_pair: str) -> None:
+    """Match the handed-off listener to the broker's held directory for this Worker."""
+    address = listener.getsockname()
+    endpoint = worker_executor_socket(mcs_pair)
+    if not isinstance(address, str):
+        raise NativeBindingError("native_worker_executor_listener_unverified")
+    path = Path(address)
+    directory = path.parent.name
+    if (
+        path.name != endpoint.name or path.parent.parent != Path("/proc/self/fd")
+        or not directory.isascii() or not directory.isdecimal() or int(directory) <= 2
+    ):
+        raise NativeBindingError("native_worker_executor_listener_unverified")
+    try:
+        held = os.stat(f"/proc/{broker_pid}/fd/{directory}")
+        expected = endpoint.parent.stat(follow_symlinks=False)
+    except OSError as error:
+        raise NativeBindingError("native_worker_executor_listener_unverified") from error
+    if not stat.S_ISDIR(expected.st_mode) or not os.path.samestat(held, expected):
+        raise NativeBindingError("native_worker_executor_listener_unverified")
 
 
 def require_worker_executor_config(home: int, mcs_pair: str, uid: int, gid: int) -> None:
@@ -60,6 +85,67 @@ def require_worker_executor_config(home: int, mcs_pair: str, uid: int, gid: int)
 
 
 @contextmanager
+def _hold_executor_directory_update(runtime: int) -> Iterator[None]:
+    descriptor = os.open(
+        _EXECUTOR_DIRECTORY_LOCK, os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o600, dir_fd=runtime,
+    )
+    try:
+        info = os.fstat(descriptor)
+        if (
+            info.st_uid != os.geteuid() or info.st_mode != (stat.S_IFREG | 0o600)
+            or info.st_nlink != 1 or info.st_size
+        ):
+            raise NativeBindingError("native_worker_executor_directory_unverified")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        if not os.path.samestat(info, os.stat(_EXECUTOR_DIRECTORY_LOCK, dir_fd=runtime, follow_symlinks=False)):
+            raise NativeBindingError("native_worker_executor_directory_unverified")
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _retire_stale_executor_directory(runtime: int, endpoint: Path, group: int) -> None:
+    name = endpoint.parent.name
+    try:
+        directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=runtime)
+    except FileNotFoundError:
+        return
+    try:
+        opened = os.fstat(directory)
+        if (
+            opened.st_dev != os.fstat(runtime).st_dev
+            or opened.st_uid != os.geteuid()
+            or opened.st_gid not in (os.getegid(), group)
+            or opened.st_mode not in (stat.S_IFDIR | 0o700, stat.S_IFDIR | 0o750)
+        ):
+            raise NativeBindingError("native_worker_executor_directory_unverified")
+        entries = os.listdir(directory)
+        if entries:
+            if entries != [endpoint.name]:
+                raise NativeBindingError("native_worker_executor_directory_unverified")
+            node = os.stat(endpoint.name, dir_fd=directory, follow_symlinks=False)
+            if (
+                node.st_uid != os.geteuid() or node.st_nlink != 1
+                or node.st_gid not in (os.getegid(), group)
+                or node.st_mode not in (stat.S_IFSOCK | 0o700, stat.S_IFSOCK | 0o660)
+            ):
+                raise NativeBindingError("native_worker_executor_socket_unverified")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK) as probe:
+                status = probe.connect_ex(f"/proc/self/fd/{directory}/{endpoint.name}")
+            if status != errno.ECONNREFUSED:
+                raise FileExistsError(errno.EEXIST, "Worker executor socket may still be active", name)
+            if not os.path.samestat(node, os.stat(endpoint.name, dir_fd=directory, follow_symlinks=False)):
+                raise NativeBindingError("native_worker_executor_socket_changed")
+            os.unlink(endpoint.name, dir_fd=directory)
+        if not os.path.samestat(opened, os.stat(name, dir_fd=runtime, follow_symlinks=False)):
+            raise NativeBindingError("native_worker_executor_directory_unverified")
+        os.rmdir(name, dir_fd=runtime)
+    finally:
+        os.close(directory)
+
+
+@contextmanager
 def lease_worker_executor_listener(runtime: int, mcs_pair: str, group: int) -> Iterator[socket.socket]:
     """Own one non-replaceable socket node in the authenticated broker directory."""
     endpoint = worker_executor_socket(mcs_pair)
@@ -71,13 +157,28 @@ def lease_worker_executor_listener(runtime: int, mcs_pair: str, group: int) -> I
     ):
         raise NativeBindingError("native_worker_executor_directory_unverified")
     name = endpoint.parent.name
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener, ExitStack() as cleanup:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        os.mkdir(name, 0o700, dir_fd=runtime)
-        directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=runtime)
-        opened = os.fstat(directory)
         node = None
-        try:
+
+        def remove_endpoint() -> None:
+            with _hold_executor_directory_update(runtime):
+                listener.close()
+                if not os.path.samestat(opened, os.stat(name, dir_fd=runtime, follow_symlinks=False)):
+                    raise NativeBindingError("native_worker_executor_directory_unverified")
+                if node is not None:
+                    current = os.stat(endpoint.name, dir_fd=directory, follow_symlinks=False)
+                    if not os.path.samestat(node, current):
+                        raise NativeBindingError("native_worker_executor_socket_changed")
+                    os.unlink(endpoint.name, dir_fd=directory)
+                os.rmdir(name, dir_fd=runtime)
+
+        with _hold_executor_directory_update(runtime):
+            _retire_stale_executor_directory(runtime, endpoint, group)
+            os.mkdir(name, 0o700, dir_fd=runtime)
+            directory = os.open(name, _DIRECTORY_FLAGS, dir_fd=runtime)
+            cleanup.callback(os.close, directory)
+            opened = os.fstat(directory)
             if (
                 opened.st_dev != root.st_dev
                 or opened.st_uid != owner
@@ -85,8 +186,9 @@ def lease_worker_executor_listener(runtime: int, mcs_pair: str, group: int) -> I
                 or not os.path.samestat(opened, os.stat(name, dir_fd=runtime, follow_symlinks=False))
             ):
                 raise NativeBindingError("native_worker_executor_directory_unverified")
+            cleanup.callback(remove_endpoint)
             os.fchown(directory, -1, group)
-            os.fchmod(directory, 0o750)
+            os.fchmod(directory, 0o750)  # nosec B103: only the verified broker group may traverse.
             listener.bind(f"/proc/self/fd/{directory}/{endpoint.name}")
             descriptor = os.open(endpoint.name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
             try:
@@ -96,7 +198,7 @@ def lease_worker_executor_listener(runtime: int, mcs_pair: str, group: int) -> I
                 node = created
                 alias = f"/proc/self/fd/{descriptor}"
                 os.chown(alias, -1, group)
-                os.chmod(alias, 0o660)
+                os.chmod(alias, 0o660)  # nosec B103: connecting requires the broker group and Worker label.
                 observed = os.stat(endpoint.name, dir_fd=directory, follow_symlinks=False)
                 if (
                     not os.path.samestat(node, observed)
@@ -107,20 +209,7 @@ def lease_worker_executor_listener(runtime: int, mcs_pair: str, group: int) -> I
             finally:
                 os.close(descriptor)
             listener.listen(1)
-            yield listener
-        finally:
-            listener.close()
-            try:
-                if node is not None:
-                    current = os.stat(endpoint.name, dir_fd=directory, follow_symlinks=False)
-                    if not os.path.samestat(node, current):
-                        raise NativeBindingError("native_worker_executor_socket_changed")
-                    os.unlink(endpoint.name, dir_fd=directory)
-                if not os.path.samestat(opened, os.stat(name, dir_fd=runtime, follow_symlinks=False)):
-                    raise NativeBindingError("native_worker_executor_directory_unverified")
-                os.rmdir(name, dir_fd=runtime)
-            finally:
-                os.close(directory)
+        yield listener
 
 
 def serve_worker_executor_stdio(mcs_pair: str) -> int:

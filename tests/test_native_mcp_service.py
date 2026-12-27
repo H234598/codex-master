@@ -4,6 +4,79 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_executor_bind_passes_listener_and_releases_it_when_the_worker_ends(self):
+        from concurrent.futures import Future
+        from contextlib import contextmanager, nullcontext
+        import socket
+        from time import monotonic_ns
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
+        from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff as wire, native_mcp_service
+        from the_hive import native_worker_project_owner as project_owner
+        from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
+
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        proof = fleet_v1_boot_owner.WorkerExecutorBinding(WorkerPermissionReceipt("a" * 64, 4), "c1,c9", 24)
+        finished: Future[None] = Future()
+        events = []
+        broker, native = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        listener = socket.socket(socket.AF_UNIX)
+        pidfd = os.pidfd_open(os.getpid())
+
+        def verify_bind(order, *, bind_executor, require_broker, **kwargs):
+            self.assertEqual(order, b"order")
+            require_broker()
+            return bind_executor("observed", 21, 22, 23, proof)
+
+        def bind_runtime(observed, descriptors, deadline, *, prepare_executor, permissions, mcs_pair, **kwargs):
+            self.assertEqual((observed, descriptors[1:]), ("observed", (21, 22, 23)))
+            self.assertEqual((permissions, mcs_pair), (proof.permissions, proof.mcs_pair))
+            prepare_executor("bound", 25, 26, b"plan")
+            return b"bound use"
+
+        @contextmanager
+        def executor(received, *args):
+            self.assertTrue(os.path.samestat(os.fstat(received.fileno()), os.fstat(listener.fileno())))
+            self.assertEqual(args, (os.getpid(), "observed", 21, 22, proof, "bound", 25, 26, b"plan"))
+            events.append("owned")
+            try:
+                yield finished
+            finally:
+                events.append("closed")
+
+        with (
+            listener, broker, native,
+            patch.object(wire, "worker_project_socket_policy_loaded", return_value=True),
+            patch.object(wire, "_require_worker_project_broker", side_effect=lambda _, options: options.peer_credentials()),
+            patch.object(wire, "_require_project_owner_peer"),
+            patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+            patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+            patch.object(fleet_v1_boot_owner, "bind_worker_project_once", side_effect=verify_bind),
+            patch.object(project_owner, "lease_worker_operator_image", return_value=nullcontext(Path("/host-image"))),
+            patch.object(project_owner, "bind_operator_worker_runtime", side_effect=bind_runtime),
+            patch.object(native_mcp_service, "_lease_bound_worker_executor", side_effect=executor),
+        ):
+            try:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                listener.bind(b"")
+                listener.listen(1)
+                native.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                deadline = monotonic_ns() + 5_000_000_000
+                wire.send_worker_owner_request(broker, pidfd, wire.WORKER_BIND_EXECUTOR_FRAME, b"order", deadline_ns=deadline)
+                wire.send_worker_executor_listener(broker, pidfd, listener, deadline_ns=deadline)
+                handler = native_mcp_service._managed_worker_project_owner(
+                    Path("/approved-image"), account, manifest_digest="sha256:" + "a" * 64,
+                )
+                handler(native)
+                self.assertEqual(wire.receive_worker_authorization(broker, pidfd, deadline_ns=deadline), b"bound use")
+                self.assertEqual(events, ["owned"])
+                finished.set_result(None)
+                self.assertEqual(events, ["owned", "closed"])
+            finally:
+                os.close(pidfd)
+
     def test_worker_project_bind_reuses_owner_inputs_for_lookup_and_commit(self):
         self._exercise_worker_project_bind(scratch=False)
 

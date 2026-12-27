@@ -10,7 +10,7 @@ from pathlib import Path
 import select
 import socket
 from struct import Struct
-from threading import Event, Thread
+from threading import current_thread, Event, Thread
 
 from the_hive.fleet_native_codex_readback import _invalid_constant, _object, receive_credentialed_bytes
 from the_hive.fleet_worker_executor import WORKER_EXECUTOR_ENVIRONMENT
@@ -63,6 +63,7 @@ def relay_worker_executor(
     authorize: Callable[[tuple[int, int, int], int], None],
     open_executor: Callable[[], AbstractContextManager[socket.socket]],
     stop: Event | None = None,
+    worker_pidfd: int | None = None,
 ) -> None:
     """Relay one connection for which the owner can verify the exact peer pidfd.
 
@@ -85,7 +86,7 @@ def relay_worker_executor(
         with ExitStack() as cleanup, open_executor() as executor:
             if executor.family != socket.AF_UNIX or executor.type != socket.SOCK_STREAM:
                 raise NativeBindingError("native_worker_executor_transport_unavailable")
-            _relay(connection, executor, credentials, peer_pidfd, workspace, cleanup, stop)
+            _relay(connection, executor, credentials, peer_pidfd, workspace, cleanup, stop, worker_pidfd)
 
 
 @contextmanager
@@ -131,7 +132,7 @@ def lease_worker_executor_consumer(
                     try:
                         relay_worker_executor(
                             connection, workspace, authorize=verify,
-                            open_executor=open_executor, stop=stop,
+                            open_executor=open_executor, stop=stop, worker_pidfd=worker_pidfd,
                         )
                     except NativeBindingError:
                         if authorized:
@@ -149,14 +150,16 @@ def lease_worker_executor_consumer(
         yield result
     finally:
         stop.set()
-        consumer.join(3 * _IO_TIMEOUT)
-        if consumer.is_alive():
-            raise NativeBindingError("native_worker_executor_consumer_still_running")
+        # A completion callback can release the lease from the consumer itself.
+        if consumer is not current_thread():
+            consumer.join(3 * _IO_TIMEOUT)
+            if consumer.is_alive():
+                raise NativeBindingError("native_worker_executor_consumer_still_running")
 
 
 def _relay(
     connection: socket.socket, executor: socket.socket, credentials: tuple[int, int, int],
-    peer_pidfd: int, workspace: Path, cleanup: ExitStack, stop: Event | None,
+    peer_pidfd: int, workspace: Path, cleanup: ExitStack, stop: Event | None, worker_pidfd: int | None,
 ) -> None:
     connection.settimeout(_IO_TIMEOUT)
 
@@ -180,6 +183,9 @@ def _relay(
     peer.register(peer_pidfd, select.POLLIN)
     pipe = select.poll()
     pipe.register(peer_pidfd, select.POLLIN)
+    if worker_pidfd is not None:
+        peer.register(worker_pidfd, select.POLLIN)
+        pipe.register(worker_pidfd, select.POLLIN)
     transport_fd = executor.fileno()
     pipe.register(transport_fd, select.POLLOUT)
     buffer = bytearray()
@@ -209,7 +215,7 @@ def _relay(
                     if stop is not None and stop.is_set():
                         return
                     ready = dict(pipe.poll(int(_IO_TIMEOUT * 1000)))
-                    if peer_pidfd in ready or ready.get(transport_fd) != select.POLLOUT:
+                    if peer_pidfd in ready or worker_pidfd in ready or ready.get(transport_fd) != select.POLLOUT:
                         raise NativeBindingError("native_worker_executor_transport_unavailable")
                     try:
                         sent = executor.send(remaining, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)

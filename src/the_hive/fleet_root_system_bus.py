@@ -296,7 +296,7 @@ from the_hive.fleet_worker_project_handoff import (
     ROOT_WORKER_PROJECT_SOCKET,
     TEAMLEAD_RUNNER_PREPARE_FRAME,
     WORKER_AUTHORIZATION_FRAME,
-    WORKER_BIND_PROJECT_FRAME,
+    WORKER_BIND_EXECUTOR_FRAME,
     WORKER_CAPACITY_FRAME,
     WORKER_CAPACITY_READY,
     WORKER_CAPACITY_RELEASE,
@@ -312,6 +312,7 @@ from the_hive.fleet_worker_project_handoff import (
     _require_project_owner_peer,
     receive_worker_project_prepared,
     receive_worker_authorization,
+    send_worker_executor_listener,
     send_worker_owner_request,
     send_worker_project_handoff,
     worker_project_diagnostic_code,
@@ -3770,7 +3771,7 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
 
     def bind_project_runtime(
         self, lease: UseLease, session: _RootManagedAgentSession, *,
-        binding: PendingStartBinding, deadline_ns: int,
+        binding: PendingStartBinding, executor_listener: socket.socket, deadline_ns: int,
     ) -> UseLease:
         from the_hive.fleet_v1_boot_owner import encode_worker_runtime_order, _encode_worker_project_home
         from the_hive.native_worker_project_owner import _decode_lease
@@ -3790,8 +3791,9 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
         order = encode_worker_runtime_order(observed, _encode_worker_project_home(binding, self._start._attempt.home_receipt))
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
-                connection, owner_pidfd, WORKER_BIND_PROJECT_FRAME, order, deadline_ns=deadline_ns,
+                connection, owner_pidfd, WORKER_BIND_EXECUTOR_FRAME, order, deadline_ns=deadline_ns,
             )
+            send_worker_executor_listener(connection, owner_pidfd, executor_listener, deadline_ns=deadline_ns)
             raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
         self.require_current()
         _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
@@ -4152,7 +4154,6 @@ class _RootManagedAgentSession(_NonTransferable):
     worker_project_identity: tuple[int, int] | None = None
     worker_permissions: WorkerPermissionReceipt | None = None
     worker_use: UseLease | None = None
-    worker_executor_listener: socket.socket | None = None
     finish_worker_project: Callable[[], WorkerUseCompletion] | None = None
     teamlead_identity: BrokerIdentity | None = None
     teamlead_scope: tuple[str, str] | None = None
@@ -8942,11 +8943,12 @@ def _start_managed_v1_pool_attempt(
                 try:
                     if worker_project is not None:
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
-                        session.worker_executor_listener = lifetime.enter_context(
+                        executor_listener = lifetime.enter_context(
                             lease_worker_executor_listener(runtime_fd, staged.mcs_pair, broker_group),
                         )
                         session.worker_use = proof.bind_project_runtime(
-                            prepared_worker_use, session, binding=prepared, deadline_ns=deadline_ns,
+                            prepared_worker_use, session, binding=prepared,
+                            executor_listener=executor_listener, deadline_ns=deadline_ns,
                         )
                         session.finish_worker_project = partial(
                             proof.finish_project_runtime, prepared_worker_use, session.worker_use, binding=prepared,

@@ -68,6 +68,25 @@ def worker_project_write_labels(mcs_pair: str) -> tuple[bytes, bytes]:
 
 
 @contextmanager
+def _hold_native_write_root(
+    base_fd: int, relative: PurePosixPath, flags: int, project_mount: int | None,
+) -> Iterator[int]:
+    mount_id = LocalFleetHomeV2Filesystem.mount_id
+    current = os.dup(base_fd)
+    try:
+        for index, part in enumerate(relative.parts):
+            component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
+            child = os.open(part, component_flags, dir_fd=current)
+            os.close(current)
+            current = child
+            if project_mount is not None and mount_id(current) != project_mount:
+                raise NativeBindingError("native_assignment_filesystem_mount_boundary")
+        yield current
+    finally:
+        os.close(current)
+
+
+@contextmanager
 def lease_native_write_roots(
     cwd: Path, declared_paths: tuple[str, ...], *,
     project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
@@ -90,8 +109,7 @@ def lease_native_write_roots(
             base = os.fstat(fd)
             if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
                 raise NativeBindingError("native_assignment_worktree_changed")
-            mount_id = LocalFleetHomeV2Filesystem.mount_id
-            project_mount = mount_id(fd) if require_same_mount else None
+            project_mount = LocalFleetHomeV2Filesystem.mount_id(fd) if require_same_mount else None
             for raw in declared_paths:
                 relative = PurePosixPath(raw)
                 path = cwd / relative
@@ -101,15 +119,7 @@ def lease_native_write_roots(
                     or any(character in str(path) for character in "*?[]")
                 ):
                     raise NativeBindingError("native_assignment_filesystem_path_invalid")
-                current = os.dup(fd)
-                try:
-                    for index, part in enumerate(relative.parts):
-                        component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
-                        child = os.open(part, component_flags, dir_fd=current)
-                        os.close(current)
-                        current = child
-                        if project_mount is not None and mount_id(current) != project_mount:
-                            raise NativeBindingError("native_assignment_filesystem_mount_boundary")
+                with _hold_native_write_root(fd, relative, flags, project_mount) as current:
                     opened = os.fstat(current)
                     if stat.S_ISDIR(opened.st_mode):
                         kind = "directory"
@@ -129,8 +139,6 @@ def lease_native_write_roots(
                     if root not in roots:
                         roots[root] = os.dup(current)
                         held.callback(os.close, roots[root])
-                finally:
-                    os.close(current)
         except FleetHomeV2CutoverError as exc:
             raise NativeBindingError("native_assignment_filesystem_mount_unavailable") from exc
         except OSError as exc:

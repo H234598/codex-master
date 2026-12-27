@@ -62,8 +62,13 @@ def test_worker_executor_socket_has_a_protected_directory_and_exclusive_lifetime
         with endpoint.lease_worker_executor_listener(runtime, pair, os.getegid()) as listener:
             assert path.parent.stat().st_mode == (stat.S_IFDIR | 0o750)
             assert path.stat().st_mode == (stat.S_IFSOCK | 0o660)
+            endpoint.require_worker_executor_listener_scope(listener, os.getpid(), pair)
+            with pytest.raises(NativeBindingError, match="native_worker_executor_listener_unverified"):
+                endpoint.require_worker_executor_listener_scope(listener, os.getpid(), "c1,c10")
             with pytest.raises(FileExistsError), endpoint.lease_worker_executor_listener(runtime, pair, os.getegid()):
                 pytest.fail("the active Worker socket was replaced")
+            with listener.accept()[0] as probe:
+                assert probe.recv(1) == b""
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
                 peer.connect(f"/proc/self/fd/{runtime}/{path.parent.name}/{path.name}")
                 with listener.accept()[0] as channel:
@@ -73,6 +78,32 @@ def test_worker_executor_socket_has_a_protected_directory_and_exclusive_lifetime
                         channel, (os.getpid(), os.getuid(), os.getgid()), 16,
                     ) == b"fixture"
         assert not path.parent.exists()
+    finally:
+        os.close(runtime)
+
+
+@pytest.mark.parametrize("foreign_node", [False, True])
+def test_worker_executor_retires_only_a_verified_stale_socket(tmp_path, monkeypatch, foreign_node):
+    monkeypatch.setattr(endpoint, "_RUNTIME", tmp_path)
+    tmp_path.chmod(0o750)
+    runtime = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    pair = "c1,c9"
+    path = endpoint.worker_executor_socket(pair)
+    path.parent.mkdir(mode=0o750)
+    try:
+        if foreign_node:
+            path.write_bytes(b"fixture")
+            with pytest.raises(NativeBindingError, match="native_worker_executor_socket_unverified"):
+                with endpoint.lease_worker_executor_listener(runtime, pair, os.getegid()):
+                    pytest.fail("the foreign entry was replaced")
+            assert path.read_bytes() == b"fixture"
+        else:
+            with socket.socket(socket.AF_UNIX) as abandoned:
+                abandoned.bind(f"/proc/self/fd/{runtime}/{path.parent.name}/{path.name}")
+                path.chmod(0o660)
+            with endpoint.lease_worker_executor_listener(runtime, pair, os.getegid()) as listener:
+                assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == 1
+            assert not path.parent.exists()
     finally:
         os.close(runtime)
 
@@ -190,7 +221,7 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
             assert {"--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent"} <= set(argv)
             writable = [argv[index + 1:index + 3] for index, value in enumerate(argv) if value == "--bind-fd"]
             assert writable == [
-                [str(scratch_fd), "/tmp"],
+                [str(scratch_fd), fleet_worker_executor._EXECUTOR_SCRATCH],
                 [str(write_fd), "/run/the-hive-worker-project/task.txt"],
             ]
             readonly = [argv[index + 1:index + 3] for index, value in enumerate(argv) if value == "--ro-bind-fd"]

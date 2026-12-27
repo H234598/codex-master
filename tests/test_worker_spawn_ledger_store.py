@@ -988,7 +988,9 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
 
 
 @pytest.mark.parametrize("drift", (None, "pidfd", "main_pid", "invocation", "label"))
-def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, drift):
+@pytest.mark.parametrize("executor", (False, True))
+def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp_path, drift, executor):
+    from the_hive import fleet_agent_launcher
     from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
     from the_hive.fleet_home_broker_linux import PidfdIdentity
     from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff, WorkerRuntimeUse
@@ -1003,15 +1005,42 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
     expected = WorkerRuntimeUse(ref, post, (2, 3))
     assert WorkerRuntimeUse.decode(expected.encode()) == expected
     identity = SimpleNamespace(agent_id=ref.principal_id, mcs_pair=mcs)
-    home = SimpleNamespace(identity=identity, release="released")
+    home = SimpleNamespace(identity=identity, release="released", executable="pinned program")
     monkeypatch.setattr(boot._WorkerProjectHomeOrder, "decode", lambda raw: home)
+    binary = tmp_path / "exe"
+    binary.write_bytes(b"fixture")
+    binary.chmod(0o755)
+    checked = []
+
+    def check_program(program, pin, mode):
+        assert os.path.samestat(os.fstat(program), binary.stat())
+        checked.append((pin, mode))
+
+    monkeypatch.setattr(fleet_agent_launcher, "_check_v2_program", check_program)
+
+    @contextmanager
+    def proc_pid(_root, _pid):
+        descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    @contextmanager
+    def lease(callback, *args):
+        if getattr(callback, "args", ())[:1] == ("exe",):
+            with binary.open("rb") as program:
+                yield program.fileno()
+        else:
+            yield 37 if args else 36
+
     process = SimpleNamespace(
         lease_pidfd=lambda pid: nullcontext(31),
         lease_proc_root=lambda: nullcontext(32),
-        lease_proc_pid=lambda fd, pid: nullcontext(33),
+        lease_proc_pid=proc_pid,
         lease_cgroup_root=lambda: nullcontext(34),
         lease_cgroup=lambda fd, path: nullcontext(35),
-        _lease=lambda callback, *args: nullcontext(37 if args else 36),
+        _lease=lease,
         cgroup_identity=lambda fd: (7, 8),
         read_pid1_start_proc=lambda fd: root._Pid1StartProcObservation(100, 10010, 10010, group),
         read_proc_label=lambda fd: f"system_u:system_r:the_hive_agent_t:s0:{mcs}".encode() if drift != "label" else b"other",
@@ -1036,19 +1065,28 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
         forwarded.append((observed, worker_fd, group_fd, workspace_fd))
         return b"bound use"
 
+    def bind_executor(observed, worker_fd, group_fd, workspace_fd, proof):
+        assert (proof.permissions, proof.mcs_pair) == ("receipt", mcs)
+        assert os.path.samestat(os.fstat(proof.executable_fd), binary.stat())
+        return bind(observed, worker_fd, group_fd, workspace_fd)
+
     def execute():
         return boot.bind_worker_project_once(
-            boot.encode_worker_runtime_order(expected, b"home"), bind=bind, require_broker=lambda: None,
+            boot.encode_worker_runtime_order(expected, b"home"),
+            **({"bind_executor": bind_executor} if executor else {"bind": bind}),
+            require_broker=lambda: None,
             deadline_ns=monotonic_ns() + 1_000_000_000,
         )
 
     if drift is None:
         assert execute() == b"bound use"
         assert forwarded == [(expected, 31, 35, 37)]
+        assert checked == ([("pinned program", 0o755)] if executor else [])
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_runtime_unverified"):
             execute()
         assert forwarded == []
+        assert checked == []
 
 
 @pytest.mark.parametrize("drift", [None, "group", "uid", "extra_group", "membership"])

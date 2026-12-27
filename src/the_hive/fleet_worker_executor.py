@@ -19,8 +19,9 @@ from the_hive.native_original import NativeBindingError
 _BWRAP = "/usr/bin/bwrap"
 _EXECUTOR_ROOT = "/run/the-hive-executor"
 _EXECUTOR_PROGRAM = f"{_EXECUTOR_ROOT}/codex"
-_EXECUTOR_HOME = "/tmp/codex-home"
-_EXECUTOR_TMP = "/tmp/codex-tmp"
+_EXECUTOR_SCRATCH = "/tmp"  # nosec B108: this is a destination for the held private mount.
+_EXECUTOR_HOME = f"{_EXECUTOR_SCRATCH}/codex-home"
+_EXECUTOR_TMP = f"{_EXECUTOR_SCRATCH}/codex-tmp"
 WORKER_EXECUTOR_ENVIRONMENT = (
     ("PATH", "/usr/bin:/bin"),
     ("HOME", _EXECUTOR_HOME),
@@ -29,7 +30,7 @@ WORKER_EXECUTOR_ENVIRONMENT = (
     ("LANG", "C.UTF-8"),
 )
 _SYSTEM_TOOLS = ("/usr/bin", "/usr/lib", "/usr/lib64")
-_RESERVED_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/tmp", "/proc", "/dev", _EXECUTOR_ROOT)
+_RESERVED_ROOTS = ("/usr", "/bin", "/lib", "/lib64", _EXECUTOR_SCRATCH, "/proc", "/dev", _EXECUTOR_ROOT)
 _WAIT_FOR_WORKER_SCOPE = (
     "import os, sys\n"
     "gate = int(sys.argv[1])\n"
@@ -162,7 +163,7 @@ def _start_worker_executor(
                 "--unshare-net", "--unshare-uts", "--disable-userns",
                 "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
                 "--dev", "/dev", "--proc", "/proc",
-                "--bind-fd", str(scratch_fd), "/tmp",
+                "--bind-fd", str(scratch_fd), _EXECUTOR_SCRATCH,
                 "--dir", _EXECUTOR_HOME, "--dir", _EXECUTOR_TMP,
             ]
             for name, value in WORKER_EXECUTOR_ENVIRONMENT:
