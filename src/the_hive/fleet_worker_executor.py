@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
+import ctypes
 import os
 from pathlib import PurePosixPath
 import secrets
@@ -83,6 +84,68 @@ def lease_executor_scratch(producer_fd: int, identity: tuple[int, int]) -> Itera
         os.close(descriptor)
 
 
+def return_executor_scratch(producer_fd: int, scratch_fd: int, identity: tuple[int, int]) -> None:
+    """Return a stopped executor's disk leaf to the registered producer owner."""
+    producer = os.fstat(producer_fd)
+    mount_id = LocalFleetHomeV2Filesystem.mount_id(producer_fd)
+    owner = producer.st_uid, producer.st_gid
+    scratch = os.fstat(scratch_fd)
+    if (
+        os.geteuid() != 0
+        or 0 in owner
+        or producer.st_mode != (stat.S_IFDIR | 0o700)
+        or scratch.st_mode != (stat.S_IFDIR | 0o700)
+        or (scratch.st_uid, scratch.st_gid) not in (identity, owner)
+        or os.path.samestat(producer, scratch)
+    ):
+        raise NativeBindingError("native_worker_executor_scratch_return_unverified")
+    _return_scratch_directory(scratch_fd, mount_id, identity, owner)
+    os.fsync(producer_fd)
+
+
+def _return_scratch_directory(
+    directory: int, mount_id: int, identity: tuple[int, int], owner: tuple[int, int],
+) -> None:
+    if LocalFleetHomeV2Filesystem.mount_id(directory) != mount_id:
+        raise NativeBindingError("native_worker_executor_scratch_return_unverified")
+    scan = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=directory)
+    try:
+        names = os.listdir(scan)
+    finally:
+        os.close(scan)
+    for name in names:
+        child = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+        try:
+            _return_scratch_child(child, mount_id, identity, owner)
+        finally:
+            os.close(child)
+    os.fchown(directory, *owner)
+    os.fsync(directory)
+
+
+def _return_scratch_child(child: int, mount_id: int, identity: tuple[int, int], owner: tuple[int, int]) -> None:
+    info = os.fstat(child)
+    if (
+        (info.st_uid, info.st_gid) not in (identity, owner)
+        or LocalFleetHomeV2Filesystem.mount_id(child) != mount_id
+    ):
+        raise NativeBindingError("native_worker_executor_scratch_return_unverified")
+    if stat.S_ISDIR(info.st_mode):
+        directory = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=child)
+        try:
+            _return_scratch_directory(directory, mount_id, identity, owner)
+        finally:
+            os.close(directory)
+        return
+    if info.st_nlink != 1 or not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+        raise NativeBindingError("native_worker_executor_scratch_return_unverified")
+    kernel = ctypes.CDLL(None, use_errno=True)
+    # Bind the ownership change to the checked inode, including for a symlink.
+    if kernel.fchownat(child, b"", *owner, 0x1000 | 0x100) != 0:  # AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+
+
 @contextmanager
 def lease_worker_executor(
     workspace: NativeWorkerWorkspace, project_fd: int, executable_fd: int, scratch_fd: int,
@@ -90,6 +153,7 @@ def lease_worker_executor(
     project_gid: int | None = None,
     admit: Callable[[int], None] | None = None,
     transport: socket.socket | None = None,
+    return_scratch: Callable[[], None] | None = None,
 ) -> Iterator[subprocess.Popen[bytes]]:
     """Keep the executor's stdio and private PID namespace scoped to one owner.
 
@@ -136,7 +200,8 @@ def lease_worker_executor(
         try:
             process = _start_worker_executor(
                 workspace, project_fd, executable_fd, scratch_fd, uid, gid,
-                project, drop_credentials, admit=admit, transport=transport, lifetime=lifetime,
+                project, drop_credentials, admit=admit, transport=transport,
+                return_scratch=return_scratch, lifetime=lifetime,
             )
         except OSError as exc:
             raise NativeBindingError("native_worker_executor_launch_failed") from exc
@@ -146,7 +211,8 @@ def lease_worker_executor(
 def _start_worker_executor(
     workspace: NativeWorkerWorkspace, project_fd: int, executable_fd: int, scratch_fd: int,
     uid: int, gid: int, project: PurePosixPath, drop_credentials: dict[str, object], *,
-    admit: Callable[[int], None] | None, transport: socket.socket | None, lifetime: ExitStack,
+    admit: Callable[[int], None] | None, transport: socket.socket | None,
+    return_scratch: Callable[[], None] | None, lifetime: ExitStack,
 ) -> subprocess.Popen[bytes]:
     with ExitStack() as gate:
         executable = os.fstat(executable_fd)
@@ -200,23 +266,26 @@ def _start_worker_executor(
                 env={}, cwd="/", pass_fds=pass_fds,
                 **drop_credentials,
             )
-            lifetime.callback(_reap_worker_executor, process)
+            lifetime.callback(_reap_worker_executor, process, return_scratch)
             if admit is not None:
                 admit(process.pid)
                 os.write(release, b"1")
     return process
 
 
-def _reap_worker_executor(process: subprocess.Popen[bytes]) -> None:
+def _reap_worker_executor(process: subprocess.Popen[bytes], return_scratch: Callable[[], None] | None) -> None:
+    status = None
     try:
         if process.stdin is not None:
             process.stdin.close()
     finally:
         try:
-            process.wait(timeout=2)
+            status = process.wait(timeout=2)
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=2)
         finally:
             if process.stdout is not None:
                 process.stdout.close()
+        if status is not None and status >= 0 and return_scratch is not None:
+            return_scratch()

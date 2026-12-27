@@ -220,7 +220,7 @@ def _lease_bound_worker_executor(
         run_worker_executor_mount_operation,
     )
     from the_hive.fleet_v1_boot_owner import admit_worker_executor
-    from the_hive.fleet_worker_executor import lease_executor_scratch, lease_worker_executor
+    from the_hive.fleet_worker_executor import lease_executor_scratch, lease_worker_executor, return_executor_scratch
     from the_hive.fleet_worker_executor_bridge import lease_worker_executor_consumer
     from the_hive.fleet_worker_executor_endpoint import require_worker_executor_listener_scope
     from the_hive.fleet_worker_project_permissions import _decode_worker_permission_plan
@@ -302,7 +302,7 @@ def _lease_bound_worker_executor(
                 scratch = running.enter_context(lease_executor_scratch_mount(broker, disk, project_gid))
                 running.enter_context(lease_worker_executor(
                     workspace, project, executable, scratch, identity=identity, transport=child,
-                    project_gid=project_gid,
+                    project_gid=project_gid, return_scratch=partial(return_executor_scratch, scratch_root, disk, identity),
                     admit=partial(admit_worker_executor, worker=post, group_fd=cgroup,
                                   project_gid=project_gid, require_current=require_worker),
                 ))

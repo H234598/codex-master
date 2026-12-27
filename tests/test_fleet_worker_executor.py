@@ -131,6 +131,53 @@ def test_executor_scratch_is_a_private_child_of_the_held_producer(tmp_path):
         os.close(producer)
 
 
+def test_executor_returns_scratch_through_held_inodes(tmp_path):
+    scratch = tmp_path / "scratch"
+    scratch.mkdir(mode=0o700)
+    nested = scratch / "nested"
+    nested.mkdir(mode=0o700)
+    data = nested / "data"
+    data.write_bytes(b"worker result")
+    external = tmp_path / "external"
+    external.write_bytes(b"external")
+    (scratch / "link").symlink_to(external)
+    descriptor = os.open(scratch, os.O_RDONLY | os.O_DIRECTORY)
+    owner = os.geteuid(), os.getegid()
+    mount = fleet_worker_executor.LocalFleetHomeV2Filesystem.mount_id(descriptor)
+    try:
+        fleet_worker_executor._return_scratch_directory(descriptor, mount, owner, owner)
+        assert data.read_bytes() == b"worker result"
+        assert (scratch / "link").is_symlink()
+        assert external.read_bytes() == b"external"
+        (scratch / "unexpected-hardlink").hardlink_to(external)
+        with pytest.raises(NativeBindingError, match="native_worker_executor_scratch_return_unverified"):
+            fleet_worker_executor._return_scratch_directory(descriptor, mount, owner, owner)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("exit_status", [0, -9, None])
+def test_executor_returns_scratch_only_after_a_normal_exit(exit_status):
+    events = []
+
+    class Process:
+        stdin = stdout = None
+
+        def wait(self, *, timeout):
+            events.append("wait")
+            if exit_status is None and events == ["wait"]:
+                raise subprocess.TimeoutExpired("executor", timeout)
+            return exit_status
+
+        def kill(self):
+            events.append("kill")
+
+    fleet_worker_executor._reap_worker_executor(Process(), lambda: events.append("return"))
+    assert events == {
+        0: ["wait", "return"], -9: ["wait"], None: ["wait", "kill", "wait"],
+    }[exit_status]
+
+
 @pytest.mark.parametrize("effective_uid, identity, scratch_uid", [
     (1000, None, 1000),
     (0, (1234, 1235), 1234),
