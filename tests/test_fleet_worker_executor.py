@@ -16,6 +16,28 @@ from the_hive.fleet_worker_executor_bridge import _executor_request, relay_worke
 from the_hive.native_original import NativeBindingError
 
 
+def test_executor_scratch_is_a_private_child_of_the_held_producer(tmp_path):
+    root = tmp_path / "producer"
+    root.mkdir(mode=0o700)
+    if os.geteuid() == 0:
+        identity = (1234, 1235)
+        os.chown(root, *identity)
+    else:
+        identity = (os.geteuid(), os.getegid())
+    producer = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with fleet_worker_executor.lease_executor_scratch(producer, identity) as scratch:
+            [path] = root.iterdir()
+            info = os.fstat(scratch)
+            assert os.path.samestat(info, path.stat())
+            assert (info.st_uid, info.st_gid, info.st_mode & 0o777) == (*identity, 0o700)
+        assert path.is_dir()
+        with pytest.raises(OSError):
+            os.fstat(scratch)
+    finally:
+        os.close(producer)
+
+
 @pytest.mark.parametrize("effective_uid, identity, scratch_uid", [
     (1000, None, 1000),
     (0, (1234, 1235), 1234),

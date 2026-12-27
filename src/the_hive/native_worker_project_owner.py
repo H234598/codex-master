@@ -52,6 +52,7 @@ from the_hive.worktree_lifecycle import (
 
 
 _LEASE_BYTES = 16_384
+_EXECUTOR_SCRATCH_RECEIVED = b"OK"
 _WORKER_PROJECT_OPEN_FILES = 4096
 _OPERATOR_IMAGE_ROOT = Path("/run/the-hive")
 _CHILD = (
@@ -787,10 +788,45 @@ def plan_operator_worker_project(
     return child.stdout
 
 
+@contextmanager
+def _lease_worker_executor_producer(
+    runtime: "HiveRuntime", lifecycle: WorktreeLifecycleStore, lease: UseLease,
+) -> Iterator[int]:
+    """Keep the Worker's registered disk producer pinned through the handoff."""
+    runtime.config.revalidate_digest()
+    registry = runtime.repositories
+    projects = [
+        project for row in runtime.config.repositories
+        if (project := registry.get(str(row["repo_id"]))).common_git_identity is not None
+        and project.common_git_identity.path == lease.binding.git_common_directory
+    ]
+    if len(projects) != 1:
+        raise WorkerProjectHandoffError("worker_executor_scratch_project_unverified")
+    project = projects[0]
+    with registry.storage_access(
+        project.repo_id, common_git_identity=project.common_git_identity.key,
+        expected_generation=registry.storage_generation,
+    ) as access:
+        run_id = _worker_artifact_run_id(lease)
+        path = lifecycle.create_temporary_producer(
+            lease, registry, access=access, project_id=project.repo_id, run_id=run_id,
+            now=int(time()), reuse_existing=True,
+        )
+        with lifecycle.lease_temporary_producer_fd(
+            lease, registry, access=access, project_id=project.repo_id, run_id=run_id, producer_path=path,
+        ) as descriptor:
+            yield descriptor
+
+
 def serve_project_bind_child() -> int:
-    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 6:
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) not in {6, 8}:
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
-    channel_fd, owner_fd, worker_fd, group_fd, workspace_fd = map(int, sys.argv[1:])
+    channel_fd, owner_fd, worker_fd, group_fd, workspace_fd = map(int, sys.argv[1:6])
+    scratch_deadline = None
+    if len(sys.argv) == 8:
+        if sys.argv[6] != "--executor-scratch":
+            raise WorkerProjectHandoffError("worker_project_runtime_unverified")
+        scratch_deadline = int(sys.argv[7])
     for descriptor in (channel_fd, owner_fd, worker_fd, group_fd, workspace_fd):
         os.set_inheritable(descriptor, False)
     with socket.socket(fileno=channel_fd) as channel:
@@ -820,6 +856,23 @@ def serve_project_bind_child() -> int:
                     lease, observed.process, worker_fd, group_fd,
                     now=int(time()), owner_pidfd=owner_fd, workspace_fd=workspace_fd,
                 )
+                if scratch_deadline is not None:
+                    with (
+                        _hold_socket_peer_pidfd(channel) as native_pidfd,
+                        _lease_worker_executor_producer(runtime, lifecycle, bound) as scratch,
+                    ):
+                        peer = _CREDENTIALS.unpack(credentials)
+                        _live_identity(native_pidfd, peer[0])
+                        _wait(channel, native_pidfd, select.POLLOUT, scratch_deadline)
+                        payload = _encode_lease(bound)
+                        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", scratch))]
+                        if channel.sendmsg([payload], rights, socket.MSG_DONTWAIT) != len(payload):
+                            raise WorkerProjectHandoffError("worker_executor_scratch_handoff_unverified")
+                        if _receive_peer_packet(
+                            channel, peer, native_pidfd, scratch_deadline, limit=len(_EXECUTOR_SCRATCH_RECEIVED),
+                        ) != _EXECUTOR_SCRATCH_RECEIVED:
+                            raise WorkerProjectHandoffError("worker_executor_scratch_handoff_unverified")
+                    return 0
     sys.stdout.buffer.write(_encode_lease(bound))
     return 0
 
@@ -827,7 +880,9 @@ def serve_project_bind_child() -> int:
 def bind_operator_worker_runtime(
     observed: WorkerRuntimeUse, descriptors: tuple[int, int, int, int], deadline_ns: int, *,
     image: Path, uid: int, gid: int, home: str, user: str,
+    prepare_executor: Callable[[UseLease, int], None] | None = None,
 ) -> bytes:
+    """Bind the Worker and optionally borrow its registered producer during preparation."""
     if (
         os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute()
         or type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0
@@ -837,29 +892,78 @@ def bind_operator_worker_runtime(
     if remaining <= 0:
         raise WorkerProjectHandoffError("worker_project_owner_deadline")
     native, operator = socket.socketpair(type=socket.SOCK_SEQPACKET)
-    with native, operator:
+    with native, operator, ExitStack() as cleanup:
         held = (operator.fileno(), *descriptors)
+        command = [
+            sys.executable, "-I", "-B", "-c", _PROJECT_BIND_CHILD, str(image / "src"),
+            *(str(fd) for fd in held),
+        ]
+        options = _vault_observer_process_options(uid=uid, gid=gid, home=home, user=user)
+        if prepare_executor is None:
+            child = run_worker_host_mount_operation(partial(
+                subprocess.run, command, pass_fds=held,
+                input=observed.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                timeout=remaining / 1e9, check=False, **options,
+            ))
+            if child.returncode != 0:
+                raise WorkerProjectHandoffError("worker_project_runtime_unverified")
+            _verify_operator_worker_binding(observed, descriptors[0], child.stdout)
+            return child.stdout
+        for endpoint in (native, operator):
+            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        command.extend(("--executor-scratch", str(deadline_ns)))
         child = run_worker_host_mount_operation(partial(
-            subprocess.run,
-            [sys.executable, "-I", "-B", "-c", _PROJECT_BIND_CHILD, str(image / "src"),
-             *(str(fd) for fd in held)],
-            pass_fds=held,
-            input=observed.encode(), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=remaining / 1e9, check=False,
-            **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),
+            subprocess.Popen, command, pass_fds=held,
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options,
         ))
-    if child.returncode != 0 or not 1 <= len(child.stdout) <= _LEASE_BYTES:
+        cleanup.callback(_stop_worker, child)
+        operator.close()
+        child_pidfd = os.pidfd_open(child.pid)
+        cleanup.callback(os.close, child_pidfd)
+        child.stdin.write(observed.encode())
+        child.stdin.close()
+        with lease_project_peer_fd(
+            native, child_pidfd, (child.pid, uid, gid), limit=_LEASE_BYTES, deadline_ns=deadline_ns,
+        ) as (payload, scratch):
+            bound = _verify_operator_worker_binding(observed, descriptors[0], payload)
+            producer = os.fstat(scratch)
+            workspace = os.fstat(descriptors[3])
+            if (
+                not stat.S_ISDIR(producer.st_mode)
+                or producer.st_uid != uid
+                or stat.S_IMODE(producer.st_mode) != 0o700
+                or (workspace.st_dev, workspace.st_ino) != (bound.binding.device, bound.binding.inode)
+            ):
+                raise WorkerProjectHandoffError("worker_executor_scratch_handoff_unverified")
+            prepare_executor(bound, scratch)
+            _send(native, child_pidfd, _EXECUTOR_SCRATCH_RECEIVED, deadline_ns)
+        if child.wait(timeout=max(0, deadline_ns - monotonic_ns()) / 1e9) != 0:
+            raise WorkerProjectHandoffError("worker_project_runtime_unverified")
+        return payload
+
+
+def _verify_operator_worker_binding(observed: WorkerRuntimeUse, owner_pidfd: int, raw: bytes) -> UseLease:
+    from the_hive.runtime_process import WorkerServiceScopeIdentity
+
+    if not 1 <= len(raw) <= _LEASE_BYTES:
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
-    bound = _decode_lease(child.stdout, bound=True)
+    bound = _decode_lease(raw, bound=True)
     request = observed.project
+    post = observed.process
+    scope, process = bound.runtime_scope, bound.runtime_process
     if (
         (bound.lease_id, bound.principal_id, bound.assignment_id)
         != (request.lease_id, request.principal_id, request.assignment_id)
         or bound.revision <= request.revision or bound.fence <= request.fence
+        or type(scope) is not WorkerServiceScopeIdentity
+        or (scope.unit_name, scope.invocation_id, scope.device, scope.inode, scope.worker_uid, scope.worker_gid)
+        != (post.unit_name, post.invocation_id, post.cgroup_dev, post.cgroup_ino, post.agent_uid, post.agent_gid)
+        or process is None
+        or (process.pid, process.start_time_ticks) != (post.main_process.pid, post.main_process.start_time)
     ):
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
-    WorktreeLifecycleStore._require_worker_source_owner(bound, descriptors[0])
-    return child.stdout
+    WorktreeLifecycleStore._require_worker_source_owner(bound, owner_pidfd)
+    return bound
 
 
 def _encode_lease(lease: UseLease) -> bytes:

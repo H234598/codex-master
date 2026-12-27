@@ -5,6 +5,12 @@ from pathlib import Path
 
 class NativeMcpServiceTests(unittest.TestCase):
     def test_worker_project_bind_reuses_owner_inputs_for_lookup_and_commit(self):
+        self._exercise_worker_project_bind(scratch=False)
+
+    def test_worker_project_bind_hands_off_scratch_before_closing_owner_inputs(self):
+        self._exercise_worker_project_bind(scratch=True)
+
+    def _exercise_worker_project_bind(self, *, scratch):
         from contextlib import contextmanager, nullcontext
         from io import BytesIO
         from socket import AF_UNIX, SOCK_SEQPACKET
@@ -33,14 +39,30 @@ class NativeMcpServiceTests(unittest.TestCase):
             operations.append("bind")
             return lease
 
+        @contextmanager
+        def hold_scratch(runtime, store, bound):
+            self.assertIs(store, lifecycle)
+            self.assertIs(bound, lease)
+            operations.append("scratch")
+            yield 8
+            operations.append("scratch-closed")
+
+        def receive_ack(*args, **kwargs):
+            operations.append("ack")
+            return owner._EXECUTOR_SCRATCH_RECEIVED
+
         lifecycle.hold_owner_inputs.side_effect = hold_inputs
         lifecycle.active_use_for_assignment.side_effect = find_lease
         lifecycle.bind_worker_runtime.side_effect = bind_lease
         channel = Mock(family=AF_UNIX, type=SOCK_SEQPACKET)
         channel.getsockopt.return_value = owner._CREDENTIALS.pack(42, 0, 0)
+        channel.sendmsg.return_value = len(b"bound")
         output = BytesIO()
+        arguments = ["bind", "3", "4", "5", "6", "7"]
+        if scratch:
+            arguments += ["--executor-scratch", "1234"]
         process = SimpleNamespace(
-            flags=SimpleNamespace(isolated=1), argv=["bind", "3", "4", "5", "6", "7"],
+            flags=SimpleNamespace(isolated=1), argv=arguments,
             stdin=SimpleNamespace(buffer=BytesIO(b"observed")), stdout=SimpleNamespace(buffer=output),
         )
         with (
@@ -53,10 +75,19 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(owner, "_worker_project_runtime", return_value=nullcontext(SimpleNamespace(state=object()))),
             patch.object(owner, "WorktreeLifecycleStore", return_value=lifecycle),
             patch.object(owner, "_encode_lease", return_value=b"bound"),
+            patch.object(owner, "_hold_socket_peer_pidfd", return_value=nullcontext(9)),
+            patch.object(owner, "_lease_worker_executor_producer", side_effect=hold_scratch),
+            patch.object(owner, "_receive_peer_packet", side_effect=receive_ack),
+            patch.object(owner, "_live_identity"),
+            patch.object(owner, "_wait"),
         ):
             self.assertEqual(owner.serve_project_bind_child(), 0)
-        self.assertEqual(operations, ["open", "lookup", "bind", "close"])
-        self.assertEqual(output.getvalue(), b"bound")
+        tail = ["scratch", "ack", "scratch-closed", "close"] if scratch else ["close"]
+        self.assertEqual(operations, ["open", "lookup", "bind", *tail])
+        self.assertEqual(output.getvalue(), b"" if scratch else b"bound")
+        if scratch:
+            rights = [(owner.socket.SOL_SOCKET, owner.socket.SCM_RIGHTS, owner.pack("=i", 8))]
+            channel.sendmsg.assert_called_once_with([b"bound"], rights, owner.socket.MSG_DONTWAIT)
 
     def test_worker_project_plan_child_reports_only_classified_failures(self):
         from io import BytesIO

@@ -6,9 +6,11 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 import os
 from pathlib import PurePosixPath
+import secrets
 import stat
 import subprocess
 
+from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
 from the_hive.native_original import NativeBindingError
 
@@ -27,6 +29,48 @@ WORKER_EXECUTOR_ENVIRONMENT = (
 )
 _SYSTEM_TOOLS = ("/usr/bin", "/usr/lib", "/usr/lib64")
 _RESERVED_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/tmp", "/proc", "/dev", _EXECUTOR_ROOT)
+
+
+@contextmanager
+def lease_executor_scratch(producer_fd: int, identity: tuple[int, int]) -> Iterator[int]:
+    """Create the private disk leaf inside the Lifecycle owner's held producer."""
+    if (
+        type(identity) is not tuple or len(identity) != 2
+        or any(type(number) is not int or not 1 <= number < 2**32 - 1 for number in identity)
+        or type(producer_fd) is not int or producer_fd <= 2
+        or (os.geteuid() != 0 and identity != (os.geteuid(), os.getegid()))
+    ):
+        raise NativeBindingError("native_worker_executor_scratch_unverified")
+    uid, gid = identity
+    producer = os.fstat(producer_fd)
+    if not stat.S_ISDIR(producer.st_mode) or stat.S_IMODE(producer.st_mode) != 0o700 or producer.st_uid == 0:
+        raise NativeBindingError("native_worker_executor_scratch_unverified")
+    name = "executor-" + secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=producer_fd)
+    descriptor = os.open(
+        name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=producer_fd,
+    )
+    try:
+        original = os.fstat(descriptor)
+        mount_id = LocalFleetHomeV2Filesystem.mount_id
+        if (
+            original.st_uid != os.geteuid()
+            or stat.S_IMODE(original.st_mode) != 0o700
+            or mount_id(descriptor) != mount_id(producer_fd)
+        ):
+            raise NativeBindingError("native_worker_executor_scratch_unverified")
+        if os.geteuid() == 0:
+            os.fchown(descriptor, uid, gid)
+        current = os.stat(name, dir_fd=producer_fd, follow_symlinks=False)
+        if not os.path.samestat(original, current) or (current.st_uid, current.st_gid) != identity:
+            raise NativeBindingError("native_worker_executor_scratch_unverified")
+        os.fsync(descriptor)
+        os.fsync(producer_fd)
+        yield descriptor
+    finally:
+        # Leave the registered tree to the normal Worker end and maintenance
+        # path, including any logs the executor left before a failure.
+        os.close(descriptor)
 
 
 @contextmanager

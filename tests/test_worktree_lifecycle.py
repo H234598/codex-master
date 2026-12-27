@@ -1483,6 +1483,8 @@ def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
 def test_project_temporary_producer_keeps_run_identity_and_private_disk(
     tmp_path: Path, enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
+    from the_hive.native_worker_project_owner import _lease_worker_executor_producer, _worker_artifact_run_id
+
     owner, binding = enrolled_worktree
     store = owner.store
     lease = store.begin_use(
@@ -1493,13 +1495,16 @@ def test_project_temporary_producer_keeps_run_identity_and_private_disk(
         now=10,
     )
 
-    producer = _create_registered_temporary_producer(owner, lease, run_id="run-project", now=11)
+    run_id = _worker_artifact_run_id(lease)
+    producer = _create_registered_temporary_producer(owner, lease, run_id=run_id, now=11)
 
-    disk = tmp_path / "primary" / ".hive" / "tmp" / "run-project" / "disk"
+    disk = tmp_path / "primary" / ".hive" / "tmp" / run_id / "disk"
     assert producer.parent == disk
     assert producer.is_dir()
     assert disk.stat().st_mode & 0o777 == 0o700
     assert producer.stat().st_mode & 0o777 == 0o700
+    with store.hold_owner_inputs(), _lease_worker_executor_producer(owner.runtime, store, lease) as descriptor:
+        assert os.path.samestat(os.fstat(descriptor), producer.stat())
     registry = owner.runtime.repositories
     project = registry.get("repo-one")
     assert project.common_git_identity is not None
@@ -1510,9 +1515,18 @@ def test_project_temporary_producer_keeps_run_identity_and_private_disk(
             expected_generation=registry.storage_generation,
         ) as access,
     ):
+        def reserve_again():
+            return store.create_temporary_producer(
+                lease, registry, access=access, project_id=project.repo_id, run_id=run_id, now=11,
+                reuse_existing=True,
+            )
+
+        assert reserve_again() == producer
+        assert list(disk.iterdir()) == [producer]
+
         def borrow():
             return store.lease_temporary_producer_fd(
-                lease, registry, access=access, project_id=project.repo_id, run_id="run-project", producer_path=producer,
+                lease, registry, access=access, project_id=project.repo_id, run_id=run_id, producer_path=producer,
             )
 
         with borrow() as descriptor:
@@ -1524,6 +1538,8 @@ def test_project_temporary_producer_keeps_run_identity_and_private_disk(
         producer.rename(displaced)
         producer.mkdir(mode=0o700)
         try:
+            with pytest.raises(WorktreeLifecycleError, match="temporary_producer_identity_invalid"):
+                reserve_again()
             with pytest.raises(WorktreeLifecycleError, match="temporary_producer_identity_invalid"), borrow():
                 pytest.fail("the replacement producer was borrowed")
         finally:
