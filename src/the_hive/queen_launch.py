@@ -393,6 +393,25 @@ def _queen_home_owner(
     return account
 
 
+def _queen_ssh_agent_socket(runtime: Path, uid: int) -> str | None:
+    """Pass only the target account's desktop agent across the root launch."""
+    try:
+        directory = runtime.lstat()
+    except OSError:
+        return None
+    if uid <= 0 or directory.st_uid != uid or directory.st_mode != (stat.S_IFDIR | 0o700):
+        return None
+    for candidate in (runtime / "keyring/ssh", runtime / "gcr/ssh"):
+        try:
+            target = candidate.resolve(strict=True)
+            info = target.stat(follow_symlinks=False)
+        except (OSError, RuntimeError):
+            continue
+        if target.is_relative_to(runtime) and info.st_uid == uid and stat.S_ISSOCK(info.st_mode):
+            return str(candidate)
+    return None
+
+
 def supervise_prepared_queen(
     runtime: QueenRuntimeHome,
     authority: CodexUsageCredentialAuthority,
@@ -515,6 +534,7 @@ def supervise_prepared_queen(
         ]
         if resume_source is not None:
             command.append(resume_source.session_id)
+        desktop_runtime = Path("/run/user") / str(account.pw_uid)
         environment = {
             "PATH": "/usr/bin:/bin",
             "LANG": "C.UTF-8",
@@ -523,8 +543,11 @@ def supervise_prepared_queen(
             "USER": account.pw_name,
             "LOGNAME": account.pw_name,
             "CODEX_HOME": str(runtime.codex_home),
-            "XDG_RUNTIME_DIR": f"/run/user/{account.pw_uid}",
+            "XDG_RUNTIME_DIR": str(desktop_runtime),
         }
+        ssh_agent = _queen_ssh_agent_socket(desktop_runtime, account.pw_uid)
+        if ssh_agent is not None:
+            environment["SSH_AUTH_SOCK"] = ssh_agent
         if start_id is not None:
             environment[QUEEN_START_ENV] = start_id
         startup = owner.enter_context(ExitStack())
