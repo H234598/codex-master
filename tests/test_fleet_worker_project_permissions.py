@@ -239,6 +239,8 @@ def test_worker_permission_receipt_survives_retry_and_requires_the_same_scope(tm
     root.mkdir(parents=True)
     child = root / "editable"
     child.mkdir()
+    link = child / "reference"
+    link.symlink_to(tmp_path / "outside")
     for path in (root, child):
         os.setxattr(path, permissions._LABEL, b"old-label\0")
     data = tmp_path / ".hive" / "artifacts" / "assignment"
@@ -381,6 +383,7 @@ def test_worker_permission_receipt_survives_retry_and_requires_the_same_scope(tm
         )
         assert retired == [prepared]
         assert os.getxattr(child, permissions._LABEL) == b"old-label\0"
+        assert link.readlink() == tmp_path / "outside"
     finally:
         os.close(descriptor)
         os.close(artifact_fd)
