@@ -409,6 +409,25 @@ class WorkerFailureJournalV1(_RedactedNonSerializable):
             raise SpawnDenied("invalid fence epoch")
 
 
+def worker_quarantine_has_a3_journal(
+    ticket: WorkerSpawnTicketV2, journals: tuple[WorkerFailureJournalV1, ...],
+) -> bool:
+    """Recognize the exact terminal journal for an attempted Worker start."""
+    if ticket.phase is not SpawnPhase.QUARANTINED:
+        return False
+    matching = [journal for journal in journals if journal.ticket_id == ticket.ticket_id]
+    if len(matching) != 1:
+        return False
+    journal = matching[0]
+    return (
+        journal.fence_epoch == ticket.fence_epoch
+        and journal.ledger_revision.value + 1 == ticket.ledger_revision.value
+        and journal.primary_failure_code is WorkerFailureCodeV1.A3_EXECUTION_FAILED_OR_UNKNOWN
+        and journal.primary_failure_origin is WorkerFailureOriginV1.A3_ENTERED
+        and journal.compensation_status is CompensationStatusV1.QUARANTINED
+    )
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class Generation(_RedactedNonSerializable):
     value: int

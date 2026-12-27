@@ -36,7 +36,7 @@ from the_hive.fleet_root_runtime_host import (
 )
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES, HiveStateError, HiveStateStore, _ExistingReadContext
 from the_hive.hive.types import validate_identifier
-from the_hive.worker_spawn_ledger import CompensationStatusV1, SpawnPhase
+from the_hive.worker_spawn_ledger import CompensationStatusV1, SpawnPhase, worker_quarantine_has_a3_journal
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state
 from the_hive.worktree_lifecycle import WorkerUseCompletion
 
@@ -632,11 +632,13 @@ class RootFleetV2RegistryStore:
             raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
 
     def retire_completed_worker(
-        self, worker: FleetDynamicWorkerPrincipalV2, completion: WorkerUseCompletion,
+        self, worker: FleetDynamicWorkerPrincipalV2, completion: WorkerUseCompletion, *,
+        recover_quarantined: bool = False,
     ) -> None:
         """Release one stopped Worker after the lifecycle owner returned its project."""
         if (
             type(worker) is not FleetDynamicWorkerPrincipalV2
+            or type(recover_quarantined) is not bool
             or type(completion) is not WorkerUseCompletion
             or not completion.confirms(completion.lease)
             or completion.lease.principal_id != worker.principal_id
@@ -650,13 +652,18 @@ class RootFleetV2RegistryStore:
                 )
                 ticket = next((item for item in ledger.tickets if item.ticket_id == worker.ticket_id), None)
                 intent = next((item for item in ledger.registry_intents if item.ticket_id == worker.ticket_id), None)
+                can_retire = ticket is not None and (
+                    worker_quarantine_has_a3_journal(ticket, ledger.failure_journals)
+                    if recover_quarantined else
+                    ticket.phase is SpawnPhase.STOPPED
+                    and not any(item.ticket_id == worker.ticket_id for item in ledger.failure_journals)
+                )
                 if (
                     ticket is None
-                    or ticket.phase is not SpawnPhase.STOPPED
+                    or not can_retire
                     or completion.lease.assignment_id != ticket.work_package_id
                     or intent is None
                     or not worker_registry_intent_matches(worker, ticket, intent)
-                    or any(item.ticket_id == worker.ticket_id for item in ledger.failure_journals)
                 ):
                     raise RootFleetV2RegistryError("fleet_v2_worker_registry_scope_denied")
                 row = next(

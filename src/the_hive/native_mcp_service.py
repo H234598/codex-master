@@ -20,7 +20,7 @@ import sys
 from time import monotonic_ns
 from typing import ClassVar
 
-from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
+from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release, verify_protected_mcp_view
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
 from the_hive.native_codex_payload import (
     hold_root_native_codex,
@@ -37,6 +37,7 @@ from the_hive.native_witness_supervisor import NativeWitnessSupervisor
 
 ROOT_WITNESS_SOCKET = ROOT_MCP_SOCKET.with_name("native-admission-witness.sock")
 _SERVICE_CONFIG_CREDENTIAL = "native-mcp-generation"
+_WORKER_RETURN_CREDENTIAL = "native-mcp-worker-return"
 _SERVICE_CONFIG_MAX_BYTES = 16 * 1024
 
 
@@ -541,7 +542,7 @@ def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
     )
 
 
-def _read_service_credential(directory: Path) -> bytes:
+def _read_service_credential(directory: Path, name: str = _SERVICE_CONFIG_CREDENTIAL) -> bytes:
     def private(info: os.stat_result) -> bool:
         return info.st_uid == 0 and not info.st_mode & 0o022
 
@@ -550,7 +551,7 @@ def _read_service_credential(directory: Path) -> bytes:
         if not private(os.fstat(dfd)):
             raise NativeBindingError("native_mcp_service_config_directory")
         fd = os.open(
-            _SERVICE_CONFIG_CREDENTIAL,
+            name,
             os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
             dir_fd=dfd,
         )
@@ -590,11 +591,76 @@ def _current_release_guard(
     return lambda: hold_gate(generation.uid, revision, generation.manifest_digest.removeprefix("sha256:"))
 
 
+def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw: bytes) -> None:
+    """Use the original live broker and the installed Native image to return one Worker."""
+    from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS
+    from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
+    from the_hive.fleet_home_broker_install_stage_v2 import _open_at
+    from the_hive.native_worker_project_owner import lease_worker_operator_image, return_operator_worker_project
+    from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+
+    deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+    account = pwd.getpwuid(generation.uid)
+    if account.pw_uid != generation.uid or account.pw_gid <= 0 or not Path(account.pw_dir).is_absolute():
+        raise NativeBindingError("native_mcp_service_account")
+    verify_protected_mcp_view(generation.image, generation.private_origin, generation.uid, generation.manifest_digest)
+    with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as filesystem, _lease_system_site_paths(filesystem):
+        from the_hive import fleet_root_system_bus as root, fleet_v1_boot_owner as boot
+
+        _, request = boot._decode_worker_return_order(raw)
+        with root._RootAgentStartAttempt._lease_native_system_bus() as bus:
+            sender = bus.call_blocking(
+                root._DBUS_NAME, root._DBUS_PATH, root._DBUS_INTERFACE, "GetNameOwner", "s", (root._SYSTEMD_NAME,),
+                timeout=(deadline - root._pid1_now(deadline)) / 1e9,
+            )
+            observer = root._Pid1StartObserver(bus, str(sender), None, None)
+            observer._check_owner(deadline)
+            unit = "the-hive-home-broker.service"
+            service = observer._service(unit, deadline)
+            if (
+                service.main_pid != request.bound.owner_process.pid
+                or service.control_group != f"/system.slice/{unit}"
+                or observer._process.read_enforcing() is not True
+            ):
+                raise NativeBindingError("native_worker_return_owner_unverified")
+
+            def verify_label(proc_fd: int) -> None:
+                if observer._process.read_proc_label(proc_fd) != b"system_u:system_r:the_hive_home_broker_t:s0":
+                    raise NativeBindingError("native_worker_return_owner_unverified")
+
+            borrow = partial(root._borrow_pid1_fd, deadline, set())
+            with borrow(observer._process.lease_pidfd(service.main_pid)) as broker_pidfd:
+                def require_broker() -> None:
+                    observer._check_owner(deadline)
+                    observer._checked_main_process(
+                        unit, service, broker_pidfd, deadline, borrow, check_proc=verify_label, root_identity=True,
+                    )
+                    WorktreeLifecycleStore._require_worker_source_owner(request.bound, broker_pidfd)
+
+                require_broker()
+                with lease_worker_operator_image(
+                    generation.image, uid=account.pw_uid, gid=account.pw_gid,
+                    manifest_digest=generation.manifest_digest,
+                ) as image:
+                    def finish(checked_request, restore):
+                        if checked_request != request:
+                            raise NativeBindingError("native_worker_return_owner_unverified")
+                        return return_operator_worker_project(
+                            request, broker_pidfd, deadline, restore, image=image,
+                            uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name,
+                        )
+
+                    boot.return_worker_project_once(
+                        raw, finish=finish, require_broker=require_broker, deadline_ns=deadline, retire_quarantine=True,
+                    )
+
+
 def main() -> int:
     # ExecStart must use the root-owned installed interpreter and its isolated
     # module search, not a user-provided Python source or a CLI override.
     arguments = sys.argv[1:]
-    if arguments not in ([], ["--check-release"], ["--managed-start"]) or os.geteuid() != 0 or not sys.flags.isolated:
+    supported = ([], ["--check-release"], ["--managed-start"], ["--recover-worker-project"])
+    if arguments not in supported or os.geteuid() != 0 or not sys.flags.isolated:
         raise NativeBindingError("native_mcp_service_root")
     directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
     if not directory.is_absolute() or ".." in directory.parts:
@@ -610,6 +676,11 @@ def main() -> int:
     if arguments == ["--check-release"] and guard is not None:
         with guard():
             pass
+        return 0
+    if arguments == ["--recover-worker-project"] and guard is not None:
+        with guard():
+            _recover_quarantined_worker_project(generation, _read_service_credential(directory, _WORKER_RETURN_CREDENTIAL))
+        print('{"status":"quarantined_worker_project_returned"}')
         return 0
     return serve_native_mcp_supervisor(
         image=generation.image,

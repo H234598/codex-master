@@ -657,7 +657,10 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
         os.close(owner_pidfd)
 
 
-@pytest.mark.parametrize("drift", (None, "phase", "permissions", "assignment"))
+@pytest.mark.parametrize("drift", (
+    None, "phase", "permissions", "assignment", "quarantined", "quarantined_live",
+    "administrative_running", "administrative_quarantined", "administrative_bad_ack",
+))
 def test_root_worker_project_return_requires_the_current_ledger_grant(state_root, monkeypatch, drift):
     from test_fleet_control_release_v2 import SPEC
     from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
@@ -672,7 +675,15 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         order_id, "b5-3-package", "sha256:" + "c" * 64, teamlead, evidence, False,
     ))
     reserved = harness.port.coordinate(harness.ticket, harness.carrier)
-    ticket = replace(reserved._attempt.ticket, phase=SpawnPhase.RUNNING if drift != "phase" else SpawnPhase.START_GRANTED)
+    administrative = drift is not None and drift.startswith("administrative_")
+    quarantined = drift in ("quarantined", "quarantined_live", "administrative_quarantined", "administrative_bad_ack")
+    if quarantined:
+        assert harness.port.claim_start(reserved) is None
+        assert harness.port.advance_start(reserved, SpawnPhase.START_GRANTED)
+        assert harness.port.quarantine_unknown_or_started(reserved)["status"] == "QUARANTINED"
+        ticket = reserved._attempt.ticket
+    else:
+        ticket = replace(reserved._attempt.ticket, phase=SpawnPhase.RUNNING if drift != "phase" else SpawnPhase.START_GRANTED)
     ledger = harness.backend.read()
     (intent,) = ledger.registry_intents
     plan = b"plan"
@@ -700,6 +711,18 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     monkeypatch.setattr(boot, "_lease_installed_worker_project_authority",
                         lambda *a, **k: nullcontext(SimpleNamespace(registry=registry, runtime_fd=42)))
     restored = []
+    observed_end = []
+    retired = []
+
+    def observe_end(lease, *, now):
+        assert lease == bound and now >= bound.started_at
+        observed_end.append(True)
+        if drift == "quarantined_live":
+            from the_hive.worktree_lifecycle import WorktreeLifecycleError
+            raise WorktreeLifecycleError("runtime_process_active")
+
+    if quarantined:
+        monkeypatch.setattr(boot.RuntimeEndEvidence, "observe", observe_end)
 
     def restore(runtime_fd, pending, ended, pin, raw, source, **options):
         assert (runtime_fd, pending, ended, pin, raw, source) == (42, prepared, bound, receipt, plan, 11)
@@ -710,7 +733,14 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     def finish(current_request, restore_project):
         assert current_request == request
         restore_project(11, plan)
-        return request.completion()
+        return b"incomplete" if drift == "administrative_bad_ack" else request.completion()
+
+    def retire(worker, completion, *, recover_quarantined):
+        assert worker.principal_id == bound.principal_id and completion.confirms(bound)
+        assert recover_quarantined is True and restored == [True]
+        retired.append(True)
+
+    registry.retire_completed_worker = retire
 
     monkeypatch.setattr(boot, "_return_worker_project_views", restore)
 
@@ -718,14 +748,22 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         return boot.return_worker_project_once(
             boot.encode_worker_return_order(SPEC, request), finish=finish, require_broker=lambda: None,
             deadline_ns=monotonic_ns() + 1_000_000_000,
+            retire_quarantine=administrative,
         )
 
-    if drift is None:
+    if drift in (None, "quarantined", "administrative_quarantined"):
         assert execute() == request.completion() and restored == [True]
+    elif drift == "quarantined_live":
+        from the_hive.worktree_lifecycle import WorktreeLifecycleError
+        with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
+            execute()
+        assert not restored
     else:
         with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_return_unverified"):
             execute()
-        assert not restored
+        assert restored == ([True] if drift == "administrative_bad_ack" else [])
+    assert observed_end == ([True] if quarantined else [])
+    assert retired == ([True] if drift == "administrative_quarantined" else [])
 
 
 def test_native_worker_authorization_transfers_full_scoped_payload(monkeypatch):

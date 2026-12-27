@@ -826,6 +826,70 @@ class NativeServiceGenerationTest(unittest.TestCase):
             with patch.object(native_mcp_service, "_current_release_guard") as verify:
                 self.assertEqual(native_mcp_service.main(), 0)
                 self.assertIs(serve.call_args.kwargs["hold_release"], verify.return_value)
+            interpreter.argv[1:] = ["--recover-worker-project"]
+            with (
+                patch.object(native_mcp_service, "_current_release_guard") as verify,
+                patch.object(native_mcp_service, "_recover_quarantined_worker_project") as recover,
+                patch("builtins.print"),
+            ):
+                read.side_effect = [raw, b"bound recovery request"]
+                self.assertEqual(native_mcp_service.main(), 0)
+                verify.return_value.return_value.__enter__.assert_called_once()
+                read.assert_called_with(Path("/run/credentials/fixture"), "native-mcp-worker-return")
+                recover.assert_called_once_with(native_mcp_service._parse_service_config(raw), b"bound recovery request")
+                self.assertEqual(serve.call_count, 2)
+
+    def test_operator_recovery_requires_the_original_broker_and_its_label(self) -> None:
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+
+        from the_hive import fleet_root_system_bus as broker, fleet_v1_boot_owner as boot, native_mcp_service as service
+        from the_hive import fleet_home_broker_install_selinux_v2 as selinux, fleet_home_broker_install_stage_v2 as stage
+        from the_hive import native_worker_project_owner as project
+        from the_hive.native_original import NativeBindingError
+        from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+
+        generation = service.NativeServiceGeneration(Path("/image"), Path("/origin"), "sha256:" + "a" * 64, 1000,
+                                                     (Path("/codex"), "b" * 64))
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        request = SimpleNamespace(bound=SimpleNamespace(owner_process=SimpleNamespace(pid=42)))
+        unit = "the-hive-home-broker.service"
+
+        for case in ("original", "changed_pid", "wrong_label"):
+            process = Mock()
+            process.read_enforcing.return_value = True
+            process.read_proc_label.return_value = (
+                b"system_u:system_r:the_hive_home_broker_t:s0" if case != "wrong_label" else b"other"
+            )
+            process.lease_pidfd.return_value = nullcontext(30)
+            observer = Mock(_process=process)
+            observer._service.return_value = SimpleNamespace(
+                main_pid=42 if case != "changed_pid" else 43, control_group=f"/system.slice/{unit}",
+            )
+            observer._checked_main_process.side_effect = lambda *a, check_proc, **kw: check_proc(31)
+            with (
+                self.subTest(case=case),
+                patch.object(service.pwd, "getpwuid", return_value=account),
+                patch.object(service, "verify_protected_mcp_view"),
+                patch.object(selinux, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(stage, "_open_at", return_value=nullcontext(20)),
+                patch.object(broker._RootAgentStartAttempt, "_lease_native_system_bus", return_value=nullcontext(Mock())),
+                patch.object(broker, "_Pid1StartObserver", return_value=observer),
+                patch.object(broker, "_borrow_pid1_fd", side_effect=lambda *args: args[-1]),
+                patch.object(WorktreeLifecycleStore, "_require_worker_source_owner") as owner_check,
+                patch.object(boot, "_decode_worker_return_order", return_value=(object(), request)),
+                patch.object(boot, "return_worker_project_once") as return_once,
+                patch.object(project, "lease_worker_operator_image", return_value=nullcontext(Path("/verified-image"))),
+            ):
+                if case == "original":
+                    service._recover_quarantined_worker_project(generation, b"request")
+                    owner_check.assert_called_once_with(request.bound, 30)
+                    self.assertTrue(return_once.call_args.kwargs["retire_quarantine"])
+                else:
+                    with self.assertRaisesRegex(NativeBindingError, "native_worker_return_owner_unverified"):
+                        service._recover_quarantined_worker_project(generation, b"request")
+                    return_once.assert_not_called()
 
     def test_release_precheck_uses_the_attested_root_installer(self) -> None:
         from types import SimpleNamespace

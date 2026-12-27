@@ -2507,7 +2507,7 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
 
 @pytest.mark.parametrize(
     "outcome", (
-        "adopted", "binding_failed", "running_unconfirmed", "foreign_origin",
+        "adopted", "binding_failed", "allocation_expired", "return_denied", "running_unconfirmed", "foreign_origin",
         "exited_after_claim", "exited_after_reserve", "scope_changed",
     ),
 )
@@ -2604,6 +2604,8 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         yield root._PreparedRootWorkerSelection(
             worker, generation, pin, profile, worker.lease_binding_reference,
         ), None
+        if outcome in {"allocation_expired", "return_denied"}:
+            raise root.AllocationDenied("runtime account allocation denied")
 
     def launch(selected, proof, origin_pidfd, activity):
         proof.require_current()
@@ -2685,10 +2687,24 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             proof.require_current(running=True)
             calls.append("submit")
 
-        return root._RootManagedAgentSession(
+        session = root._RootManagedAgentSession(
             thread, object(), object(), 10, resources,
             worker_cgroup_fd=11, worker_permissions=permissions, submit_worker_task=submit_task,
         )
+        if outcome in {"allocation_expired", "return_denied"}:
+            def return_project(*, recover_quarantined):
+                assert recover_quarantined is True
+                assert harness.ledger.read(harness.ticket.request_id).phase is root.SpawnPhase.QUARANTINED
+                calls.append("returned")
+                if outcome == "return_denied":
+                    raise root.RootSystemBusError("root_worker_project_return_unverified")
+                return lifecycle.WorkerUseCompletion._issue(bound_use)
+
+            session.stream = SimpleNamespace(shutdown=lambda _: None)
+            session.stop_failed_worker = lambda _: calls.append("stopped")
+            session.worker_use = bound_use
+            session.finish_worker_project = return_project
+        return session
 
     def bind(_post, pidfd, group_fd):
         assert (pidfd, group_fd) == (10, 11)
@@ -2727,12 +2743,22 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         object.__setattr__(proof, "lease", bound_use)
         return proof
 
-    def retire(worker, proof):
+    def retire(worker, proof, *, recover_quarantined=False):
         assert worker.principal_id == provider._principal_id and proof.confirms(bound_use)
-        assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.STOPPED
+        phase = root.SpawnPhase.QUARANTINED if recover_quarantined else root.SpawnPhase.STOPPED
+        assert harness.ledger.read(harness.ticket.request_id).phase is phase
         calls.append("retired")
 
     provider._registry = SimpleNamespace(retire_completed_worker=retire)
+    if outcome in {"allocation_expired", "return_denied"}:
+        def revoke(allocator, lease, reason):
+            assert allocator is harness.allocator
+            assert lease is reserved._attempt.lease_binding.lease
+            assert reason == "quarantined-worker-returned"
+            calls.append("revoked")
+
+        monkeypatch.setattr(type(harness.allocator), "revoke", revoke)
+        monkeypatch.setattr(type(harness.allocator), "revocation_confirmed", lambda *_: calls[-1] == "revoked")
 
     def prepare(_receipt):
         assert outcome not in {"exited_after_reserve", "scope_changed"}
@@ -2769,6 +2795,12 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     if outcome == "binding_failed":
         assert result["status"] == "quarantined"
         assert calls == ["launch", "bind", "closed"]
+    elif outcome == "allocation_expired":
+        assert result["status"] == "quarantined"
+        assert calls == ["launch", "stopped", "closed", "returned", "retired", "revoked"]
+    elif outcome == "return_denied":
+        assert result["status"] == "quarantined"
+        assert calls == ["launch", "stopped", "closed", "returned"]
     else:
         try:
             if outcome == "adopted":
