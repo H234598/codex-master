@@ -20,8 +20,8 @@ import socket
 import stat
 import struct
 import time
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any
 from threading import RLock
 
@@ -67,6 +67,95 @@ def worker_project_write_labels(mcs_pair: str) -> tuple[bytes, bytes]:
     )
 
 
+@contextmanager
+def _hold_native_write_root(
+    base_fd: int, relative: PurePosixPath, flags: int, project_mount: int | None,
+) -> Iterator[int]:
+    mount_id = LocalFleetHomeV2Filesystem.mount_id
+    current = os.dup(base_fd)
+    try:
+        for index, part in enumerate(relative.parts):
+            component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
+            child = os.open(part, component_flags, dir_fd=current)
+            os.close(current)
+            current = child
+            if project_mount is not None and mount_id(current) != project_mount:
+                raise NativeBindingError("native_assignment_filesystem_mount_boundary")
+        yield current
+    finally:
+        os.close(current)
+
+
+def _native_write_root_path(cwd: Path, raw: str) -> tuple[PurePosixPath, Path]:
+    relative = PurePosixPath(raw)
+    path = cwd / relative
+    if (
+        not raw or not raw.isprintable() or relative.is_absolute()
+        or ".." in relative.parts or relative.as_posix() != raw
+        or any(character in str(path) for character in "*?[]")
+    ):
+        raise NativeBindingError("native_assignment_filesystem_path_invalid")
+    return relative, path
+
+
+def _native_write_root_identity(
+    path: Path, descriptor: int, expected_label: bytes | None, expected_file_label: bytes | None,
+) -> tuple[str, int, int, str]:
+    opened = os.fstat(descriptor)
+    if stat.S_ISDIR(opened.st_mode):
+        kind = "directory"
+    elif stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
+        kind = "file"
+    else:
+        raise NativeBindingError("native_assignment_filesystem_target_type")
+    label = expected_file_label if kind == "file" and expected_file_label is not None else expected_label
+    if label is not None and os.getxattr(
+        f"/proc/self/fd/{descriptor}", "security.selinux",
+    ).rstrip(b"\0") != label:
+        raise NativeBindingError("native_assignment_filesystem_label_mismatch")
+    return str(path), opened.st_dev, opened.st_ino, kind
+
+
+@contextmanager
+def lease_native_write_roots(
+    cwd: Path, declared_paths: tuple[str, ...], *,
+    project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
+    require_same_mount: bool = False,
+    expected_label: bytes | None = None,
+    expected_file_label: bytes | None = None,
+) -> Iterator[tuple[tuple[tuple[str, int, int, str], int], ...]]:
+    """Keep the exact authorized inodes open for the duration of a caller's lease.
+
+    A non-recursive Worker bind requires all components to stay on its mount.
+    """
+    if not declared_paths:
+        raise NativeBindingError("native_assignment_filesystem_scope_missing")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    roots: dict[tuple[str, int, int, str], int] = {}
+    with ExitStack() as held:
+        try:
+            fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
+            held.callback(os.close, fd)
+            base = os.fstat(fd)
+            if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
+                raise NativeBindingError("native_assignment_worktree_changed")
+            project_mount = LocalFleetHomeV2Filesystem.mount_id(fd) if require_same_mount else None
+            for raw in declared_paths:
+                relative, path = _native_write_root_path(cwd, raw)
+                with _hold_native_write_root(fd, relative, flags, project_mount) as current:
+                    root = _native_write_root_identity(path, current, expected_label, expected_file_label)
+                    if root not in roots:
+                        roots[root] = os.dup(current)
+                        held.callback(os.close, roots[root])
+        except FleetHomeV2CutoverError as exc:
+            raise NativeBindingError("native_assignment_filesystem_mount_unavailable") from exc
+        except OSError as exc:
+            if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
+                raise NativeBindingError("native_assignment_filesystem_directory_required") from exc
+            raise NativeBindingError("native_assignment_filesystem_path_unavailable") from exc
+        yield tuple(roots.items())
+
+
 def resolve_native_write_roots(
     cwd: Path, declared_paths: tuple[str, ...], *,
     project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
@@ -74,67 +163,12 @@ def resolve_native_write_roots(
     expected_label: bytes | None = None,
     expected_file_label: bytes | None = None,
 ) -> tuple[tuple[str, int, int, str], ...]:
-    """Resolve exact write roots relative to one opened, verified worktree.
-
-    A non-recursive Worker bind requires all components to stay on its mount.
-    """
-    if not declared_paths:
-        raise NativeBindingError("native_assignment_filesystem_scope_missing")
-    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    roots: list[tuple[str, int, int, str]] = []
-    try:
-        fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
-        try:
-            base = os.fstat(fd)
-            if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
-                raise NativeBindingError("native_assignment_worktree_changed")
-            mount_id = LocalFleetHomeV2Filesystem.mount_id
-            project_mount = mount_id(fd) if require_same_mount else None
-            for raw in declared_paths:
-                relative = PurePosixPath(raw)
-                path = cwd / relative
-                if (
-                    not raw or not raw.isprintable() or relative.is_absolute()
-                    or ".." in relative.parts or relative.as_posix() != raw
-                    or any(character in str(path) for character in "*?[]")
-                ):
-                    raise NativeBindingError("native_assignment_filesystem_path_invalid")
-                current = os.dup(fd)
-                try:
-                    for index, part in enumerate(relative.parts):
-                        component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
-                        child = os.open(part, component_flags, dir_fd=current)
-                        os.close(current)
-                        current = child
-                        if project_mount is not None and mount_id(current) != project_mount:
-                            raise NativeBindingError("native_assignment_filesystem_mount_boundary")
-                    opened = os.fstat(current)
-                    if stat.S_ISDIR(opened.st_mode):
-                        kind = "directory"
-                    elif stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
-                        kind = "file"
-                    else:
-                        raise NativeBindingError("native_assignment_filesystem_target_type")
-                    label = expected_label
-                    if kind == "file" and expected_file_label is not None:
-                        label = expected_file_label
-                    if (
-                        label is not None
-                        and os.getxattr(f"/proc/self/fd/{current}", "security.selinux").rstrip(b"\0") != label
-                    ):
-                        raise NativeBindingError("native_assignment_filesystem_label_mismatch")
-                    roots.append((str(path), opened.st_dev, opened.st_ino, kind))
-                finally:
-                    os.close(current)
-        finally:
-            os.close(fd)
-    except FleetHomeV2CutoverError as exc:
-        raise NativeBindingError("native_assignment_filesystem_mount_unavailable") from exc
-    except OSError as exc:
-        if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
-            raise NativeBindingError("native_assignment_filesystem_directory_required") from exc
-        raise NativeBindingError("native_assignment_filesystem_path_unavailable") from exc
-    return tuple(dict.fromkeys(roots))
+    """Read the identity of each authorized root without retaining descriptors."""
+    with lease_native_write_roots(
+        cwd, declared_paths, project_fd=project_fd, project_identity=project_identity,
+        require_same_mount=require_same_mount, expected_label=expected_label, expected_file_label=expected_file_label,
+    ) as roots:
+        return tuple(root for root, _descriptor in roots)
 
 
 def native_write_roots_payload(

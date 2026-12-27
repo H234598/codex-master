@@ -988,7 +988,9 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
 
 
 @pytest.mark.parametrize("drift", (None, "pidfd", "main_pid", "invocation", "label"))
-def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, drift):
+@pytest.mark.parametrize("executor", (False, True))
+def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp_path, drift, executor):
+    from the_hive import fleet_agent_launcher
     from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
     from the_hive.fleet_home_broker_linux import PidfdIdentity
     from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff, WorkerRuntimeUse
@@ -1003,15 +1005,42 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
     expected = WorkerRuntimeUse(ref, post, (2, 3))
     assert WorkerRuntimeUse.decode(expected.encode()) == expected
     identity = SimpleNamespace(agent_id=ref.principal_id, mcs_pair=mcs)
-    home = SimpleNamespace(identity=identity, release="released")
+    home = SimpleNamespace(identity=identity, release="released", executable="pinned program")
     monkeypatch.setattr(boot._WorkerProjectHomeOrder, "decode", lambda raw: home)
+    binary = tmp_path / "exe"
+    binary.write_bytes(b"fixture")
+    binary.chmod(0o755)
+    checked = []
+
+    def check_program(program, pin, mode):
+        assert os.path.samestat(os.fstat(program), binary.stat())
+        checked.append((pin, mode))
+
+    monkeypatch.setattr(fleet_agent_launcher, "_check_v2_program", check_program)
+
+    @contextmanager
+    def proc_pid(_root, _pid):
+        descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield descriptor
+        finally:
+            os.close(descriptor)
+
+    @contextmanager
+    def lease(callback, *args):
+        if getattr(callback, "args", ())[:1] == ("exe",):
+            with binary.open("rb") as program:
+                yield program.fileno()
+        else:
+            yield 37 if args else 36
+
     process = SimpleNamespace(
         lease_pidfd=lambda pid: nullcontext(31),
         lease_proc_root=lambda: nullcontext(32),
-        lease_proc_pid=lambda fd, pid: nullcontext(33),
+        lease_proc_pid=proc_pid,
         lease_cgroup_root=lambda: nullcontext(34),
         lease_cgroup=lambda fd, path: nullcontext(35),
-        _lease=lambda callback, *args: nullcontext(37 if args else 36),
+        _lease=lease,
         cgroup_identity=lambda fd: (7, 8),
         read_pid1_start_proc=lambda fd: root._Pid1StartProcObservation(100, 10010, 10010, group),
         read_proc_label=lambda fd: f"system_u:system_r:the_hive_agent_t:s0:{mcs}".encode() if drift != "label" else b"other",
@@ -1020,8 +1049,12 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
         _lease_current_snapshot=lambda: nullcontext(SimpleNamespace(generation=7)),
         _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: b"root-ledger"),
     )
-    authority = SimpleNamespace(registry=registry, home_parent=42)
-    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    @contextmanager
+    def installed_authority(*args, **kwargs):
+        with proc_pid(None, None) as runtime_fd:
+            yield SimpleNamespace(registry=registry, home_parent=42, runtime_fd=runtime_fd)
+
+    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", installed_authority)
     monkeypatch.setattr(boot, "read_worker_project_start", lambda *a, **k: ("worker", "receipt", "ticket"))
     monkeypatch.setattr(boot, "_reopen_worker_project_home", lambda *a, **k: None)
     monkeypatch.setattr(root, "_NativePid1ProcessOperations", lambda: process)
@@ -1036,19 +1069,78 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
         forwarded.append((observed, worker_fd, group_fd, workspace_fd))
         return b"bound use"
 
+    def bind_executor(observed, worker_fd, group_fd, workspace_fd, proof):
+        assert (proof.permissions, proof.mcs_pair) == ("receipt", mcs)
+        assert os.path.samestat(os.fstat(proof.executable_fd), binary.stat())
+        assert os.path.samestat(os.fstat(proof.runtime_fd), tmp_path.stat())
+        return bind(observed, worker_fd, group_fd, workspace_fd)
+
     def execute():
         return boot.bind_worker_project_once(
-            boot.encode_worker_runtime_order(expected, b"home"), bind=bind, require_broker=lambda: None,
+            boot.encode_worker_runtime_order(expected, b"home"),
+            **({"bind_executor": bind_executor} if executor else {"bind": bind}),
+            require_broker=lambda: None,
             deadline_ns=monotonic_ns() + 1_000_000_000,
         )
 
     if drift is None:
         assert execute() == b"bound use"
         assert forwarded == [(expected, 31, 35, 37)]
+        assert checked == ([("pinned program", 0o755)] if executor else [])
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_runtime_unverified"):
             execute()
         assert forwarded == []
+        assert checked == []
+
+
+@pytest.mark.parametrize("drift", [None, "group", "uid", "extra_group", "membership"])
+@pytest.mark.parametrize("broker_gid", [None, 965])
+def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path, monkeypatch, drift, broker_gid):
+    boot = fleet_v1_boot_owner
+    cgroup = tmp_path / "cgroup.procs"
+    cgroup.touch()
+    unit = boot.root.agent_unit_name_for_mcs("c1,c9")
+    group = f"/system.slice/{unit}"
+    worker = SimpleNamespace(
+        unit_name=unit, main_process=SimpleNamespace(pid=17), agent_uid=10010, agent_gid=10010,
+        cgroup_dev=7, cgroup_ino=8,
+    )
+    observations = iter((
+        boot.root._Pid1StartProcObservation(123, 0 if drift == "uid" else 10010, 10010, "/system.slice/owner"),
+        boot.root._Pid1StartProcObservation(123, 10010, 10010, "/system.slice/owner" if drift == "membership" else group),
+    ))
+    allowed_groups = (10010,) if broker_gid is None else (broker_gid, 10010)
+    process = SimpleNamespace(
+        lease_pidfd=lambda pid: nullcontext(31),
+        lease_proc_root=lambda: nullcontext(32),
+        lease_proc_pid=lambda fd, pid: nullcontext(33),
+        lease_cgroup_root=lambda: nullcontext(34),
+        lease_cgroup=lambda fd, path: nullcontext(35),
+        read_pid1_start_proc=lambda fd: next(observations),
+        cgroup_identity=lambda fd: (7, 9) if drift == "group" and fd == 35 else (7, 8),
+        read_proc_groups=lambda fd: (0, *allowed_groups) if drift == "extra_group" else allowed_groups,
+    )
+    monkeypatch.setattr(boot.root, "_NativePid1ProcessOperations", lambda: process)
+    monkeypatch.setattr(boot.root, "_require_control2_pidfd", lambda fd, pid: None)
+    checks = []
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        def admit():
+            return boot.admit_worker_executor(
+                18, worker, descriptor, require_current=lambda: checks.append(True), project_gid=broker_gid,
+            )
+
+        if drift is None:
+            admit()
+            assert checks == [True, True]
+        else:
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_executor_scope_unverified"):
+                admit()
+            assert checks == [True]
+        assert cgroup.read_text() == ("18\n" if drift in (None, "membership") else "")
+    finally:
+        os.close(descriptor)
 
 
 def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, monkeypatch):
@@ -1111,6 +1203,10 @@ def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, mo
     assert metadata.st_mode & 0o777 == 0o600
     assert (metadata.st_uid, metadata.st_gid) == (test_uid, test_gid)
     assert get_xattr(instructions, "user.hive_context") == label
+    configuration = destination / boot.WORKER_EXECUTOR_CONFIG
+    assert configuration.read_bytes() == boot.worker_executor_config(mcs_pair)
+    assert configuration.stat().st_mode & 0o777 == 0o600
+    assert get_xattr(configuration, "user.hive_context") == label
 
 
 @pytest.mark.parametrize("renewed", (False, True))

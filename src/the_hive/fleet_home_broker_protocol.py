@@ -40,6 +40,7 @@ MAX_CHPB_MCS_CATEGORY = 1023
 CANONICAL_AGENT_HOME = "/run/the-hive-agent/home"
 REVIEW_WORKSPACE_PATH = "/run/the-hive-review-project"
 WORKER_WORKSPACE_PATH = "/run/the-hive-worker-project"
+WORKER_EXECUTOR_ENVIRONMENT_ID = "hive-worker"
 
 
 class ChpbValidationCode(str, Enum):

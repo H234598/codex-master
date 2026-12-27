@@ -77,6 +77,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
 from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
+from the_hive.fleet_worker_executor_endpoint import WORKER_EXECUTOR_CONFIG, worker_executor_config
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
@@ -1357,9 +1358,18 @@ def encode_worker_runtime_order(observed: WorkerRuntimeUse, home: bytes) -> byte
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class WorkerExecutorBinding:
+    permissions: WorkerPermissionReceipt
+    mcs_pair: str
+    executable_fd: int
+    runtime_fd: int
+
+
 def bind_worker_project_once(
     raw: bytes, *,
-    bind: Callable[[WorkerRuntimeUse, int, int, int], bytes],
+    bind: Callable[[WorkerRuntimeUse, int, int, int], bytes] | None = None,
+    bind_executor: Callable[[WorkerRuntimeUse, int, int, int, WorkerExecutorBinding], bytes] | None = None,
     require_broker: Callable[[], None], deadline_ns: int,
 ) -> bytes:
     """Witness the actual systemd main process and pass only its verified descriptors."""
@@ -1372,6 +1382,8 @@ def bind_worker_project_once(
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise root.RootSystemBusError("root_worker_runtime_unverified") from error
+    if (bind is None) == (bind_executor is None):
+        root._fail("root_worker_runtime_unverified")
     post, request = observed.process, observed.project
     mcs_pair = order.identity.mcs_pair
     unit = root.agent_unit_name_for_mcs(mcs_pair)
@@ -1393,7 +1405,7 @@ def bind_worker_project_once(
     ):
         registry = authority.registry
         with registry._lease_current_snapshot() as snapshot:
-            worker, _, ticket = read_worker_project_start(
+            worker, permissions, ticket = read_worker_project_start(
                 snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
                 request.principal_id, assignment_id=request.assignment_id,
             )
@@ -1417,9 +1429,73 @@ def bind_worker_project_once(
                     root._fail("root_worker_runtime_unverified")
 
             revalidate()
-            result = bind(observed, worker_fd, group_fd, workspace_fd)
+            if bind_executor is None:
+                assert bind is not None
+                result = bind(observed, worker_fd, group_fd, workspace_fd)
+            else:
+                from the_hive.fleet_agent_launcher import _check_v2_program
+
+                with process._lease(partial(os.open, "exe", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)) as program:
+                    executable = os.fstat(program)
+                    mode = stat.S_IMODE(executable.st_mode)
+                    if mode not in (0o555, 0o755):
+                        root._fail("root_worker_runtime_unverified")
+                    _check_v2_program(program, order.executable, mode)
+                    result = bind_executor(
+                        observed, worker_fd, group_fd, workspace_fd, WorkerExecutorBinding(
+                            permissions, mcs_pair, program, authority.runtime_fd,
+                        ),
+                    )
+                    if not os.path.samestat(executable, os.stat("exe", dir_fd=proc_fd)):
+                        root._fail("root_worker_runtime_unverified")
             revalidate()
             return result
+
+
+def admit_worker_executor(
+    pid: int, worker: root.Pid1PostStart, group_fd: int, *, require_current: Callable[[], None],
+    project_gid: int | None = None,
+) -> None:
+    """Put the held executor in the verified Worker cgroup before it can fork."""
+    if type(pid) is not int or pid <= 1 or pid == worker.main_process.pid:
+        root._fail("root_worker_executor_scope_unverified")
+    if project_gid is not None and (type(project_gid) is not int or not 1 <= project_gid < 2**32 - 1):
+        root._fail("root_worker_executor_scope_unverified")
+    allowed_groups = tuple(sorted({worker.agent_gid, project_gid} if project_gid is not None else {worker.agent_gid}))
+    control_group = f"/system.slice/{worker.unit_name}"
+    expected_group = (worker.cgroup_dev, worker.cgroup_ino)
+    process = root._NativePid1ProcessOperations()
+    with (
+        process.lease_pidfd(pid) as pidfd,
+        process.lease_proc_root() as proc_root,
+        process.lease_proc_pid(proc_root, pid) as proc_fd,
+        process.lease_cgroup_root() as cgroup_root,
+        process.lease_cgroup(cgroup_root, control_group) as current_group,
+    ):
+        require_current()
+        root._require_control2_pidfd(pidfd, pid)
+        before = process.read_pid1_start_proc(proc_fd)
+        if (
+            process.cgroup_identity(group_fd) != expected_group
+            or process.cgroup_identity(current_group) != expected_group
+            or (before.effective_uid, before.effective_gid) != (worker.agent_uid, worker.agent_gid)
+            or process.read_proc_groups(proc_fd) != allowed_groups
+        ):
+            root._fail("root_worker_executor_scope_unverified")
+        payload = f"{pid}\n".encode("ascii")
+        fd = os.open("cgroup.procs", os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=group_fd)
+        try:
+            if os.write(fd, payload) != len(payload):
+                root._fail("root_worker_executor_scope_unverified")
+        finally:
+            os.close(fd)
+        observed = process.read_pid1_start_proc(proc_fd)
+        if observed != root._Pid1StartProcObservation(
+            before.start_time, worker.agent_uid, worker.agent_gid, control_group,
+        ):
+            root._fail("root_worker_executor_scope_unverified")
+        root._require_control2_pidfd(pidfd, pid)
+        require_current()
 
 
 def encode_worker_return_order(release: ControlReleaseSpecV2, request: WorkerProjectReturn) -> bytes:
@@ -2581,6 +2657,14 @@ def _publish_worker_home(
         root._fail("root_worker_home_scope_unverified")
 
     def seal_worker(home_fd: int, boot: str, auth: _StagedV1CanaryAuth) -> None:
+        uid = gid = _STATE_DIRECTORY_BACKING_ID
+        filesystem = LocalFleetHomeV2Filesystem()
+        with filesystem.lease_written_file_at(
+            home_fd, WORKER_EXECUTOR_CONFIG, worker_executor_config(mcs_pair), 0o600, uid, gid,
+        ) as config:
+            label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}\0".encode("ascii")
+            os.setxattr(config, "security.selinux", label)
+            os.fsync(config)
         os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
 
     boot, original, auth = _publish_managed_home(
@@ -2725,12 +2809,16 @@ def _discard_worker_home(
         with _open_at(parent_fd, target, flags) as home_fd:
             require_owned(home_fd)
             names = set(os.listdir(home_fd))
-            if not grave_absent or names not in ({"auth.json"}, {"auth.json", "AGENTS.md"}):
+            if not grave_absent or "auth.json" not in names or names - {"auth.json", "AGENTS.md", WORKER_EXECUTOR_CONFIG}:
                 root._fail("root_worker_home_scope_unverified")
             owner = (expected.uid, expected.gid)
             _check_v2_staged_auth_file(home_fd, committed.auth.auth_sha256, mcs_pair, owner=owner)
             if "AGENTS.md" in names:
                 _check_unstarted_worker_instructions(home_fd, owner, mcs_pair)
+            if WORKER_EXECUTOR_CONFIG in names:
+                from the_hive.fleet_worker_executor_endpoint import require_worker_executor_config
+
+                require_worker_executor_config(home_fd, mcs_pair, *owner)
     else:
         with _open_at(parent_fd, grave, flags) as grave_fd:
             if not filesystem._lstat_absent(grave_fd, "root"):

@@ -4,12 +4,91 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_executor_bind_passes_listener_and_releases_it_when_the_worker_ends(self):
+        from concurrent.futures import Future
+        from contextlib import contextmanager, nullcontext
+        import socket
+        from time import monotonic_ns
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
+        from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff as wire, native_mcp_service
+        from the_hive import native_worker_project_owner as project_owner
+        from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
+
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        proof = fleet_v1_boot_owner.WorkerExecutorBinding(WorkerPermissionReceipt("a" * 64, 4), "c1,c9", 24, 25)
+        finished: Future[None] = Future()
+        events = []
+        broker, native = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        listener = socket.socket(socket.AF_UNIX)
+        pidfd = os.pidfd_open(os.getpid())
+
+        def verify_bind(order, *, bind_executor, require_broker, **kwargs):
+            self.assertEqual(order, b"order")
+            require_broker()
+            return bind_executor("observed", 21, 22, 23, proof)
+
+        def bind_runtime(observed, descriptors, deadline, *, prepare_executor, permissions, mcs_pair, **kwargs):
+            self.assertEqual((observed, descriptors[1:]), ("observed", (21, 22, 23)))
+            self.assertEqual((permissions, mcs_pair), (proof.permissions, proof.mcs_pair))
+            prepare_executor("bound", 25, 26, b"plan")
+            return b"bound use"
+
+        @contextmanager
+        def executor(received, *args):
+            self.assertTrue(os.path.samestat(os.fstat(received.fileno()), os.fstat(listener.fileno())))
+            self.assertEqual(args, (os.getpid(), "observed", 21, 22, proof, "bound", 25, 26, b"plan"))
+            events.append("owned")
+            try:
+                yield finished
+            finally:
+                events.append("closed")
+
+        with (
+            listener, broker, native,
+            patch.object(wire, "worker_project_socket_policy_loaded", return_value=True),
+            patch.object(wire, "_require_worker_project_broker", side_effect=lambda _, options: options.peer_credentials()),
+            patch.object(wire, "_require_project_owner_peer"),
+            patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+            patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+            patch.object(fleet_v1_boot_owner, "bind_worker_project_once", side_effect=verify_bind),
+            patch.object(project_owner, "lease_worker_operator_image", return_value=nullcontext(Path("/host-image"))),
+            patch.object(project_owner, "bind_operator_worker_runtime", side_effect=bind_runtime),
+            patch.object(native_mcp_service, "_lease_bound_worker_executor", side_effect=executor),
+        ):
+            try:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                listener.bind(b"")
+                listener.listen(1)
+                native.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                deadline = monotonic_ns() + 5_000_000_000
+                wire.send_worker_owner_request(broker, pidfd, wire.WORKER_BIND_EXECUTOR_FRAME, b"order", deadline_ns=deadline)
+                wire.send_worker_executor_listener(broker, pidfd, listener, deadline_ns=deadline)
+                handler = native_mcp_service._managed_worker_project_owner(
+                    Path("/approved-image"), account, manifest_digest="sha256:" + "a" * 64,
+                )
+                handler(native)
+                self.assertEqual(wire.receive_worker_authorization(broker, pidfd, deadline_ns=deadline), b"bound use")
+                self.assertEqual(events, ["owned"])
+                finished.set_result(None)
+                self.assertEqual(events, ["owned", "closed"])
+            finally:
+                os.close(pidfd)
+
     def test_worker_project_bind_reuses_owner_inputs_for_lookup_and_commit(self):
+        self._exercise_worker_project_bind(scratch=False)
+
+    def test_worker_project_bind_hands_off_source_and_scratch_before_closing_owner_inputs(self):
+        self._exercise_worker_project_bind(scratch=True)
+
+    def _exercise_worker_project_bind(self, *, scratch):
         from contextlib import contextmanager, nullcontext
         from io import BytesIO
         from socket import AF_UNIX, SOCK_SEQPACKET
         from types import SimpleNamespace
-        from unittest.mock import Mock, patch
+        from unittest.mock import Mock, call, patch
 
         from the_hive import native_worker_project_owner as owner
 
@@ -33,30 +112,77 @@ class NativeMcpServiceTests(unittest.TestCase):
             operations.append("bind")
             return lease
 
+        @contextmanager
+        def hold_scratch(runtime, store, bound, *, prepared, permissions, mcs_pair):
+            self.assertIs(store, lifecycle)
+            self.assertIs(bound, lease)
+            self.assertIs(prepared, lease)
+            self.assertEqual((permissions.sha256, permissions.size, mcs_pair), ("a" * 64, 4, "c1,c9"))
+            operations.append("scratch")
+            yield 8, b"plan"
+            operations.append("scratch-closed")
+
+        @contextmanager
+        def hold_source(pending, *, owner_pidfd):
+            self.assertIs(pending, lease)
+            self.assertEqual(owner_pidfd, 4)
+            operations.append("source")
+            yield 10
+            operations.append("source-released")
+
+        def receive_ack(*args, **kwargs):
+            operations.append("ack")
+            return owner._EXECUTOR_SCRATCH_RECEIVED
+
         lifecycle.hold_owner_inputs.side_effect = hold_inputs
         lifecycle.active_use_for_assignment.side_effect = find_lease
         lifecycle.bind_worker_runtime.side_effect = bind_lease
+        lifecycle.lease_worker_source.side_effect = hold_source
         channel = Mock(family=AF_UNIX, type=SOCK_SEQPACKET)
         channel.getsockopt.return_value = owner._CREDENTIALS.pack(42, 0, 0)
+        channel.sendmsg.side_effect = lambda frames, *_: len(frames[0])
         output = BytesIO()
+        arguments = ["bind", "3", "4", "5", "6", "7"]
+        if scratch:
+            arguments += ["--executor-scratch", "1234", "c1,c9", "a" * 64, "4"]
         process = SimpleNamespace(
-            flags=SimpleNamespace(isolated=1), argv=["bind", "3", "4", "5", "6", "7"],
+            flags=SimpleNamespace(isolated=1), argv=arguments,
             stdin=SimpleNamespace(buffer=BytesIO(b"observed")), stdout=SimpleNamespace(buffer=output),
         )
         with (
             patch.object(owner, "sys", process),
             patch.object(owner.os, "geteuid", return_value=1000),
             patch.object(owner.os, "set_inheritable"),
+            patch.object(owner.os, "dup", return_value=11) as duplicate,
+            patch.object(owner.os, "close") as close,
             patch.object(owner.socket, "socket", return_value=nullcontext(channel)),
             patch.object(owner.WorkerRuntimeUse, "decode", return_value=observed),
             patch.object(owner.WorkerProjectHandoff, "from_lease", return_value=request),
             patch.object(owner, "_worker_project_runtime", return_value=nullcontext(SimpleNamespace(state=object()))),
             patch.object(owner, "WorktreeLifecycleStore", return_value=lifecycle),
             patch.object(owner, "_encode_lease", return_value=b"bound"),
+            patch.object(owner, "_hold_socket_peer_pidfd", return_value=nullcontext(9)),
+            patch.object(owner, "_lease_worker_executor_producer", side_effect=hold_scratch),
+            patch.object(owner, "_receive_peer_packet", side_effect=receive_ack),
+            patch.object(owner, "_live_identity"),
+            patch.object(owner, "_wait"),
+            patch.object(owner, "send_worker_permission_bytes") as permissions,
         ):
             self.assertEqual(owner.serve_project_bind_child(), 0)
-        self.assertEqual(operations, ["open", "lookup", "bind", "close"])
-        self.assertEqual(output.getvalue(), b"bound")
+        prefix = ["open", "lookup", "source", "source-released"] if scratch else ["open", "lookup"]
+        tail = ["scratch", "ack", "scratch-closed", "close"] if scratch else ["close"]
+        self.assertEqual(operations, [*prefix, "bind", *tail])
+        self.assertEqual(output.getvalue(), b"" if scratch else b"bound")
+        if scratch:
+            rights = [(owner.socket.SOL_SOCKET, owner.socket.SCM_RIGHTS, owner.pack("=i", 8))]
+            source_rights = [(owner.socket.SOL_SOCKET, owner.socket.SCM_RIGHTS, owner.pack("=i", 11))]
+            self.assertEqual(channel.sendmsg.call_args_list, [
+                call([b"bound"], rights, owner.socket.MSG_DONTWAIT),
+                call([owner._EXECUTOR_PROJECT_SOURCE], source_rights, owner.socket.MSG_DONTWAIT),
+            ])
+            duplicate.assert_called_once_with(10)
+            close.assert_called_once_with(11)
+            permissions.assert_called_once_with(channel, 9, b"plan", deadline_ns=1234)
 
     def test_worker_project_plan_child_reports_only_classified_failures(self):
         from io import BytesIO

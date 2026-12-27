@@ -2854,6 +2854,7 @@ class WorktreeLifecycleStore:
         project_id: str,
         run_id: str,
         now: int,
+        reuse_existing: bool = False,
     ) -> Path:
         """Create a lease-bound producer under the registered project Disk run."""
         if (
@@ -2891,6 +2892,22 @@ class WorktreeLifecycleStore:
             if sum(row == expected for row in tree["active_uses"]) != 1:
                 raise WorktreeLifecycleError("use_lease_stale")
             location = access.location("tmp/disk", object_id=run_id)
+            if reuse_existing:
+                # Retries may borrow the same registered object for this
+                # exact lease and run. A missing or replaced object remains
+                # a lifecycle discrepancy rather than gaining new identity.
+                producers = [
+                    row for row in tree["temporary_producers"]
+                    if row["lease_id"] == lease.lease_id and row["ended_at"] is None
+                    and Path(row["path"]).parent == location.canonical_path
+                ]
+                if producers:
+                    if len(producers) != 1 or location.relative_parts:
+                        raise WorktreeLifecycleError("temporary_producer_identity_invalid")
+                    producer = Path(producers[0]["path"])
+                    self._require_temporary_producer_identity(producer, producers[0])
+                    location.revalidate()
+                    return producer
             descriptor = os.dup(location.dir_fd)
             try:
                 for component in location.relative_parts:
@@ -3017,6 +3034,7 @@ class WorktreeLifecycleStore:
         run_id: str,
         producer_path: Path,
         native_association: NativeAssociation | None = None,
+        producer_fd: int | None = None,
     ) -> None:
         """Check the original lease, source and Disk object before a native effect."""
         if (
@@ -3078,25 +3096,62 @@ class WorktreeLifecycleStore:
             location = access.location("tmp/disk", object_id=run_id)
             if len(rows) != 1 or producer_path.parent != location.canonical_path:
                 raise WorktreeLifecycleError("temporary_producer_identity_invalid")
-            try:
-                info = producer_path.stat(follow_symlinks=False)
-                valid = (
-                    producer_path.resolve(strict=True) == producer_path
-                    and stat.S_ISDIR(info.st_mode)
-                    and info.st_uid == os.geteuid()
-                    and stat.S_IMODE(info.st_mode) == 0o700
-                    and (info.st_dev, info.st_ino)
-                    == (rows[0]["device"], rows[0]["inode"])
-                    and _mount_id(producer_path) == rows[0]["mount_id"]
-                    and _mount_id(producer_path.parent) == rows[0]["mount_id"]
-                )
-            except OSError as exc:
-                raise WorktreeLifecycleError(
-                    "temporary_producer_identity_invalid"
-                ) from exc
-            if not valid:
-                raise WorktreeLifecycleError("temporary_producer_identity_invalid")
+            self._require_temporary_producer_identity(producer_path, rows[0], producer_fd=producer_fd)
             location.revalidate()
+
+    @staticmethod
+    def _require_temporary_producer_identity(
+        path: Path, record: Mapping[str, object], *, producer_fd: int | None = None,
+    ) -> None:
+        try:
+            info = path.stat(follow_symlinks=False)
+            valid = (
+                path.resolve(strict=True) == path
+                and stat.S_ISDIR(info.st_mode)
+                and info.st_uid == os.geteuid()
+                and stat.S_IMODE(info.st_mode) == 0o700
+                and (info.st_dev, info.st_ino) == (record["device"], record["inode"])
+                and _mount_id(path) == record["mount_id"]
+                and _mount_id(path.parent) == record["mount_id"]
+            )
+            if producer_fd is not None:
+                valid = (
+                    valid
+                    and os.path.samestat(info, os.fstat(producer_fd))
+                    and _mount_id(path, project_fd=producer_fd) == record["mount_id"]
+                )
+        except OSError as exc:
+            raise WorktreeLifecycleError("temporary_producer_identity_invalid") from exc
+        if not valid:
+            raise WorktreeLifecycleError("temporary_producer_identity_invalid")
+
+    @contextmanager
+    def lease_temporary_producer_fd(
+        self, lease: UseLease, registry: RepositoryRegistry, *,
+        access: StorageAccess, project_id: str, run_id: str, producer_path: Path,
+    ) -> Iterator[int]:
+        """Borrow the recorded disk producer without reopening it by absolute name."""
+        if (
+            type(access) is not StorageAccess
+            or not isinstance(producer_path, Path)
+            or producer_path.name in {"", ".", ".."}
+        ):
+            raise WorktreeLifecycleError("temporary_producer_identity_invalid")
+        try:
+            location = access.location("tmp/disk", object_id=run_id)
+            if location.relative_parts or producer_path.parent != location.canonical_path:
+                raise WorktreeLifecycleError("temporary_producer_identity_invalid")
+            descriptor = os.open(producer_path.name, _DIRECTORY_FLAGS, dir_fd=location.dir_fd)
+        except OSError as exc:
+            raise WorktreeLifecycleError("temporary_producer_identity_invalid") from exc
+        try:
+            self.revalidate_temporary_producer(
+                lease, registry, access=access, project_id=project_id, run_id=run_id,
+                producer_path=producer_path, producer_fd=descriptor,
+            )
+            yield descriptor
+        finally:
+            os.close(descriptor)
             _validate_live_binding(lease.binding)
 
     def temporary_producers(

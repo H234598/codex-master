@@ -2126,19 +2126,30 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
         assert list(parent.iterdir()) == []
 
 
-@pytest.mark.parametrize("writable_available", [True, False])
-def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_path, writable_available):
+@pytest.mark.parametrize("writable_view", ["current", "missing", "replaced_file"])
+def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_path, writable_view):
     observed_mounts = []
     grants = []
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "task.txt"
+    target.touch()
     with ExitStack() as held:
         runtime = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
         held.callback(os.close, runtime)
         info = os.fstat(runtime)
         directory = DirectoryIdentity(info.st_dev, info.st_ino, stat.S_IFDIR | 0o750)
-        view = DirectoryIdentity(27, 38, stat.S_IFDIR | 0o750)
+        project_info = project.stat()
+        view = DirectoryIdentity(project_info.st_dev, project_info.st_ino, project_info.st_mode)
+        task = target.stat()
         workspace = system_bus.NativeWorkerWorkspace(
-            "/run/the-hive-worker-project", (), tmp_path, (view.dev, view.ino),
+            "/run/the-hive-worker-project",
+            (("/run/the-hive-worker-project/task.txt", task.st_dev, task.st_ino, "file"),),
+            project, (view.dev, view.ino),
         )
+        if writable_view == "replaced_file":
+            target.rename(project / "retired.txt")
+            target.touch()
         stdio = SimpleNamespace(worker_project=(view, workspace), directory=directory, group_id=123)
         binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair="c1,c9"))
         attempt = SimpleNamespace(
@@ -2160,24 +2171,33 @@ def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_pa
         def mount(fd, mcs_pair, expected, *, writable=False):
             assert (fd, mcs_pair, expected) == (runtime, "c1,c9", view)
             observed_mounts.append(("open", writable))
-            if writable and not writable_available:
+            if writable and writable_view == "missing":
                 raise ValueError("unverified Worker view")
+            descriptor = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                yield 56 if writable else 55
+                yield descriptor
             finally:
+                os.close(descriptor)
                 observed_mounts.append(("close", writable))
 
         monkeypatch.setattr(system_bus, "lease_worker_project_mount", mount)
         lease = system_bus._RootAgentStartAttempt._lease_worker_project(attempt, binding)
-        if writable_available:
+        if writable_view == "current":
             with lease as workspace:
-                assert workspace.source_fd == 55
+                assert os.path.samestat(os.fstat(workspace.source_fd), project_info)
+                root_fd, = workspace.write_root_fds
+                assert os.path.samestat(os.fstat(root_fd), task)
                 assert observed_mounts == [("open", False), ("open", True)]
             assert observed_mounts[-2:] == [("close", True), ("close", False)]
+            with pytest.raises(OSError):
+                os.fstat(root_fd)
         else:
             with pytest.raises(system_bus.RootSystemBusError, match="root_worker_project_mount_unverified"), lease:
                 pytest.fail("the launch consumed a Worker with an unverified writable view")
-            assert observed_mounts == [("open", False), ("open", True), ("close", False)]
+            expected_mounts = [("open", False), ("open", True)]
+            if writable_view == "replaced_file":
+                expected_mounts.append(("close", True))
+            assert observed_mounts == [*expected_mounts, ("close", False)]
         assert grants == [(binding, stdio)]
 
 
@@ -3492,6 +3512,18 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     session = system_bus._RootManagedAgentSession(
         object(), object(), object(), 31, ExitStack(),
     )
+    expected_executor_listener = object()
+
+    @contextmanager
+    def lease_executor_listener(runtime_fd, mcs_pair, group):
+        assert (runtime_fd, mcs_pair, group) == (runtime_fds[0], MCS, 36)
+        events.append("executor socket open")
+        try:
+            yield expected_executor_listener
+        finally:
+            events.append("executor socket closed")
+
+    monkeypatch.setattr(system_bus, "lease_worker_executor_listener", lease_executor_listener)
     buses = iter(("observe", "jobs", "relay"))
 
     @contextmanager
@@ -3590,9 +3622,10 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     )
     bound_use = object()
 
-    def bind_worker(self, use, running, *, binding, deadline_ns):
+    def bind_worker(self, use, running, *, binding, executor_listener, deadline_ns):
         assert self is proof and use is prepared_use and running is session
         assert binding is source._binding and deadline_ns == deadline
+        assert executor_listener is expected_executor_listener
         events.append("worktree bound")
         return bound_use
 
@@ -3625,7 +3658,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         assert session.observe_worker_family_end is None
     assert events == [
         "observe opened", "jobs opened", "relay opened", "relay open", "runner started",
-        *(["worktree bound"] if role == "worker" else []),
+        *(["executor socket open", "worktree bound"] if role == "worker" else []),
         "attempt released", "jobs closed", "observe closed",
     ]
     assert len(runtime_fds) == 1
@@ -3633,7 +3666,10 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     session.close()
     with pytest.raises(OSError):
         os.fstat(runtime_fds[0])
-    assert events[-2:] == ["relay stopped", "relay closed"]
+    ended = ["relay stopped", "relay closed"]
+    if role == "worker":
+        ended.insert(0, "executor socket closed")
+    assert events[-len(ended):] == ended
 
 
 @pytest.mark.parametrize(
@@ -6879,7 +6915,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         def verify_managed_thread(
             stream, credentials, selection, mcs_pair, *, agent_id, resume_thread_id,
             deadline_ns, cancelled, authorize, review_workspace, worker_workspace,
-            teamlead_worker_orders,
+            teamlead_worker_orders, defer_worker_executor,
         ):
             from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
@@ -6888,6 +6924,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert agent_id == principal.principal_id
             assert resume_thread_id is None
             assert not review_workspace and worker_workspace is None
+            assert not defer_worker_executor
             assert teamlead_worker_orders is True
             assert deadline_ns > monotonic_ns() and not cancelled.is_set()
             assert manager.reference_held and not stdio_path.exists()

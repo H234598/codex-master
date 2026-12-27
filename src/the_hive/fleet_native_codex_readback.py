@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from secrets import token_hex
 import select
 import socket
+import stat
 import struct
 from threading import Event
 from time import monotonic_ns
@@ -20,6 +21,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
     DirectoryIdentity,
     REVIEW_WORKSPACE_PATH,
+    WORKER_EXECUTOR_ENVIRONMENT_ID,
     WORKER_WORKSPACE_PATH,
     _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
     agent_start_home_path_for_mcs,
@@ -39,6 +41,7 @@ from the_hive.native_original import (
     NATIVE_WRITE_PERMISSION_BASE,
     NATIVE_WRITE_PERMISSION_PROFILE,
     NativeBindingError,
+    lease_native_write_roots,
     native_write_filesystem,
     resolve_native_write_roots,
     worker_project_write_labels,
@@ -79,6 +82,7 @@ class NativeCodexManagedThread:
     review_workspace: bool = False
     teamlead_worker_orders: bool = False
     pending_worker_tool_status: str | None = None
+    worker_executor_workspace: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -111,19 +115,23 @@ def _authorized_frame(message: dict[str, object]) -> bytes:
 
 def _turn_request(
     request_id: str, thread_id: str, selection: AgentStartCodexSelection, text: str,
+    *, worker_executor_workspace: str | None = None,
 ) -> dict[str, object]:
     if type(text) is not str or not text.strip():
         _readback_error()
-    return {
-        "id": request_id,
-        "method": "turn/start",
-        "params": {
-            "threadId": thread_id,
-            "model": selection.model,
-            "effort": selection.reasoning,
-            "input": [{"type": "text", "text": text, "text_elements": []}],
-        },
+    params: dict[str, object] = {
+        "threadId": thread_id,
+        "model": selection.model,
+        "effort": selection.reasoning,
+        "input": [{"type": "text", "text": text, "text_elements": []}],
     }
+    if worker_executor_workspace is not None:
+        params["environments"] = [{
+            "environmentId": WORKER_EXECUTOR_ENVIRONMENT_ID,
+            "cwd": worker_executor_workspace,
+            "runtimeWorkspaceRoots": [worker_executor_workspace],
+        }]
+    return {"id": request_id, "method": "turn/start", "params": params}
 
 
 def require_native_review_input_fits(selection: AgentStartCodexSelection, text: str) -> None:
@@ -142,6 +150,28 @@ def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
 
 def _invalid_constant(_: str) -> None:
     _readback_error()
+
+
+def receive_credentialed_bytes(
+    channel: socket.socket, credentials: tuple[int, int, int], limit: int, *, flags: int = 0,
+) -> bytes:
+    data, ancillary, received_flags, _ = channel.recvmsg(
+        limit, socket.CMSG_SPACE(_CREDENTIALS.size), flags | socket.MSG_CMSG_CLOEXEC,
+    )
+    # Close any unexpected descriptors even when the kernel truncated ancillary data.
+    for level, kind, value in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            for (fd,) in struct.iter_unpack("=i", value):
+                os.close(fd)
+    if received_flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+        _readback_error()
+    # Linux can attach a zero-PID credential record at stream EOF. Only
+    # nonempty application data must carry the authenticated sender.
+    if data and ancillary != [
+        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, _CREDENTIALS.pack(*credentials)),
+    ]:
+        _readback_error()
+    return data
 
 
 class _NativeReadbackExchange:
@@ -225,31 +255,12 @@ class _NativeReadbackExchange:
         while True:
             self._wait(select.POLLIN)
             try:
-                data, ancillary, flags, _ = self._channel.recvmsg(
-                    limit,
-                    socket.CMSG_SPACE(_CREDENTIALS.size),
-                    socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+                data = receive_credentialed_bytes(
+                    self._channel, self._credentials, limit, flags=socket.MSG_DONTWAIT,
                 )
             except BlockingIOError:
                 continue
-            # The ancillary buffer has exactly room for Linux's preceding
-            # SCM_CREDENTIALS. Reject truncation and close any unexpected FD
-            # delivered by the kernel on a different message layout.
-            for level, kind, value in ancillary:
-                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                    for fd in struct.iter_unpack("=i", value):
-                        os.close(fd[0])
-            if (
-                not data
-                or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-                or len(ancillary) != 1
-                or ancillary[0]
-                != (
-                    socket.SOL_SOCKET,
-                    socket.SCM_CREDENTIALS,
-                    _CREDENTIALS.pack(*self._credentials),
-                )
-            ):
+            if not data:
                 _readback_error()
             return data
 
@@ -306,9 +317,14 @@ class _NativeReadbackExchange:
         selection: AgentStartCodexSelection,
         text: str,
         authorize: Callable[[], AbstractContextManager[None]],
+        *,
+        worker_executor_workspace: str | None = None,
     ) -> str:
         request_id = token_hex(16)
-        self.send_authorized(_turn_request(request_id, thread_id, selection, text), authorize)
+        self.send_authorized(
+            _turn_request(request_id, thread_id, selection, text, worker_executor_workspace=worker_executor_workspace),
+            authorize,
+        )
         return request_id
 
 
@@ -490,6 +506,15 @@ class NativeWorkerWorkspace:
     source: Path
     source_identity: tuple[int, int]
     source_fd: int | None = None
+    write_root_fds: tuple[int, ...] | None = None
+
+    @contextmanager
+    def lease_writable_roots(self, descriptor: int) -> Iterator[tuple[int, ...]]:
+        """Pin the approved nodes from the verified writable side of the project mount."""
+        if type(descriptor) is not int or descriptor <= 2:
+            _readback_error()
+        with _lease_worker_workspace_roots(self, descriptor) as observed:
+            yield tuple(fd for _root, fd in observed)
 
     @classmethod
     def from_project_view(
@@ -654,13 +679,14 @@ def _worker_thread_permissions(
 
 def _require_worker_thread_permissions(
     response: dict[str, object], workspace: NativeWorkerWorkspace,
+    *, defer_worker_executor: bool = False,
 ) -> None:
     profile = response.get("activePermissionProfile")
     sandbox = response.get("sandbox")
     if (
         profile != {"id": NATIVE_WRITE_PERMISSION_PROFILE, "extends": NATIVE_WRITE_PERMISSION_BASE}
         or response.get("approvalPolicy") != "never"
-        or response.get("runtimeWorkspaceRoots") != [workspace.path]
+        or response.get("runtimeWorkspaceRoots") != ([] if defer_worker_executor else [workspace.path])
         or type(sandbox) is not dict
         or sandbox.get("type") != "workspaceWrite"
         or sandbox.get("networkAccess") is not False
@@ -678,7 +704,10 @@ def _require_worker_thread_permissions(
         _readback_error()
 
 
-def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None:
+@contextmanager
+def _lease_worker_workspace_roots(
+    workspace: NativeWorkerWorkspace, descriptor: int | None,
+) -> Iterator[tuple[tuple[tuple[str, int, int, str], int], ...]]:
     project = PurePosixPath(workspace.path)
     if (
         not isinstance(workspace.source, Path)
@@ -688,19 +717,38 @@ def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None
         or any(type(value) is not int for value in workspace.source_identity)
         or workspace.source_identity[0] < 0
         or workspace.source_identity[1] <= 0
-        or (workspace.source_fd is not None and (type(workspace.source_fd) is not int or workspace.source_fd <= 2))
+        or (descriptor is not None and (type(descriptor) is not int or descriptor <= 2))
     ):
         _readback_error()
     relative_paths = tuple(
         PurePosixPath(path).relative_to(project).as_posix()
         for path, _device, _inode, _kind in workspace.write_roots
     )
-    observed = resolve_native_write_roots(
+    with lease_native_write_roots(
         workspace.source, relative_paths, project_identity=workspace.source_identity,
-        project_fd=workspace.source_fd, require_same_mount=True,
-    )
-    if tuple(entry[1:] for entry in observed) != tuple(entry[1:] for entry in workspace.write_roots):
-        _readback_error()
+        project_fd=descriptor, require_same_mount=True,
+    ) as observed:
+        if tuple(root[1:] for root, _fd in observed) != tuple(entry[1:] for entry in workspace.write_roots):
+            _readback_error()
+        yield observed
+
+
+def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None:
+    with _lease_worker_workspace_roots(workspace, workspace.source_fd):
+        if workspace.write_root_fds is None:
+            return
+        if len(workspace.write_root_fds) != len(workspace.write_roots):
+            _readback_error()
+        for descriptor, (_path, device, inode, kind) in zip(
+            workspace.write_root_fds, workspace.write_roots, strict=True,
+        ):
+            expected_type = stat.S_IFDIR if kind == "directory" else stat.S_IFREG
+            info = os.fstat(descriptor)
+            if (
+                (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)) != (device, inode, expected_type)
+                or (kind == "file" and info.st_nlink != 1)
+            ):
+                _readback_error()
 
 
 def _managed_role_parameters(
@@ -749,12 +797,15 @@ def start_managed_thread(
     review_workspace: bool = False,
     worker_workspace: NativeWorkerWorkspace | None = None,
     teamlead_worker_orders: bool = False,
+    defer_worker_executor: bool = False,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
 ) -> NativeCodexManagedThread:
     """Create the declared persistent thread and leave its transport live."""
     try:
+        if defer_worker_executor and (worker_workspace is None or resume_thread_id is not None):
+            _readback_error()
         selection = validate_agent_start_codex_selection(
             selected, principal_id=None if review_workspace else agent_id,
         )
@@ -769,6 +820,10 @@ def start_managed_thread(
         authorize_send = authorize
         if worker_workspace is not None:
             worker_permissions = _worker_thread_permissions(worker_workspace, agent_id)
+            if defer_worker_executor:
+                # The Worker thread can be registered before the Worktree
+                # runtime bind. No local or remote executor is selected yet.
+                worker_permissions["environments"] = []
             _require_worker_workspace_identity(worker_workspace)
             workspace = worker_workspace.path
 
@@ -808,7 +863,9 @@ def start_managed_thread(
             response = exchange.response(ticket, pending=notifications)
             thread_id = _persistent_thread_id(response, selection, workspace)
             if worker_workspace is not None:
-                _require_worker_thread_permissions(response, worker_workspace)
+                _require_worker_thread_permissions(
+                    response, worker_workspace, defer_worker_executor=defer_worker_executor,
+                )
             if resume_thread_id is None:
                 # Naming materializes the deferred rollout without a model turn.
                 name_ticket = token_hex(16)
@@ -826,6 +883,7 @@ def start_managed_thread(
             return NativeCodexManagedThread(
                 thread_id, selection, tuple(notifications), bytes(exchange._buffer), review_workspace,
                 teamlead_worker_orders,
+                worker_executor_workspace=workspace if defer_worker_executor else None,
             )
     except (OSError, ValueError, NativeBindingError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
@@ -894,6 +952,7 @@ def _submit_managed_turn(
     authorize: Callable[[], AbstractContextManager[None]],
     agent_pidfd: int | None = None,
     require_worker_tool: bool = False,
+    worker_executor_workspace: str | None = None,
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
     ready_thread = None
@@ -914,7 +973,21 @@ def _submit_managed_turn(
             notifications = list(thread.notifications) if require_worker_tool else []
             if require_worker_tool:
                 ready_thread = _require_teamlead_worker_order_tool(exchange, thread, notifications)
-            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize_send)
+            if worker_executor_workspace is not None:
+                probe = token_hex(16)
+                exchange.send_authorized(
+                    {"id": probe, "method": "environment/info", "params": {
+                        "environmentId": WORKER_EXECUTOR_ENVIRONMENT_ID,
+                    }},
+                    authorize,
+                )
+                bound = exchange.response(probe, pending=notifications)
+                if bound.get("cwd") != Path(worker_executor_workspace).as_uri():
+                    _readback_error()
+            ticket = exchange.start_turn(
+                thread.thread_id, thread.selection, task, authorize_send,
+                worker_executor_workspace=worker_executor_workspace,
+            )
             turn = exchange.response(ticket, pending=notifications).get("turn")
             turn_id = turn.get("id") if type(turn) is dict else None
             if (
@@ -950,6 +1023,7 @@ def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_n
         _readback_error()
     return _submit_managed_turn(
         channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+        worker_executor_workspace=thread.worker_executor_workspace,
     )
 
 

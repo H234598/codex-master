@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import select
 import socket
+import stat
 from struct import Struct, iter_unpack
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live, _send, _wait
@@ -35,6 +36,7 @@ WORKER_PLAN_PROJECT_FRAME = b"W"
 WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE = b"worktree_disk_reserve_unavailable"
 WORKER_PROJECT_PLAN_FAILED_EXIT = 78
 WORKER_BIND_PROJECT_FRAME = b"B"
+WORKER_BIND_EXECUTOR_FRAME = b"E"
 WORKER_RETURN_PROJECT_FRAME = b"T"
 WORKER_CAPACITY_FRAME = b"K"
 WORKER_CAPACITY_REQUEST = b"worker-capacity"
@@ -44,12 +46,14 @@ WORKER_CAPACITY_READY = b"capacity-ready"
 WORKER_CAPACITY_UNAVAILABLE = b"capacity-unavailable"
 _OWNER_REQUEST_FRAMES = (
     WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME, WORKER_AUTHORIZATION_FRAME,
-    WORKER_PLAN_PROJECT_FRAME, WORKER_BIND_PROJECT_FRAME, WORKER_RETURN_PROJECT_FRAME, WORKER_CAPACITY_FRAME,
+    WORKER_PLAN_PROJECT_FRAME, WORKER_BIND_PROJECT_FRAME, WORKER_BIND_EXECUTOR_FRAME,
+    WORKER_RETURN_PROJECT_FRAME, WORKER_CAPACITY_FRAME,
     TEAMLEAD_RUNNER_PREPARE_FRAME,
 )
 _AUTHORIZATION_SIZE = Struct("!I")
 _PERMISSION_CHUNK_BYTES = 32768
 _PERMISSION_FRAME = b"P"
+_EXECUTOR_LISTENER_FRAME = b"E"
 ROOT_WORKER_PROJECT_SOCKET = Path("/run/the-hive/worker-project-owner.sock")
 _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
 _OWNER_FILE_CONTEXT = b"system_u:object_r:the_hive_worker_owner_socket_t:s0"
@@ -409,6 +413,47 @@ def lease_project_peer_fd(
             raise WorkerProjectHandoffError("worker_project_handoff_invalid")
         _require_live(peer_pidfd)
         yield raw, received_fds[0]
+
+
+def _require_worker_executor_listener(listener: socket.socket) -> None:
+    if (
+        listener.family != socket.AF_UNIX
+        or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+        or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+        or listener.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1
+    ):
+        raise WorkerProjectHandoffError("worker_project_executor_listener_unverified")
+
+
+def send_worker_executor_listener(
+    connection: socket.socket, owner_pidfd: int, listener: socket.socket, *, deadline_ns: int,
+) -> None:
+    """Pass the already installed listener over the authenticated owner channel."""
+    _require_project_owner_peer(connection)
+    _require_worker_executor_listener(listener)
+    with _hold_socket_peer_pidfd(connection) as peer_pidfd:
+        if pidfs_identity(peer_pidfd) != pidfs_identity(owner_pidfd):
+            raise WorkerProjectHandoffError("worker_project_owner_unverified")
+        _wait(connection, peer_pidfd, select.POLLOUT, deadline_ns)
+        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, _FD.pack(listener.fileno()))]
+        if connection.sendmsg([_EXECUTOR_LISTENER_FRAME], rights,
+                              socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != 1:
+            raise WorkerProjectHandoffError("worker_project_executor_listener_unverified")
+
+
+@contextmanager
+def lease_received_worker_executor_listener(
+    connection: socket.socket, broker_pidfd: int, credentials: tuple[int, int, int], *, deadline_ns: int,
+) -> Iterator[socket.socket]:
+    """Receive one listening socket from the already authenticated broker."""
+    with lease_project_peer_fd(
+        connection, broker_pidfd, credentials, limit=1, deadline_ns=deadline_ns,
+    ) as (raw, descriptor):
+        if raw != _EXECUTOR_LISTENER_FRAME or not stat.S_ISSOCK(os.fstat(descriptor).st_mode):
+            raise WorkerProjectHandoffError("worker_project_executor_listener_unverified")
+        with socket.socket(fileno=os.dup(descriptor)) as listener:
+            _require_worker_executor_listener(listener)
+            yield listener
 
 
 def _read_worker_project_permissions(
