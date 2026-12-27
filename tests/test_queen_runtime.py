@@ -173,6 +173,35 @@ def test_root_starter_reads_the_matching_home_binding(tmp_path, route):
                 )
 
 
+def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path):
+    import socket
+
+    uid = os.geteuid()
+    if uid == 0:
+        pytest.skip("the desktop agent belongs to an unprivileged user")
+    runtime = tmp_path / "runtime"
+    runtime.mkdir(mode=0o700)
+    gcr = runtime / "gcr"
+    gcr.mkdir(mode=0o700)
+    keyring = runtime / "keyring"
+    keyring.mkdir(mode=0o700)
+    canonical = gcr / "ssh"
+    alias = keyring / "ssh"
+    assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+    with socket.socket(socket.AF_UNIX) as agent:
+        gcr_fd = os.open(gcr, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            agent.bind(f"/proc/self/fd/{gcr_fd}/ssh")
+        finally:
+            os.close(gcr_fd)
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(canonical)
+        alias.symlink_to("../gcr/ssh")
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(alias)
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid + 1) is None
+        runtime.chmod(0o750)
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+
+
 def test_queen_launch_pins_each_release_without_replacing_the_home_configuration(
     tmp_path,
 ):
