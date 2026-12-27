@@ -375,6 +375,17 @@ class NativeBeeHookTest(unittest.TestCase):
                     ],
                 }
             ],
+            "SessionStart": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": NATIVE_BEE_EVENT_COMMAND,
+                            "timeout": 120,
+                        }
+                    ],
+                }
+            ],
         }
         default = {
             "hooks": [
