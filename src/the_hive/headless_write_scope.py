@@ -2061,7 +2061,7 @@ class HeadlessWriteScopeStore:
                     break
                 cutoff = section.start()
                 original = data[:cutoff]
-                if original.endswith(b"\\\n"):
+                if original.endswith((b"\\\n", b"\\\r\n")):
                     break
                 prior_config_tokens.append(prefix + hashlib.sha256(original).hexdigest())
         return token, len(data) + len(token)
@@ -2097,9 +2097,19 @@ class HeadlessWriteScopeStore:
                 "create a fresh Masterjet worktree attestation",
             )
         baseline = attestation.git_metadata_digest
+        tracking_baseline = None
+        if allow_tracking_append:
+            branch_ref = self._git(["symbolic-ref", "--quiet", "HEAD"], attestation.worktree_path)
+            if branch_ref.returncode == 0 and not attestation.detached:
+                full_branch = self._bounded_output(
+                    branch_ref.stdout, "Git symbolic HEAD", max_bytes=MAX_PATH_CHARS,
+                ).strip()
+                if full_branch.startswith("refs/heads/") and len(full_branch) > len("refs/heads/"):
+                    tracking_baseline = (baseline, full_branch.removeprefix("refs/heads/"))
+            elif branch_ref.returncode == 1 and attestation.detached:
+                tracking_baseline = (baseline, None)
         current = self._capture_git_metadata_digest(
-            attestation.worktree_path,
-            tracking_baseline=(baseline, attestation.branch) if allow_tracking_append else None,
+            attestation.worktree_path, tracking_baseline=tracking_baseline,
         )
         if current != baseline:
             raise self._failure(
