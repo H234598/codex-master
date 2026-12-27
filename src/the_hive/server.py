@@ -6842,6 +6842,25 @@ def _write_native_agent_registry_guarded(
                     stopped_managed_sessions=stopped_managed_sessions,
                     max_bytes=MAX_NATIVE_AGENT_REGISTRY_BYTES,
                 ) as encoded:
+                    text = encoded.decode("utf-8")
+                    try:
+                        existing = NATIVE_AGENT_REGISTRY_FILE.lstat()
+                        if (
+                            existing.st_uid == os.geteuid()
+                            and stat_module.S_IMODE(existing.st_mode) == 0o600
+                            and existing.st_size == len(encoded)
+                            and read_private_regular_text(
+                                NATIVE_AGENT_REGISTRY_FILE,
+                                MAX_NATIVE_AGENT_REGISTRY_BYTES,
+                                "native agent registry unavailable",
+                                expected_target_stat=existing,
+                            ) == text
+                        ):
+                            # The owner and registry locks are still held. There is
+                            # no file change to enroll in the lifecycle transaction.
+                            return
+                    except (AgentError, OSError):
+                        pass
                     transaction = (
                         lifecycle.native_writer_transaction()
                         if lifecycle is not None
@@ -6858,9 +6877,7 @@ def _write_native_agent_registry_guarded(
                                 raise AgentError(
                                     "native lifecycle protection unavailable"
                                 ) from exc
-                        replace_private_text(
-                            NATIVE_AGENT_REGISTRY_FILE, encoded.decode("utf-8")
-                        )
+                        replace_private_text(NATIVE_AGENT_REGISTRY_FILE, text)
                         if lifecycle is not None:
                             from the_hive.hive.lifecycle_owner import (
                                 HostLifecycleSource,
