@@ -17,6 +17,7 @@ from importlib.util import spec_from_loader
 import json
 import os
 from pathlib import Path
+import re
 import stat
 import sys
 from typing import Any
@@ -53,6 +54,7 @@ _ALLOWLIST_DIRECTORY_PARTS = (
     "v1",
     _ALLOWLIST_DIRECTORY,
 )
+_ARCHIVED_ABI_NAME = re.compile(r"\.v1\.(?:backup-[0-9a-f]{40}|previous-[0-9a-f]{32})")
 _RUNTIME_LAYOUT_RELATIVE = f"{_BUNDLE_DIRECTORY}/src/the_hive/runtime_layout.py"
 _ALLOWED_HOOKS = frozenset({"native_bee_event", "native_spawn_admission"})
 _HOOK_EVENTS = {
@@ -601,6 +603,53 @@ def _plugin_descriptor(plugin_root: Path) -> tuple[dict[str, object], bytes]:
         raise _invalid() from exc
 
 
+def _allowlist_directory_parts(abi_root: Path) -> tuple[str, ...]:
+    if abi_root.name == "v1":
+        return _ALLOWLIST_DIRECTORY_PARTS
+    if not _ARCHIVED_ABI_NAME.fullmatch(abi_root.name):
+        raise _invalid()
+    return (*_ALLOWLIST_DIRECTORY_PARTS[:-2], abi_root.name, _ALLOWLIST_DIRECTORY)
+
+
+def _archived_abi_for_pin(
+    *, abi_root: Path, abi_owner_uid: int, release_root: Path,
+    descriptor: dict[str, object],
+) -> Path:
+    generation = descriptor["generation"]
+    assert isinstance(generation, str)
+    raw = _read_regular(
+        release_root / "generations" / generation / _BUNDLE_DIRECTORY / _DESCRIPTOR_NAME,
+        modes={0o644}, maximum=_MAX_METADATA_BYTES,
+    )
+    allowlist_name = f"{hashlib.sha256(raw).hexdigest()}.json"
+    archive_parent = _open_checked_directory(
+        abi_root.parent, owner_uid=abi_owner_uid, owner_gid=abi_owner_uid,
+        protected_parts=_ALLOWLIST_DIRECTORY_PARTS[:-2],
+    )
+    try:
+        names = sorted(os.listdir(archive_parent))
+    finally:
+        os.close(archive_parent)
+    for name in names:
+        if not _ARCHIVED_ABI_NAME.fullmatch(name):
+            continue
+        archive = abi_root.parent / name
+        try:
+            _read_regular(
+                archive / _ALLOWLIST_DIRECTORY / allowlist_name,
+                modes={0o644}, maximum=_MAX_ALLOWLIST_BYTES,
+                owner_uid=abi_owner_uid, owner_gid=abi_owner_uid,
+                directory_owner_gid=abi_owner_uid,
+                directory_protected_parts=_allowlist_directory_parts(archive),
+            )
+        except HookAbiV1Error as exc:
+            if not isinstance(exc.__cause__, FileNotFoundError):
+                raise
+        else:
+            return archive
+    raise _invalid()
+
+
 def _attest_dispatch_allowlist(
     *,
     abi_root: Path,
@@ -625,7 +674,7 @@ def _attest_dispatch_allowlist(
         owner_uid=abi_owner_uid,
         owner_gid=abi_owner_uid,
         directory_owner_gid=abi_owner_uid,
-        directory_protected_parts=_ALLOWLIST_DIRECTORY_PARTS,
+        directory_protected_parts=_allowlist_directory_parts(abi_root),
     )
     layout_raw = _read_regular(
         bundle_root / "src" / "the_hive" / "runtime_layout.py",
@@ -1128,6 +1177,8 @@ def dispatch_hook_v1(
         descriptor_raw=cache_descriptor_raw,
         root_install_plan=current_plan_raw,
     )
+    if event_name == "PreToolUse":
+        _attest_first_session_start_pointer(release_root=release_root, descriptor=descriptor)
     with _pin_owner_store(current_bundle, current_manifest, companion_raw) as store_type:
         try:
             store = (
@@ -1159,27 +1210,31 @@ def dispatch_hook_v1(
             selected_manifest = current_manifest
         else:
             selected = _binding_descriptor(existing)
-            (
-                selected_bundle,
-                selected_manifest,
-                _selected_companion_raw,
-                selected_descriptor_raw,
-                selected_plan_raw,
-            ) = _attest_release(
-                release_root=release_root,
-                descriptor=selected,
-                abi_root=abi_root,
-                abi_owner_uid=abi_owner_uid,
-            )
-            _attest_dispatch_allowlist(
-                abi_root=abi_root,
-                abi_owner_uid=abi_owner_uid,
-                bundle_root=selected_bundle,
-                manifest=selected_manifest,
-                descriptor=selected,
-                descriptor_raw=selected_descriptor_raw,
-                root_install_plan=selected_plan_raw,
-            )
+            def attest_selected(root: Path) -> tuple[Path, dict[str, Any]]:
+                bundle, manifest, _, raw, plan = _attest_release(
+                    release_root=release_root, descriptor=selected,
+                    abi_root=root, abi_owner_uid=abi_owner_uid,
+                )
+                _attest_dispatch_allowlist(
+                    abi_root=root, abi_owner_uid=abi_owner_uid, bundle_root=bundle,
+                    manifest=manifest, descriptor=selected, descriptor_raw=raw,
+                    root_install_plan=plan,
+                )
+                return bundle, manifest
+
+            try:
+                selected_bundle, selected_manifest = attest_selected(abi_root)
+            except HookAbiV1Error:
+                if (
+                    selected == descriptor
+                    or store.retained_bindings(now_unix_ns=now_unix_ns).get(session_id) != existing
+                ):
+                    raise
+                archive = _archived_abi_for_pin(
+                    abi_root=abi_root, abi_owner_uid=abi_owner_uid,
+                    release_root=release_root, descriptor=selected,
+                )
+                selected_bundle, selected_manifest = attest_selected(archive)
             try:
                 if event_name == "SessionEnd":
                     store.end_session(session_id=session_id, now_unix_ns=now_unix_ns)
@@ -1201,9 +1256,15 @@ def dispatch_hook_v1(
                     )
             except (AttributeError, TypeError, ValueError) as exc:
                 raise _invalid() from exc
-    generation = selected["generation"]
-    manifest_digest = selected["runtime_manifest_digest"]
-    hooks = selected["hooks"]
+    # A retained pin still identifies its lifecycle generation. Admission
+    # hooks enforce the policy of the current, already-attested release.
+    execution = selected
+    if event_name == "PreToolUse":
+        execution = descriptor
+        selected_bundle, selected_manifest = current_bundle, current_manifest
+    generation = execution["generation"]
+    manifest_digest = execution["runtime_manifest_digest"]
+    hooks = execution["hooks"]
     if (
         not isinstance(generation, str)
         or not isinstance(manifest_digest, str)
