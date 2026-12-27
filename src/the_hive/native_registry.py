@@ -275,13 +275,19 @@ def held_registry_encoding(
 ):
     """Keep Pin references locked until the existing Native writer returns."""
     with hold_retained_pin_bindings() as guard:
-        retained_ids = guard.session_ids() if guard is not None else None
+        bindings = guard.session_bindings() if guard is not None else None
+        ended_pins = {
+            session: ended / 1_000_000_000
+            for session, binding in (bindings or {}).items()
+            if (ended := binding["ended_at_unix_ns"]) is not None
+        }
         encoded = _encode_registry_for_write(
             document,
             now=now,
             stopped_managed_sessions=stopped_managed_sessions,
             max_bytes=max_bytes,
-            retained_ids=retained_ids,
+            retained_ids=frozenset(bindings) if bindings is not None else None,
+            ended_pins=ended_pins,
         )
         if guard is not None:
             guard.revalidate()
@@ -359,6 +365,7 @@ def cleanup_registry(
     retained_session_ids,
     stopped_managed_sessions=frozenset(),
     history_limit=HISTORY_LIMIT,
+    ended_pins=None,
 ):
     """Retain protected rows and the newest eligible terminal history.
 
@@ -371,6 +378,8 @@ def cleanup_registry(
     result = normalize_registry(document)
     if result is None:
         raise ValueError("invalid native registry")
+    if ended_pins:
+        _recover_session_end_rows(result, ended_pins, now)
     result["reservations"] = [
         row for row in result["reservations"] if reservation_is_live(row, now)
     ]
@@ -388,6 +397,23 @@ def cleanup_registry(
     return result
 
 
+def _recover_session_end_rows(document, ended_pins, now):
+    """Replay only the registry effects of a durably received SessionEnd."""
+    recovered = {}
+    for session in document["sessions"]:
+        session_id = session["session_id"]
+        ended = ended_pins.get(session_id)
+        if ended is None or not session["updated_at"] < ended <= now:
+            continue
+        if session["activity_state"] == "active":
+            session.update(activity_state="ended", updated_at=ended)
+            recovered[session_id] = ended
+    for agent in document["agents"]:
+        ended = recovered.get(agent["session_id"])
+        if ended is not None and agent["updated_at"] < ended and agent["activity_state"] != "completed":
+            agent.update(activity_state="unconfirmed", updated_at=ended)
+
+
 def encode_registry_for_write(
     document, *, now, stopped_managed_sessions=frozenset(), max_bytes=BYTE_LIMIT
 ):
@@ -401,13 +427,14 @@ def encode_registry_for_write(
 
 
 def _encode_registry_for_write(
-    document, *, now, stopped_managed_sessions, max_bytes, retained_ids
+    document, *, now, stopped_managed_sessions, max_bytes, retained_ids, ended_pins=None
 ):
     cleaned = cleanup_registry(
         document,
         now=now,
         retained_session_ids=retained_ids,
         stopped_managed_sessions=stopped_managed_sessions,
+        ended_pins=ended_pins,
     )
 
     def json_bytes(value):

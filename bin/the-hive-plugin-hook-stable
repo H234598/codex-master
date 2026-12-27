@@ -154,6 +154,12 @@ try:
         stdin_bytes=raw_event,
         now_unix_ns=time.time_ns(),
     )
+    if dispatch_result.session_end_committed:
+        # Codex allows at most three seconds for SessionEnd. The Pin owner
+        # already committed the event. The existing Native writer replays
+        # its advisory registry effects under the held pin.
+        dispatch_result.close()
+        raise SystemExit(0)
     _restore_original_standard_input(dispatch_result.stdin_bytes)
     os.execve(
         "/usr/bin/python3",

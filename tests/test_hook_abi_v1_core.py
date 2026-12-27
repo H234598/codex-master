@@ -241,6 +241,7 @@ def test_core_returns_held_attested_capabilities_and_original_event_bytes(
         assert result.generation == "one"
         assert result.stdin_bytes is payload
         assert result.hook_name == "native_bee_event"
+        assert not result.session_end_committed
         assert os.get_inheritable(result.hook_fd)
         assert os.get_inheritable(result.bundle_fd)
         assert os.read(result.hook_fd, 16)
@@ -251,7 +252,7 @@ def test_core_returns_held_attested_capabilities_and_original_event_bytes(
 def test_core_reactivates_only_pinned_sessionstart_resume(tmp_path: Path) -> None:
     installer, release_root, plugin_root, abi_root, state_root = _fixture(tmp_path)
 
-    def send(event: str, now: int, source: object = None) -> None:
+    def send(event: str, now: int, source: object = None, *, pin_only: bool = False) -> None:
         payload = {"session_id": "session-one", "hook_event_name": event}
         if source is not None:
             payload["source"] = source
@@ -263,6 +264,9 @@ def test_core_reactivates_only_pinned_sessionstart_resume(tmp_path: Path) -> Non
             payload=json.dumps(payload).encode(),
             now=now,
         )
+        assert result.session_end_committed is pin_only
+        if pin_only:
+            assert (result.hook_fd, result.bundle_fd) == (-1, -1)
         result.close()
 
     with pytest.raises(HookAbiV1Error, match="hook_abi_v1_invalid"):
@@ -274,7 +278,7 @@ def test_core_reactivates_only_pinned_sessionstart_resume(tmp_path: Path) -> Non
     send("SessionStart", 10, "startup")
     send("SessionStart", 11, "clear")
     send("SessionStart", 12, "compact")
-    send("SessionEnd", 20)
+    send("SessionEnd", 20, pin_only=True)
     ended = store.bindings()["session-one"]
 
     second = _stage(installer, tmp_path, "two")
@@ -1118,7 +1122,7 @@ def test_core_reads_the_retained_allowlist_for_an_active_pinned_generation(
 @pytest.mark.parametrize(
     "case",
     (
-        "previous", "backup", "duplicate", "resume", "pretool", "concurrent", "expired",
+        "previous", "backup", "duplicate", "resume", "pretool", "concurrent", "expired", "retained_end",
         "missing", "writable_archive", "fresh",
     ),
 )
@@ -1187,13 +1191,19 @@ def test_core_uses_verified_root_archives_only_for_retained_pins(
     elif case == "pretool":
         hook_name = "native_spawn_admission"
         payload = b'{"session_id":"session-one","hook_event_name":"PreToolUse"}'
+    elif case == "retained_end":
+        payload = b'{"session_id":"session-one","hook_event_name":"SessionEnd"}'
     else:
         payload = b'{"session_id":"session-one","hook_event_name":"UserPromptSubmit"}'
     now = 11 + 24 * 60 * 60 * 10**9 if case == "expired" else 20
-    if case in {"previous", "backup", "duplicate", "resume", "pretool", "concurrent"}:
+    if case in {"previous", "backup", "duplicate", "resume", "pretool", "concurrent", "retained_end"}:
         dispatched = _dispatch(**options, payload=payload, now=now, hook_name=hook_name)
         try:
             assert dispatched.generation == ("two" if case == "pretool" else "one")
+            if case == "retained_end":
+                assert not dispatched.session_end_committed
+                assert dispatched.hook_fd > 2
+                assert HookSessionPinStoreV1.open_at(state_root).bindings()["session-one"]["state"] == "ended"
         finally:
             dispatched.close()
     else:
