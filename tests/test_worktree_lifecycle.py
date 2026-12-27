@@ -1483,7 +1483,12 @@ def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
 def test_project_temporary_producer_keeps_run_identity_and_private_disk(
     tmp_path: Path, enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
+    from pathlib import PurePosixPath
+    from the_hive.fleet_worker_project_permissions import (
+        WorkerProjectPermission, _receipt_bytes, persist_worker_permission_plan,
+    )
     from the_hive.native_worker_project_owner import _lease_worker_executor_producer, _worker_artifact_run_id
+    from the_hive.runtime_process import _producer_directory
 
     owner, binding = enrolled_worktree
     store = owner.store
@@ -1503,11 +1508,16 @@ def test_project_temporary_producer_keeps_run_identity_and_private_disk(
     assert producer.is_dir()
     assert disk.stat().st_mode & 0o777 == 0o700
     assert producer.stat().st_mode & 0o777 == 0o700
-    with store.hold_owner_inputs(), _lease_worker_executor_producer(owner.runtime, store, lease) as descriptor:
-        assert os.path.samestat(os.fstat(descriptor), producer.stat())
     registry = owner.runtime.repositories
     project = registry.get("repo-one")
     assert project.common_git_identity is not None
+    mcs_pair = "c1,c9"
+    plan = (
+        WorkerProjectPermission(
+            PurePosixPath("."), (binding.device, binding.inode), 0o700, b"source", None,
+            b"project", None, 0o700,
+        ),
+    )
     with (
         store.hold_owner_inputs(),
         registry.storage_access(
@@ -1515,6 +1525,14 @@ def test_project_temporary_producer_keeps_run_identity_and_private_disk(
             expected_generation=registry.storage_generation,
         ) as access,
     ):
+        artifacts = _producer_directory(access, "artifacts", run_id)
+        receipt = persist_worker_permission_plan(artifacts, lease, mcs_pair, plan)
+        with _lease_worker_executor_producer(
+            owner.runtime, store, lease, prepared=lease, permissions=receipt, mcs_pair=mcs_pair,
+        ) as (descriptor, raw):
+            assert os.path.samestat(os.fstat(descriptor), producer.stat())
+            assert raw == _receipt_bytes(lease, mcs_pair, plan)
+
         def reserve_again():
             return store.create_temporary_producer(
                 lease, registry, access=access, project_id=project.repo_id, run_id=run_id, now=11,

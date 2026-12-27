@@ -3512,14 +3512,14 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     session = system_bus._RootManagedAgentSession(
         object(), object(), object(), 31, ExitStack(),
     )
-    executor_listener = object()
+    expected_executor_listener = object()
 
     @contextmanager
     def lease_executor_listener(runtime_fd, mcs_pair, group):
         assert (runtime_fd, mcs_pair, group) == (runtime_fds[0], MCS, 36)
         events.append("executor socket open")
         try:
-            yield executor_listener
+            yield expected_executor_listener
         finally:
             events.append("executor socket closed")
 
@@ -3622,10 +3622,10 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     )
     bound_use = object()
 
-    def bind_worker(self, use, running, *, binding, deadline_ns):
+    def bind_worker(self, use, running, *, binding, executor_listener, deadline_ns):
         assert self is proof and use is prepared_use and running is session
         assert binding is source._binding and deadline_ns == deadline
-        assert running.worker_executor_listener is executor_listener
+        assert executor_listener is expected_executor_listener
         events.append("worktree bound")
         return bound_use
 
