@@ -22,7 +22,10 @@ from the_hive.runtime_process import G5ScopeIdentity
 from the_hive.worktree_lifecycle import _HOST_RAM_PATH, _STATE_PATH, WorktreeLifecycleStore
 
 
-def test_native_certificate_keeps_one_pin_directory_open(tmp_path):
+@pytest.mark.parametrize("replace_directory", [False, True])
+def test_native_certificate_keeps_one_pin_directory_open(
+    tmp_path, monkeypatch, replace_directory,
+):
     registry = tmp_path / "native.json"
     registry.write_bytes(encode(empty_registry()))
     pin_root = tmp_path / "pins"
@@ -35,9 +38,34 @@ def test_native_certificate_keeps_one_pin_directory_open(tmp_path):
         session_ids=lambda: sessions,
         revalidate=lambda: None,
     )
+    checks = []
+    revalidate_directory = repositories._OpenedDirectory.revalidate
+    revalidate_file = _SourceInput._revalidate_file
+
+    def check_directory(directory):
+        if directory.path == pin_root:
+            checks.append("directory")
+        revalidate_directory(directory)
+
+    def check_file(value):
+        revalidate_file(value)
+        if value.parent.path == pin_root:
+            checks.append("pin")
+            if replace_directory and value.name == _binding_name(sessions[-1]):
+                pin_root.rename(tmp_path / "previous-pins")
+                pin_root.mkdir()
+
+    monkeypatch.setattr(repositories._OpenedDirectory, "revalidate", check_directory)
+    monkeypatch.setattr(_SourceInput, "_revalidate_file", check_file)
 
     with ExitStack() as stack:
+        if replace_directory:
+            with pytest.raises(repositories.RepositoryError, match="storage_directory_changed"):
+                owner._capture_native_inputs(registry, pins, stack)
+            assert checks == ["directory", "pin", "pin", "directory"]
+            return
         inputs, pin, _, _, certificate = owner._capture_native_inputs(registry, pins, stack)
+        assert checks == ["directory", "pin", "pin", "directory"]
         assert len(inputs) == len(certificate["files"]) == 3
         assert all(value.parent is pin for value in inputs[1:])
         for value in inputs:

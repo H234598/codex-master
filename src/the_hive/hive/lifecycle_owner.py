@@ -623,8 +623,8 @@ def _capture_native_inputs(native_registry_path, pins, stack):
     inputs = []
     observations = []
 
-    def read(parent, path):
-        value = _SourceInput(parent, path.name)
+    def read(parent, path, *, revalidate_parent=True):
+        value = _SourceInput(parent, path.name, revalidate_parent=revalidate_parent)
         stack.callback(value.close)
         inputs.append(value)
         observations.append({"path": str(path), "stamp": _native_stamp(os.fstat(value.fd)), "digest": digest(value.content)})
@@ -642,8 +642,12 @@ def _capture_native_inputs(native_registry_path, pins, stack):
     pin_root = pins._store.state_root
     directory = _open_data_directory(pin_root)
     stack.callback(directory.close)
+    # The Pin guard holds the same directory while each entry is verified by FD
+    # and by name. Check the directory binding around the entire batch.
+    directory.revalidate()
     for session in sorted(pins.session_ids()):
-        read(directory, pin_root / _binding_name(session))
+        read(directory, pin_root / _binding_name(session), revalidate_parent=False)
+    directory.revalidate()
     info = os.fstat(directory.fd)
     pins.revalidate()
     certificate = {
