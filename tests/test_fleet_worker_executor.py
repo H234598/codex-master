@@ -7,6 +7,7 @@ import socket
 import stat
 import subprocess
 import sys
+from threading import Event
 from time import monotonic_ns
 import tomllib
 
@@ -286,6 +287,22 @@ def test_worker_executor_requires_message_credentials_before_opening_executor():
                 authorize=lambda *_: pytest.fail("unqualified socket was authorized"),
                 open_executor=lambda: pytest.fail("unqualified socket opened an executor"),
             )
+
+
+def test_worker_executor_does_not_open_after_cancellation_during_authorization():
+    stop = Event()
+    connection, peer = socket.socketpair()
+    with connection, peer:
+        connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+
+        def unexpected_executor():
+            pytest.fail("the cancelled relay tried to start an executor")
+
+        relay_worker_executor(
+            connection, Path("/run/the-hive-worker-project"),
+            authorize=lambda *_: stop.set(), open_executor=unexpected_executor, stop=stop,
+        )
+    assert stop.is_set()
 
 
 def test_worker_executor_consumer_serves_only_the_authorized_connector(monkeypatch):

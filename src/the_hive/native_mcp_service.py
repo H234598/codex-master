@@ -310,10 +310,13 @@ def _lease_bound_worker_executor(
                 yield side
 
         require_worker()
-        yield held.enter_context(lease_worker_executor_consumer(
+        with lease_worker_executor_consumer(
             endpoint, worker, Path(workspace.path), authorize=authorize, open_executor=open_executor,
             run_in_mount_namespace=run_worker_executor_mount_operation,
-        ))
+        ) as completion:
+            retained_inputs = held.pop_all()
+            completion.add_done_callback(lambda _: retained_inputs.close())
+            yield completion
 
 
 def _managed_worker_project_owner(

@@ -83,6 +83,8 @@ def relay_worker_executor(
         _live_identity(peer_pidfd, credentials[0])
         authorize(credentials, peer_pidfd)
         _live_identity(peer_pidfd, credentials[0])
+        if stop is not None and stop.is_set():
+            return
         with ExitStack() as cleanup, open_executor() as executor:
             if executor.family != socket.AF_UNIX or executor.type != socket.SOCK_STREAM:
                 raise NativeBindingError("native_worker_executor_transport_unavailable")
