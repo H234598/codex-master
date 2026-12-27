@@ -957,13 +957,65 @@ def _finalize_worker_write_scope(
     raise WorkerProjectHandoffError("worker_project_attribution_unverified")
 
 
-def serve_project_return_child() -> int:
+def _finish_worker_project_return(
+    runtime: "HiveRuntime", request: WorkerProjectReturn, owner_fd: int, restore: Callable[[int, bytes], bool],
+    *, retry_quarantined: bool,
+) -> None:
     from the_hive.fleet_worker_project_permissions import (
         _decode_worker_permission_plan, _read_receipt, _receipt_location, finish_worker_project_use,
     )
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
     from the_hive.server import STATE_ROOT
 
+    lease = request.lease
+    lifecycle = WorktreeLifecycleStore(runtime.state)
+    repositories = [
+        row for row in runtime.repositories._bindings.values()
+        if row.common_git_identity is not None
+        and row.common_git_identity.path == lease.binding.git_common_directory
+    ]
+    if len(repositories) != 1:
+        raise WorkerProjectHandoffError("worker_project_return_unverified")
+    repository = repositories[0]
+    scopes = HeadlessWriteScopeStore(STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories)
+
+    def restore_and_finalize(source: int, raw: bytes) -> bool:
+        if not restore(source, raw):
+            return False
+        _finalize_worker_write_scope(scopes, lease, retry_quarantined=retry_quarantined)
+        return True
+
+    with scopes._locked(repo_id=repository.repo_id):
+        completion = lifecycle.completed_worker_use(lease, retired_pending=request.bound is None)
+        already_returned = completion is not None
+        if request.bound is None or not already_returned:
+            run_id = _worker_artifact_run_id(request.prepared)
+            with runtime.repositories.storage_access(
+                repository.repo_id, common_git_identity=repository.common_git_identity.key,
+                expected_generation=runtime.repositories.storage_generation,
+            ) as access:
+                location = access.location("artifacts", object_id=run_id)
+                if request.bound is None:
+                    # Verify the original slot even on a retry after the project return committed.
+                    raw = _read_receipt(_receipt_location(location, lease), request.permissions)
+                    _decode_worker_permission_plan(raw, lease, request.mcs_pair)
+                    if not already_returned:
+                        completion = lifecycle.finish_retired_pending_worker_use(
+                            lease, owner_pidfd=owner_fd, now=int(time()),
+                            restore=lambda source: restore_and_finalize(source, raw),
+                        )
+                else:
+                    completion = finish_worker_project_use(
+                        lifecycle, request.prepared, request.bound, location, request.permissions,
+                        mcs_pair=request.mcs_pair, restore_project=restore_and_finalize, now=int(time()),
+                    )
+        if already_returned:
+            _finalize_worker_write_scope(scopes, lease, retry_quarantined=retry_quarantined)
+        if completion is None or not completion.confirms(lease):
+            raise WorkerProjectHandoffError("worker_project_return_unverified")
+
+
+def serve_project_return_child() -> int:
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 5 or sys.argv[4] not in {"0", "1"}:
         raise WorkerProjectHandoffError("worker_project_return_unverified")
     channel_fd, owner_fd, deadline = map(int, sys.argv[1:4])
@@ -988,51 +1040,7 @@ def serve_project_return_child() -> int:
             return _receive_peer_packet(channel, credentials, supervisor_pidfd, deadline, limit=2) == b"OK"
 
         with _worker_project_runtime() as runtime:
-            lifecycle = WorktreeLifecycleStore(runtime.state)
-            repositories = [
-                row for row in runtime.repositories._bindings.values()
-                if row.common_git_identity is not None
-                and row.common_git_identity.path == lease.binding.git_common_directory
-            ]
-            if len(repositories) != 1:
-                raise WorkerProjectHandoffError("worker_project_return_unverified")
-            repository = repositories[0]
-            scopes = HeadlessWriteScopeStore(STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories)
-
-            def restore_and_finalize(source: int, raw: bytes) -> bool:
-                if not restore(source, raw):
-                    return False
-                _finalize_worker_write_scope(scopes, lease, retry_quarantined=retry_quarantined)
-                return True
-
-            with scopes._locked(repo_id=repository.repo_id):
-                completion = lifecycle.completed_worker_use(lease, retired_pending=request.bound is None)
-                already_returned = completion is not None
-                if request.bound is None or not already_returned:
-                    run_id = _worker_artifact_run_id(request.prepared)
-                    with runtime.repositories.storage_access(
-                        repository.repo_id, common_git_identity=repository.common_git_identity.key,
-                        expected_generation=runtime.repositories.storage_generation,
-                    ) as access:
-                        location = access.location("artifacts", object_id=run_id)
-                        if request.bound is None:
-                            # Verify the slot in the original receipt even on an idempotent retry.
-                            raw = _read_receipt(_receipt_location(location, lease), request.permissions)
-                            _decode_worker_permission_plan(raw, lease, request.mcs_pair)
-                            if not already_returned:
-                                completion = lifecycle.finish_retired_pending_worker_use(
-                                    lease, owner_pidfd=owner_fd, now=int(time()),
-                                    restore=lambda source: restore_and_finalize(source, raw),
-                                )
-                        else:
-                            completion = finish_worker_project_use(
-                                lifecycle, request.prepared, request.bound, location, request.permissions,
-                                mcs_pair=request.mcs_pair, restore_project=restore_and_finalize, now=int(time()),
-                            )
-                if already_returned:
-                    _finalize_worker_write_scope(scopes, lease, retry_quarantined=retry_quarantined)
-                if completion is None or not completion.confirms(lease):
-                    raise WorkerProjectHandoffError("worker_project_return_unverified")
+            _finish_worker_project_return(runtime, request, owner_fd, restore, retry_quarantined=retry_quarantined)
         _send(channel, supervisor_pidfd, request.completion(), deadline)
         _wait(channel, supervisor_pidfd, select.POLLIN, deadline)
         if channel.recv(1, socket.MSG_DONTWAIT):
