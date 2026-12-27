@@ -1280,7 +1280,8 @@ def dispatch_hook_v1(
         generation=generation,
         runtime_manifest_digest=manifest_digest,
         hook_name=hook_name,
-        session_end_committed=event_name == "SessionEnd",
+        # A retained release may still rely on its own synchronous writer.
+        session_end_committed=event_name == "SessionEnd" and selected == descriptor,
     )
     if not result.session_end_committed:
         # Only hooks that execute import code from the release source tree.
