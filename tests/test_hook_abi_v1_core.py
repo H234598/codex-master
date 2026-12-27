@@ -1124,7 +1124,7 @@ def test_core_reads_the_retained_allowlist_for_an_active_pinned_generation(
     "case",
     (
         "previous", "backup", "duplicate", "resume", "pretool", "concurrent", "expired", "retained_end",
-        "retained_end_no_replay", "retained_end_stale_cache", "missing", "writable_archive", "fresh",
+        "missing", "writable_archive", "fresh",
     ),
 )
 def test_core_uses_verified_root_archives_only_for_retained_pins(
@@ -1192,31 +1192,56 @@ def test_core_uses_verified_root_archives_only_for_retained_pins(
     elif case == "pretool":
         hook_name = "native_spawn_admission"
         payload = b'{"session_id":"session-one","hook_event_name":"PreToolUse"}'
-    elif case.startswith("retained_end"):
-        if case == "retained_end_no_replay":
-            monkeypatch.delattr(native_registry, "SESSION_END_PIN_REPLAY_V1")
-        elif case == "retained_end_stale_cache":
-            _write_pointers(release_root, current="one", previous="two")
+    elif case == "retained_end":
         payload = b'{"session_id":"session-one","hook_event_name":"SessionEnd"}'
     else:
         payload = b'{"session_id":"session-one","hook_event_name":"UserPromptSubmit"}'
     now = 11 + 24 * 60 * 60 * 10**9 if case == "expired" else 20
-    if case in {"previous", "backup", "duplicate", "resume", "pretool", "concurrent"} or case.startswith("retained_end"):
+    if case in {"previous", "backup", "duplicate", "resume", "pretool", "concurrent", "retained_end"}:
         dispatched = _dispatch(**options, payload=payload, now=now, hook_name=hook_name)
         try:
             assert dispatched.generation == ("two" if case == "pretool" else "one")
-            if case.startswith("retained_end"):
-                assert dispatched.session_end_committed is (case == "retained_end")
-                if dispatched.session_end_committed:
-                    assert (dispatched.hook_fd, dispatched.bundle_fd) == (-1, -1)
-                else:
-                    assert dispatched.hook_fd > 2
+            if case == "retained_end":
+                assert dispatched.session_end_committed
+                assert (dispatched.hook_fd, dispatched.bundle_fd) == (-1, -1)
                 assert HookSessionPinStoreV1.open_at(state_root).bindings()["session-one"]["state"] == "ended"
         finally:
             dispatched.close()
     else:
         with pytest.raises(HookAbiV1Error):
             _dispatch(**options, payload=payload, now=now, hook_name=hook_name)
+
+
+@pytest.mark.parametrize("stale_cache", [False, True])
+def test_session_end_keeps_synchronous_writer_without_current_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_cache: bool,
+) -> None:
+    installer, release_root, plugin_root, abi_root, state_root = _fixture(tmp_path)
+    options = dict(
+        release_root=release_root, plugin_root=plugin_root, abi_root=abi_root,
+        state_root=state_root,
+    )
+    _dispatch(
+        **options, payload=b'{"session_id":"session-one","hook_event_name":"SessionStart"}',
+        now=10,
+    ).close()
+    if stale_cache:
+        second = _stage(installer, tmp_path, "two")
+        second.rename(release_root / "generations" / "two")
+        _write_pointers(release_root, current="two", previous="one")
+    else:
+        monkeypatch.delattr(native_registry, "SESSION_END_PIN_REPLAY_V1")
+
+    dispatched = _dispatch(
+        **options, payload=b'{"session_id":"session-one","hook_event_name":"SessionEnd"}',
+        now=20,
+    )
+    try:
+        assert not dispatched.session_end_committed
+        assert dispatched.hook_fd > 2
+        assert HookSessionPinStoreV1.open_at(state_root).bindings()["session-one"]["state"] == "ended"
+    finally:
+        dispatched.close()
 
 
 def test_core_rejects_a_root_plan_core_digest_mismatch_before_dispatch(
