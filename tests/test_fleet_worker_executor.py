@@ -124,6 +124,7 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
     events = []
 
     class Process:
+        pid = 123
         stdin = io.BytesIO()
         stdout = io.BytesIO()
 
@@ -136,7 +137,11 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
             events.append("kill")
 
     def popen(args, *, pass_fds, **kwargs):
-        project_fd, executable_fd, scratch_fd, write_fd = pass_fds
+        project_fd, executable_fd, scratch_fd, write_fd, *gate_fds = pass_fds
+        assert bool(gate_fds) == (identity is not None)
+        if gate_fds:
+            assert args[:4] == ["/usr/bin/python3", "-ISB", "-c", fleet_worker_executor._WAIT_FOR_WORKER_SCOPE]
+            assert args[4] == str(gate_fds[0])
         process_calls.append((args, project_fd, executable_fd, scratch_fd, write_fd))
         assert os.path.samestat(os.fstat(write_fd), granted)
         assert kwargs["env"] == {}
@@ -162,8 +167,10 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
 
     monkeypatch.setattr(fleet_worker_executor.os, "fstat", fstat)
     try:
+        admitted = []
         lease = fleet_worker_executor.lease_worker_executor(
             workspace, project_fd, executable_fd, scratch_fd, identity=identity,
+            admit=admitted.append if identity is not None else None,
         )
         permitted = (effective_uid, identity, scratch_uid) in {(1000, None, 1000), (0, (1234, 1235), 1234)}
         if not permitted:
@@ -172,6 +179,7 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
             assert process_calls == []
             return
         with lease as process:
+            assert admitted == ([] if identity is None else [process.pid])
             [(argv, used_project, used_executable, used_scratch, write_fd)] = process_calls
             assert (used_project, used_executable, used_scratch) == (project_fd, executable_fd, scratch_fd)
             assert {"--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent"} <= set(argv)

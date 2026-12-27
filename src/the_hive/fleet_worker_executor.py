@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 import os
 from pathlib import PurePosixPath
 import secrets
+import socket
 import stat
 import subprocess
 
@@ -29,6 +30,14 @@ WORKER_EXECUTOR_ENVIRONMENT = (
 )
 _SYSTEM_TOOLS = ("/usr/bin", "/usr/lib", "/usr/lib64")
 _RESERVED_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/tmp", "/proc", "/dev", _EXECUTOR_ROOT)
+_WAIT_FOR_WORKER_SCOPE = (
+    "import os, sys\n"
+    "gate = int(sys.argv[1])\n"
+    "if os.read(gate, 2) != b'1':\n"
+    "    raise SystemExit(78)\n"
+    "os.close(gate)\n"
+    "os.execv(sys.argv[2], sys.argv[2:])\n"
+)
 
 
 @contextmanager
@@ -77,12 +86,16 @@ def lease_executor_scratch(producer_fd: int, identity: tuple[int, int]) -> Itera
 def lease_worker_executor(
     workspace: NativeWorkerWorkspace, project_fd: int, executable_fd: int, scratch_fd: int,
     *, identity: tuple[int, int] | None = None,
+    admit: Callable[[int], None] | None = None,
+    transport: socket.socket | None = None,
 ) -> Iterator[subprocess.Popen[bytes]]:
     """Keep the executor's stdio and private PID namespace scoped to one owner.
 
     The caller supplies the approved worktree, pinned Codex executable and
     separate disk scratch already registered to this run. A privileged owner
-    must also supply the verified, unprivileged executor UID and GID.
+    must also supply the verified, unprivileged executor UID and GID. When
+    requested, the child waits for admission to the runtime scope before
+    executing Bubblewrap or starting any descendants.
     """
     project = PurePosixPath(workspace.path)
     if identity is None:
@@ -91,7 +104,7 @@ def lease_worker_executor(
             raise NativeBindingError("native_worker_executor_inputs_unverified")
         drop_credentials = {}
     else:
-        if os.geteuid() != 0 or type(identity) is not tuple or len(identity) != 2:
+        if os.geteuid() != 0 or type(identity) is not tuple or len(identity) != 2 or admit is None:
             raise NativeBindingError("native_worker_executor_inputs_unverified")
         uid, gid = identity
         # Popen applies these in the child before exec. The privileged owner
@@ -107,9 +120,29 @@ def lease_worker_executor(
         or project == PurePosixPath("/run")
         or any(type(fd) is not int or fd <= 2 for fd in (project_fd, executable_fd, scratch_fd))
         or len({project_fd, executable_fd, scratch_fd}) != 3
+        or (
+            transport is not None
+            and (transport.family != socket.AF_UNIX or transport.type != socket.SOCK_STREAM)
+        )
     ):
         raise NativeBindingError("native_worker_executor_inputs_unverified")
-    try:
+    with ExitStack() as lifetime:
+        try:
+            process = _start_worker_executor(
+                workspace, project_fd, executable_fd, scratch_fd, uid, gid,
+                project, drop_credentials, admit=admit, transport=transport, lifetime=lifetime,
+            )
+        except OSError as exc:
+            raise NativeBindingError("native_worker_executor_launch_failed") from exc
+        yield process
+
+
+def _start_worker_executor(
+    workspace: NativeWorkerWorkspace, project_fd: int, executable_fd: int, scratch_fd: int,
+    uid: int, gid: int, project: PurePosixPath, drop_credentials: dict[str, object], *,
+    admit: Callable[[int], None] | None, transport: socket.socket | None, lifetime: ExitStack,
+) -> subprocess.Popen[bytes]:
+    with ExitStack() as gate:
         executable = os.fstat(executable_fd)
         scratch = os.fstat(scratch_fd)
         if (
@@ -148,26 +181,36 @@ def lease_worker_executor(
                 "--remount-ro", "/", "--chdir", workspace.path, "--", _EXECUTOR_PROGRAM,
                 "exec-server", "--listen", "stdio",
             ))
+            pass_fds = (project_fd, executable_fd, scratch_fd, *write_fds)
+            if admit is not None:
+                receive, release = os.pipe2(os.O_CLOEXEC)
+                gate.callback(os.close, receive)
+                gate.callback(os.close, release)
+                argv = ["/usr/bin/python3", "-ISB", "-c", _WAIT_FOR_WORKER_SCOPE, str(receive), *argv]
+                pass_fds = (*pass_fds, receive)
+            stream = subprocess.PIPE if transport is None else transport
             process = subprocess.Popen(
-                argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                env={}, cwd="/", pass_fds=(project_fd, executable_fd, scratch_fd, *write_fds),
+                argv, stdin=stream, stdout=stream,
+                env={}, cwd="/", pass_fds=pass_fds,
                 **drop_credentials,
             )
-    except OSError as exc:
-        raise NativeBindingError("native_worker_executor_launch_failed") from exc
+            lifetime.callback(_reap_worker_executor, process)
+            if admit is not None:
+                admit(process.pid)
+                os.write(release, b"1")
+    return process
 
+
+def _reap_worker_executor(process: subprocess.Popen[bytes]) -> None:
     try:
-        yield process
+        if process.stdin is not None:
+            process.stdin.close()
     finally:
         try:
-            if process.stdin is not None:
-                process.stdin.close()
+            process.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=2)
         finally:
-            try:
-                process.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                process.kill()
-                process.wait(timeout=2)
-            finally:
-                if process.stdout is not None:
-                    process.stdout.close()
+            if process.stdout is not None:
+                process.stdout.close()

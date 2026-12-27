@@ -1051,6 +1051,51 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
         assert forwarded == []
 
 
+@pytest.mark.parametrize("drift", [None, "group", "uid", "extra_group", "membership"])
+def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path, monkeypatch, drift):
+    boot = fleet_v1_boot_owner
+    cgroup = tmp_path / "cgroup.procs"
+    cgroup.touch()
+    unit = boot.root.agent_unit_name_for_mcs("c1,c9")
+    group = f"/system.slice/{unit}"
+    worker = SimpleNamespace(
+        unit_name=unit, main_process=SimpleNamespace(pid=17), agent_uid=10010, agent_gid=10010,
+        cgroup_dev=7, cgroup_ino=8,
+    )
+    observations = iter((
+        boot.root._Pid1StartProcObservation(123, 0 if drift == "uid" else 10010, 10010, "/system.slice/owner"),
+        boot.root._Pid1StartProcObservation(123, 10010, 10010, "/system.slice/owner" if drift == "membership" else group),
+    ))
+    process = SimpleNamespace(
+        lease_pidfd=lambda pid: nullcontext(31),
+        lease_proc_root=lambda: nullcontext(32),
+        lease_proc_pid=lambda fd, pid: nullcontext(33),
+        lease_cgroup_root=lambda: nullcontext(34),
+        lease_cgroup=lambda fd, path: nullcontext(35),
+        read_pid1_start_proc=lambda fd: next(observations),
+        cgroup_identity=lambda fd: (7, 9) if drift == "group" and fd == 35 else (7, 8),
+        read_proc_groups=lambda fd: (0, 10010) if drift == "extra_group" else (10010,),
+    )
+    monkeypatch.setattr(boot.root, "_NativePid1ProcessOperations", lambda: process)
+    monkeypatch.setattr(boot.root, "_require_control2_pidfd", lambda fd, pid: None)
+    checks = []
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        def admit():
+            return boot.admit_worker_executor(18, worker, descriptor, require_current=lambda: checks.append(True))
+
+        if drift is None:
+            admit()
+            assert checks == [True, True]
+        else:
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_executor_scope_unverified"):
+                admit()
+            assert checks == [True]
+        assert cgroup.read_text() == ("18\n" if drift in (None, "membership") else "")
+    finally:
+        os.close(descriptor)
+
+
 def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, monkeypatch):
     boot = fleet_v1_boot_owner
     ticket = replace(_build_harness().ticket, phase=SpawnPhase.PROJECTED)

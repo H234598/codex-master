@@ -1423,6 +1423,48 @@ def bind_worker_project_once(
             return result
 
 
+def admit_worker_executor(
+    pid: int, worker: root.Pid1PostStart, group_fd: int, *, require_current: Callable[[], None],
+) -> None:
+    """Put the held executor in the verified Worker cgroup before it can fork."""
+    if type(pid) is not int or pid <= 1 or pid == worker.main_process.pid:
+        root._fail("root_worker_executor_scope_unverified")
+    control_group = f"/system.slice/{worker.unit_name}"
+    expected_group = (worker.cgroup_dev, worker.cgroup_ino)
+    process = root._NativePid1ProcessOperations()
+    with (
+        process.lease_pidfd(pid) as pidfd,
+        process.lease_proc_root() as proc_root,
+        process.lease_proc_pid(proc_root, pid) as proc_fd,
+        process.lease_cgroup_root() as cgroup_root,
+        process.lease_cgroup(cgroup_root, control_group) as current_group,
+    ):
+        require_current()
+        root._require_control2_pidfd(pidfd, pid)
+        before = process.read_pid1_start_proc(proc_fd)
+        if (
+            process.cgroup_identity(group_fd) != expected_group
+            or process.cgroup_identity(current_group) != expected_group
+            or (before.effective_uid, before.effective_gid) != (worker.agent_uid, worker.agent_gid)
+            or process.read_proc_groups(proc_fd) != (worker.agent_gid,)
+        ):
+            root._fail("root_worker_executor_scope_unverified")
+        payload = f"{pid}\n".encode("ascii")
+        fd = os.open("cgroup.procs", os.O_WRONLY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=group_fd)
+        try:
+            if os.write(fd, payload) != len(payload):
+                root._fail("root_worker_executor_scope_unverified")
+        finally:
+            os.close(fd)
+        observed = process.read_pid1_start_proc(proc_fd)
+        if observed != root._Pid1StartProcObservation(
+            before.start_time, worker.agent_uid, worker.agent_gid, control_group,
+        ):
+            root._fail("root_worker_executor_scope_unverified")
+        root._require_control2_pidfd(pidfd, pid)
+        require_current()
+
+
 def encode_worker_return_order(release: ControlReleaseSpecV2, request: WorkerProjectReturn) -> bytes:
     return json.dumps({
         "release": encode_control_release_v2(release).decode("utf-8"), "return": request.encode().decode("utf-8"),

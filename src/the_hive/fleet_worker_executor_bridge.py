@@ -5,12 +5,10 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, suppress
 import json
-import os
 from pathlib import Path
 import select
 import socket
 from struct import Struct
-import subprocess
 from threading import Thread
 
 from the_hive.fleet_native_codex_readback import _invalid_constant, _object, receive_credentialed_bytes
@@ -62,7 +60,7 @@ def _executor_request(frame: bytes, sandbox: dict[str, object]) -> bytes:
 def relay_worker_executor(
     connection: socket.socket, workspace: Path, *,
     authorize: Callable[[tuple[int, int, int], int], None],
-    open_executor: Callable[[], AbstractContextManager[subprocess.Popen[bytes]]],
+    open_executor: Callable[[], AbstractContextManager[socket.socket]],
 ) -> None:
     """Relay one connection for which the owner can verify the exact peer pidfd.
 
@@ -82,24 +80,21 @@ def relay_worker_executor(
         _live_identity(peer_pidfd, credentials[0])
         authorize(credentials, peer_pidfd)
         _live_identity(peer_pidfd, credentials[0])
-        with ExitStack() as cleanup, open_executor() as process:
-            _relay(connection, process, credentials, peer_pidfd, workspace, cleanup)
+        with ExitStack() as cleanup, open_executor() as executor:
+            if executor.family != socket.AF_UNIX or executor.type != socket.SOCK_STREAM:
+                raise NativeBindingError("native_worker_executor_transport_unavailable")
+            _relay(connection, executor, credentials, peer_pidfd, workspace, cleanup)
 
 
 def _relay(
-    connection: socket.socket, process: subprocess.Popen[bytes], credentials: tuple[int, int, int],
+    connection: socket.socket, executor: socket.socket, credentials: tuple[int, int, int],
     peer_pidfd: int, workspace: Path, cleanup: ExitStack,
 ) -> None:
-    if process.stdin is None or process.stdout is None:
-        raise NativeBindingError("native_worker_executor_transport_unavailable")
-    output = process.stdout
-    input_fd = process.stdin.fileno()
-    os.set_blocking(input_fd, False)
     connection.settimeout(_IO_TIMEOUT)
 
     def replies() -> None:
         try:
-            while chunk := output.read1(65536):
+            while chunk := executor.recv(65536):
                 connection.sendall(chunk)
         except (OSError, ValueError):
             pass
@@ -117,7 +112,8 @@ def _relay(
     peer.register(peer_pidfd, select.POLLIN)
     pipe = select.poll()
     pipe.register(peer_pidfd, select.POLLIN)
-    pipe.register(input_fd, select.POLLOUT)
+    transport_fd = executor.fileno()
+    pipe.register(transport_fd, select.POLLOUT)
     buffer = bytearray()
     sender.start()
     cleanup.callback(sender.join, _IO_TIMEOUT)
@@ -138,11 +134,19 @@ def _relay(
                 remaining = memoryview(frame)
                 while remaining:
                     ready = dict(pipe.poll(int(_IO_TIMEOUT * 1000)))
-                    if peer_pidfd in ready or ready.get(input_fd) != select.POLLOUT:
+                    if peer_pidfd in ready or ready.get(transport_fd) != select.POLLOUT:
                         raise NativeBindingError("native_worker_executor_transport_unavailable")
-                    remaining = remaining[os.write(input_fd, remaining):]
+                    try:
+                        sent = executor.send(remaining, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+                    except BlockingIOError:
+                        continue
+                    if sent <= 0:
+                        raise NativeBindingError("native_worker_executor_transport_unavailable")
+                    remaining = remaining[sent:]
             if len(buffer) >= MAX_RPC_MESSAGE_BYTES:
                 raise NativeBindingError("native_worker_executor_request_unverified")
     finally:
         with suppress(OSError):
             connection.shutdown(socket.SHUT_RDWR)
+        with suppress(OSError):
+            executor.shutdown(socket.SHUT_RDWR)
