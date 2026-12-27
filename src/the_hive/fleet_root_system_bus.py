@@ -62,6 +62,7 @@ from the_hive.dynamic_teamlead import (
     DynamicTeamleadPlan,
     DynamicTeamleadRequest,
     ProfileBinding,
+    _valid_profile_id,
     prepare_dynamic_teamlead,
     rank_registered_teamleads,
     rank_worker_account_profiles,
@@ -87,6 +88,7 @@ from the_hive.dynamic_worker_coordinator import (
     PreStartReceiptV1,
     WorkerStartProjection,
     _WorkerHomeNotPublished,
+    _WORKER_HOME_REFUSAL_CODES,
     _DynamicWorkerAllocationPortV1,
     _DynamicWorkerHomePortV1,
     _DynamicWorkerProjectionPortV1,
@@ -4803,28 +4805,40 @@ class _RootWorkerUsageProvider(_NonTransferable):
             )
 
     @contextmanager
-    def _lease_worker_capacity(self, deadline_ns: int) -> Iterator[str | None]:
-        """Return the qualified GPT1 binding, or an empty string when GPT1 is unavailable."""
+    def _lease_worker_capacity(self, deadline_ns: int) -> Iterator[dict[str, str] | None]:
+        """Hold the owner preflight and return bindings qualified for this start."""
         request = WORKER_CAPACITY_REQUEST
-        if self._release is not None and any(profile.profile_id == "GPT1" for _, profile in self._profiles):
+        if self._release is not None:
             request += b"\n" + encode_control_release_v2(self._release)
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
                 connection, owner_pidfd, WORKER_CAPACITY_FRAME, request, deadline_ns=deadline_ns,
             )
-            ready = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
-            binding_id = None
-            if request != WORKER_CAPACITY_REQUEST:
-                status, separator, raw_binding = ready.partition(b"\n")
-                if status != WORKER_CAPACITY_READY or not separator or (
-                    raw_binding and re.fullmatch(rb"hmac-sha256:[0-9a-f]{64}", raw_binding) is None
-                ):
+            bindings = None
+            if self._release is not None:
+                ready = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+                status, separator, raw = ready.partition(b"\n")
+                if status != WORKER_CAPACITY_READY or not separator:
                     _fail("root_worker_capacity_unavailable")
-                binding_id = raw_binding.decode("ascii")
-            elif ready != WORKER_CAPACITY_READY:
+                try:
+                    bindings = json.loads(raw)
+                    if (
+                        type(bindings) is not dict
+                        or any(
+                            _valid_profile_id(profile) != profile
+                            or type(binding) is not str
+                            or re.fullmatch(r"hmac-sha256:[0-9a-f]{64}", binding) is None
+                            for profile, binding in bindings.items()
+                        )
+                        or json.dumps(bindings, sort_keys=True, separators=(",", ":")).encode("ascii") != raw
+                    ):
+                        _fail("root_worker_capacity_unavailable")
+                except (ValueError, RecursionError):
+                    _fail("root_worker_capacity_unavailable")
+            elif receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_READY:
                 _fail("root_worker_capacity_unavailable")
             try:
-                yield binding_id
+                yield bindings
             finally:
                 _send_gateway_peer_packet(connection, owner_pidfd, WORKER_CAPACITY_RELEASE, deadline_ns)
                 if receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_RELEASED:
@@ -4918,7 +4932,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             selected = None
             try:
                 with (
-                    (self._lease_worker_capacity(deadline) if deadline is not None else nullcontext()) as gpt1_binding,
+                    (self._lease_worker_capacity(deadline) if deadline is not None else nullcontext()) as qualified,
                     self._registry._lease_current_snapshot() as snapshot,
                 ):
                     evidence, now = self._read_usage(), datetime.now(UTC)
@@ -4930,10 +4944,11 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     )
                     for account_id, profile in ranked:
                         effective_profile = profile
-                        if profile.profile_id == "GPT1" and gpt1_binding is not None:
-                            if not gpt1_binding:
+                        if qualified is not None:
+                            binding = qualified.get(profile.profile_id)
+                            if binding is None:
                                 continue
-                            effective_profile = replace(profile, credential_binding_id=gpt1_binding)
+                            effective_profile = replace(profile, credential_binding_id=binding)
                         quota = current_account_quota(evidence, account_id=profile.metered_account_id, now=now)
                         if quota is None or capacity_evidence.expires_at_utc > quota.expires_at:
                             continue
@@ -5517,10 +5532,10 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
     print(f"HIVE_V1_NATIVE_COMPLETION {line}", flush=True)
 
 
-def _report_control2_failure(error: Exception, *, include_location: bool = False) -> None:
+def _control2_failure_diagnostic(error: Exception) -> tuple[Exception, str]:
     if type(error) is DynamicWorkerCoordinatorDenied:
         cause = error.__cause__
-        if type(cause) is RootSystemBusError or (
+        if type(cause) in (RootSystemBusError, _WorkerHomeNotPublished) or (
             type(cause) is WorkerProjectHandoffError and worker_project_diagnostic_code(cause) is not None
         ):
             error = cause
@@ -5531,6 +5546,13 @@ def _report_control2_failure(error: Exception, *, include_location: bool = False
         code = error.stage
     elif type(error) is WorkerProjectHandoffError:
         code = worker_project_diagnostic_code(error) or code
+    elif type(error) is _WorkerHomeNotPublished:
+        code = _WORKER_HOME_REFUSAL_CODES.get(str(error), "worker_home_not_published")
+    return error, code
+
+
+def _report_control2_failure(error: Exception, *, include_location: bool = False) -> None:
+    error, code = _control2_failure_diagnostic(error)
     if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
         location = None
         if include_location:

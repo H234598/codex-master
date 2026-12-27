@@ -2206,7 +2206,8 @@ def test_worker_pool_uses_enabled_accounts_with_dormant_teamleaders():
 @pytest.mark.parametrize(
     "scenario", ["highest", "occupied", "uncertified", "no_capability", "worker_exit",
                  "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded",
-                 "guard_release_failed", "gpt1_renewed", "gpt1_unavailable", "credential_rejected_at_expiry"],
+                 "guard_release_failed", "gpt1_renewed", "gpt1_unavailable", "credential_rejected_at_expiry",
+                 "worker_profile_renewed", "credential_fallback"],
 )
 def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(scenario, tmp_path, monkeypatch):
     from test_runtime_account_allocator import _central_ticket, _unselected_capacity_evidence
@@ -2228,6 +2229,7 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
     approved = {
         "highest": ("GPT1", "GPT2", "GPT3"), "occupied": ("GPT1", "GPT2", "GPT3"),
         "uncertified": ("GPT1", "GPT3"), "no_capability": (),
+        "worker_profile_renewed": ("GPT1", "GPT2"), "credential_fallback": ("GPT1", "GPT2"),
     }.get(scenario, ("GPT1",))
     evidence = UsageEvidenceV2(
         tuple(
@@ -2255,7 +2257,10 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
         provider = system_bus._RootWorkerUsageProvider(
             registry, sessions, lambda: evidence, profiles, "dw-" + "7" * 32,
         )
-        guarded = scenario in {"guarded", "guard_release_failed", "gpt1_renewed", "gpt1_unavailable"}
+        guarded = scenario in {
+            "guarded", "guard_release_failed", "gpt1_renewed", "gpt1_unavailable",
+            "worker_profile_renewed", "credential_fallback",
+        }
         renewed = "hmac-sha256:" + "e" * 64
         if guarded:
             provider._capacity_deadline_ns = monotonic_ns() + 30_000_000_000
@@ -2266,11 +2271,16 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             def guard(deadline):
                 assert deadline == provider._capacity_deadline_ns
                 assert not sessions._reservations
-                yield {"gpt1_renewed": renewed, "gpt1_unavailable": ""}.get(scenario)
+                yield {
+                    "gpt1_renewed": {"GPT1": renewed},
+                    "gpt1_unavailable": {},
+                    "worker_profile_renewed": {"GPT1": old.credential_binding_id, "GPT2": renewed},
+                    "credential_fallback": {"GPT1": old.credential_binding_id},
+                }.get(scenario)
                 if scenario == "gpt1_unavailable":
                     assert not sessions._reservations
                     return
-                assert old.account_id in sessions._reservations
+                assert (second if scenario == "worker_profile_renewed" else old).account_id in sessions._reservations
                 if scenario == "guard_release_failed":
                     raise system_bus.RootSystemBusError("root_worker_capacity_release_unconfirmed")
 
@@ -2298,15 +2308,16 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             return
         lease = allocator.allocate(ticket, capacity)
         receipt = allocator.issue_lease_binding_receipt(lease, ticket, capacity)
-        expected = second if scenario == "highest" else old
+        expected = second if scenario in {"highest", "worker_profile_renewed"} else old
+        expected_profile = "GPT2" if expected is second else "GPT1"
         with provider.lease_account_binding(allocator, lease, receipt) as (binding, reference):
             assert binding.account_id == expected.account_id
-            assert binding.profile.profile_id == ("GPT2" if scenario == "highest" else "GPT1")
+            assert binding.profile.profile_id == expected_profile
             assert sessions.claim(expected.account_id) is None
-            if scenario == "gpt1_renewed":
-                assert binding.registered_profile.credential_binding_id == old.credential_binding_id
+            if scenario in {"gpt1_renewed", "worker_profile_renewed"}:
+                assert binding.registered_profile.credential_binding_id == expected.credential_binding_id
                 assert binding.profile.credential_binding_id == renewed
-                assert lease.profile_binding_digest == provider._digest("profile", "GPT1", renewed)
+                assert lease.profile_binding_digest == provider._digest("profile", expected_profile, renewed)
         if scenario == "credential_rejected_at_expiry":
             expired_time = lease.expires_at_utc + timedelta(seconds=1)
             verification = allocator.verify_lease_binding_receipt(

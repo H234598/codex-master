@@ -1,5 +1,6 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
@@ -30,7 +31,9 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
-from the_hive.dynamic_worker_coordinator import _DynamicWorkerHomePortV1, _WorkerHomeLeaseEnded, _WorkerHomeNotPublished
+from the_hive.dynamic_worker_coordinator import (
+    _DynamicWorkerHomePortV1, _WorkerHomeLeaseEnded, _WorkerHomeNotPublished, _WORKER_HOME_REFUSAL_CODES,
+)
 from the_hive.dynamic_teamlead_a3_registry import (
     PreparedRootReviewAssignment,
     _REGISTRY_PATH,
@@ -146,8 +149,9 @@ _WORKER_HOME_OWNER_XATTR = "trusted.the_hive_worker_owner"
 _TEAMLEAD_HOME_OWNER_XATTR = "trusted.the_hive_teamlead_owner"
 
 
-def _worker_home_credential_rejection(order: bytes) -> bytes:
-    return b"worker-home-credential-rejected:" + sha256(order).digest()
+def _worker_home_rejection(order: bytes, reason: str) -> bytes:
+    code = _WORKER_HOME_REFUSAL_CODES[reason].encode("ascii")
+    return b"worker-home-rejected:" + sha256(order).digest() + b":" + code
 
 
 @contextmanager
@@ -887,9 +891,7 @@ class _WorkerHomeCommitOrder:
                     raise ValueError
             if (
                 not order.identity.agent_id.startswith("dw-")
-                or (order.renewed_binding_id is not None and (
-                    order.profile_id != "GPT1" or order.lease_expires_at_utc is None
-                ))
+                or (order.renewed_binding_id is not None and order.lease_expires_at_utc is None)
                 or type(order.request_id) is not str
                 or not 1 <= len(order.request_id) <= 256
                 or type(order.snapshot_generation) is not int
@@ -2008,6 +2010,24 @@ def _require_gpt1_backend(
         root._fail("root_worker_gpt1_backend_unverified")
 
 
+def _require_worker_renewal_backend(
+    authority: _InstalledWorkerProjectAuthority, account_ref: str,
+    registered: ProfileCredentialBinding, usage_account: str, backend: str,
+) -> None:
+    if registered.profile_id == "GPT1":
+        _require_gpt1_backend(registered, backend, authority.gpt1_auth)
+        return
+    enrolled = [
+        entry for entry in authority.teamlead_slots
+        if entry.account_id == account_ref and entry.slot.profile_id == registered.profile_id
+    ]
+    if len(enrolled) != 1 or (
+        enrolled[0].usage_account_id != usage_account
+        or enrolled[0].backend_account_sha256 != sha256(backend.encode("ascii")).hexdigest()
+    ):
+        root._fail("root_worker_renewal_backend_unverified")
+
+
 def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:
     path = "/var/lib/codex-master-home-broker/.v1-gpt1-qualification/openai-signing-keys.json"
     with (
@@ -2058,11 +2078,11 @@ def _project_renewed_v1_access(
         return qualified, payload, expiry
 
 
-def qualify_worker_gpt1(
+def qualify_worker_credentials(
     release: ControlReleaseSpecV2, *, operator_home: Path, operator_uid: int, operator_gid: int,
     require_broker: Callable[[], None], deadline_ns: int,
-) -> ProfileCredentialBinding:
-    """Requalify the fixed GPT1 account before the broker creates a new lease."""
+) -> dict[str, str]:
+    """Qualify the current credentials before the broker creates a Worker lease."""
     from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
 
     require_broker()
@@ -2071,31 +2091,64 @@ def qualify_worker_gpt1(
         authority.registry._lease_current_snapshot() as snapshot,
         _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid) as (usage, credentials),
     ):
-        routes = [
-            (account_ref, binding)
-            for account_ref, profile_id, binding in registered_worker_account_profiles(snapshot)
-            if profile_id == "GPT1"
-        ]
-        if len(routes) != 1:
-            root._fail("root_worker_gpt1_backend_unverified")
-        (account_ref, registered_binding), = routes
-        account = next((row for row in snapshot.accounts if row.account_id == account_ref), None)
-        if account is None or _eligible_account(account).credential_binding_id != registered_binding:
-            root._fail("root_worker_gpt1_backend_unverified")
-        account_id = _usage_account_for_profile(usage, "GPT1", operator_uid)
-        backend = _queen_usage_account(usage, account_id, operator_uid)["backend_account_id"]
-        registered = ProfileCredentialBinding("GPT1", registered_binding)
-        _require_gpt1_backend(registered, backend, authority.gpt1_auth)
-        entry = _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False)
-        ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
-        if qualified != registered:
-            entry = replace(entry, access_verifier=_worker_openai_access_verifier(authority.pid1_root))
-        with credentials._lock:
-            credentials._require_open()
-            credentials._managed_access_only_auth(entry, qualified.binding_id)
+        routes = registered_worker_account_profiles(snapshot)
+        profile_counts = Counter(profile_id for _, profile_id, _ in routes)
+        accounts = {row.account_id: row for row in snapshot.accounts}
+        bindings = {}
+        for account_ref, profile_id, registered_binding in routes:
+            require_broker()
+            root._pid1_now(deadline_ns)
+            if profile_counts[profile_id] != 1:
+                continue
+            try:
+                if _eligible_account(accounts[account_ref]).credential_binding_id != registered_binding:
+                    continue
+                usage_account = _usage_account_for_profile(usage, profile_id, operator_uid)
+                backend = _queen_usage_account(usage, usage_account, operator_uid)["backend_account_id"]
+                registered = ProfileCredentialBinding(profile_id, registered_binding)
+                entry = _OpenAIProfileQualificationInput(account_ref, profile_id, backend, False)
+                ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
+                if profile_id == "GPT1" or qualified != registered:
+                    _require_worker_renewal_backend(authority, account_ref, registered, usage_account, backend)
+                if qualified != registered:
+                    entry = replace(entry, access_verifier=_worker_openai_access_verifier(authority.pid1_root))
+                with credentials._lock:
+                    credentials._require_open()
+                    credentials._managed_access_only_auth(entry, qualified.binding_id)
+            except (ImportError, KeyError, OSError, root.RootSystemBusError, RuntimeError, ValueError):
+                continue
+            bindings[profile_id] = qualified.binding_id
         require_broker()
         root._pid1_now(deadline_ns)
-        return qualified
+        return bindings
+
+
+def _worker_home_credential(
+    authority: _InstalledWorkerProjectAuthority, order: _WorkerHomeCommitOrder,
+    usage: Path, operator_uid: int, account_ref: str, profile: ProfileCredentialBinding,
+) -> tuple[ProfileCredentialBinding, _OpenAIProfileQualificationInput]:
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    account_id = profile.profile_id
+    if order.usage_account_id is not None:
+        account_id = _usage_account_for_profile(usage, profile.profile_id, operator_uid)
+        if account_id != order.usage_account_id:
+            raise _WorkerHomeNotPublished("Worker backend binding unverified")
+    backend = _queen_usage_account(usage, account_id, operator_uid)["backend_account_id"]
+    qualification = _OpenAIProfileQualificationInput(account_ref, profile.profile_id, backend, False)
+    if order.renewed_binding_id is None:
+        return profile, qualification
+    try:
+        _require_worker_renewal_backend(authority, account_ref, profile, account_id, backend)
+    except root.RootSystemBusError as error:
+        raise _WorkerHomeNotPublished("Worker backend binding unverified") from error
+    try:
+        verifier = _worker_openai_access_verifier(authority.pid1_root)
+    except (CredentialAuthorityError, ImportError, OSError, _InstallStageError) as error:
+        raise _WorkerHomeNotPublished("Worker signing keys unavailable") from error
+    return ProfileCredentialBinding(profile.profile_id, order.renewed_binding_id), replace(
+        qualification, access_verifier=verifier,
+    )
 
 
 def commit_worker_home_once(
@@ -2103,8 +2156,6 @@ def commit_worker_home_once(
     require_broker: Callable[[], None], deadline_ns: int,
 ) -> bytes:
     """Publish a Home using the installed journal and profile credential authority."""
-    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
-
     order = _WorkerHomeCommitOrder.decode(raw)
     mcs_pair = order.identity.mcs_pair
     lease_expiry = datetime.fromisoformat(order.lease_expires_at_utc) if order.lease_expires_at_utc else None
@@ -2132,18 +2183,6 @@ def commit_worker_home_once(
                     raise _WorkerHomeNotPublished("Worker lease expired before Home publication")
 
             require_current()
-            account_id = profile.profile_id
-            if order.usage_account_id is not None:
-                account_id = _usage_account_for_profile(usage, profile.profile_id, operator_uid)
-                if account_id != order.usage_account_id:
-                    root._fail("root_worker_home_scope_unverified")
-            record = _queen_usage_account(usage, account_id, operator_uid)
-            if order.renewed_binding_id is not None:
-                _require_gpt1_backend(profile, record["backend_account_id"], authority.gpt1_auth)
-                profile = ProfileCredentialBinding(profile.profile_id, order.renewed_binding_id)
-            qualification = _OpenAIProfileQualificationInput(
-                account_ref, profile.profile_id, record["backend_account_id"], False,
-            )
 
             def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
                 try:
@@ -2154,23 +2193,18 @@ def commit_worker_home_once(
                     raise
 
             try:
-                if order.renewed_binding_id is not None:
-                    try:
-                        verifier = _worker_openai_access_verifier(authority.pid1_root)
-                    except (CredentialAuthorityError, ImportError, OSError, _InstallStageError) as error:
-                        raise _WorkerHomeNotPublished("Worker signing keys unavailable") from error
-                    qualification = replace(qualification, access_verifier=verifier)
+                profile, qualification = _worker_home_credential(authority, order, usage, operator_uid, account_ref, profile)
                 committed = _publish_worker_home(
                     parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
                     lease_publication=nullcontext, require_current=require_live_publication,
                 )
-            except _WorkerHomeNotPublished:
+            except _WorkerHomeNotPublished as error:
                 require_current()
                 target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
                 _require_worker_home_parent(parent_fd)
                 if not LocalFleetHomeV2Filesystem()._lstat_absent(parent_fd, target):
                     root._fail("root_worker_home_scope_unverified")
-                return _worker_home_credential_rejection(raw)
+                return _worker_home_rejection(raw, str(error))
     return committed.encode()
 
 
@@ -2357,9 +2391,10 @@ def remote_worker_home_port(
                     connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
                 )
                 raw = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
-            if raw == _worker_home_credential_rejection(encoded):
-                verify(known_unpublished=True)
-                raise _WorkerHomeNotPublished("Worker credential changed")
+            for reason in _WORKER_HOME_REFUSAL_CODES:
+                if raw == _worker_home_rejection(encoded, reason):
+                    verify(known_unpublished=True)
+                    raise _WorkerHomeNotPublished(reason)
             committed = _CommittedWorkerHome.decode(raw)
             if (
                 committed.ticket_id != ticket.ticket_id
