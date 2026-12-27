@@ -270,7 +270,7 @@ from the_hive.hive.dispatch import WorkPackage
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES, _ExistingReadContext
 from the_hive.hive.work_dispatcher import HiveWorkDispatcher
 from the_hive.runtime_account_allocator import (
-    AccountReservation, CapacityEvidence, CredentialLease, LeaseBindingReceiptV1, LeaseBindingReferenceV1,
+    AccountReservation, AllocationDenied, CapacityEvidence, CredentialLease, LeaseBindingReceiptV1, LeaseBindingReferenceV1,
     RuntimeAccountAllocator, ValidatedAllocationTicket,
 )
 from the_hive.worker_spawn_ledger import (
@@ -286,6 +286,7 @@ from the_hive.worker_spawn_ledger import (
     WorkerSpawnLedger,
     WorkerSpawnTicketV2,
     teamlead_assignment_request_id,
+    worker_quarantine_has_a3_journal,
 )
 from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
 from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
@@ -3805,24 +3806,29 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
 
     def finish_project_runtime(
         self, prepared: UseLease, bound: UseLease, *,
-        binding: PendingStartBinding,
+        binding: PendingStartBinding, recover_quarantined: bool = False,
     ) -> WorkerUseCompletion:
         from the_hive.fleet_v1_boot_owner import encode_worker_return_order
         from the_hive.native_worker_project_owner import WorkerProjectReturn
 
         attempt = self._start._attempt
 
-        def require_running_ticket() -> None:
+        def require_return_ticket() -> None:
             ticket = attempt.ticket
+            can_return = (
+                worker_quarantine_has_a3_journal(ticket, self._coordinator.state_port.read().failure_journals)
+                if recover_quarantined else
+                ticket.phase in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+            )
             if (
-                ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+                not can_return
                 or self._coordinator.ledger.read(ticket.request_id) is not ticket
                 or bound.principal_id != self.selection.principal.principal_id
                 or bound.assignment_id != ticket.work_package_id
             ):
                 _fail("root_worker_completion_receipt_unverified")
 
-        require_running_ticket()
+        require_return_ticket()
         request = WorkerProjectReturn(prepared, bound, self.selection.permissions, binding.identity.mcs_pair)
         deadline_ns = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
@@ -3831,7 +3837,7 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
                 encode_worker_return_order(binding.release, request), deadline_ns=deadline_ns,
             )
             result = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
-        require_running_ticket()
+        require_return_ticket()
         if result != request.completion():
             _fail("root_worker_completion_receipt_unverified")
         return WorkerUseCompletion._issue(bound)
@@ -5294,6 +5300,8 @@ class _RootWorkerUsageProvider(_NonTransferable):
         recorded = Event()
         running = False
         submit_task: Callable[[], None] | None = None
+        return_failed_worker: Callable[..., WorkerUseCompletion] | None = None
+        failed_worker: FleetDynamicWorkerPrincipalV2 | None = None
 
         def prepare_current(bound: PreStartReceiptV1) -> object:
             require_requester()
@@ -5315,11 +5323,12 @@ class _RootWorkerUsageProvider(_NonTransferable):
         def execute_project(
             grant: PreStartReceiptV1, worker: FleetDynamicWorkerPrincipalV2, permissions: WorkerPermissionReceipt,
         ) -> WorkerProjectStartConfirmation | None:
-            nonlocal submit_task
+            nonlocal submit_task, return_failed_worker, failed_worker
             account = grant._attempt.lease_binding
             registry = grant._attempt.registry_reserved
             activity = self._sessions._host.begin_principal_or_agent()
             session = None
+            allocation_denied = False
             try:
                 with self.lease_worker_selection(
                     coordinator.allocator, account.lease, account.receipt,
@@ -5365,16 +5374,24 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 if confirmation is not None:
                     submit_task = session.submit_worker_task
                 return confirmation
+            except AllocationDenied:
+                allocation_denied = True
+                raise
             finally:
                 if type(session) is not _RootManagedAgentSession or not session._adopted:
                     try:
                         if type(session) is _RootManagedAgentSession:
+                            stopped = False
                             try:
                                 session.abort_worker()
+                                stopped = session.stop_failed_worker is not None
                             except Exception as error:
                                 _report_control2_failure(error)
                             finally:
                                 session.close()
+                            if stopped and allocation_denied and session.worker_use is not None:
+                                return_failed_worker = session.finish_worker_project
+                                failed_worker = worker
                     finally:
                         self._sessions._host.end_principal_or_agent(activity)
 
@@ -5389,6 +5406,16 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 report_quarantine_failure=partial(_report_control2_failure, include_location=True),
             )
             running = outcome["status"] == "started"
+            if outcome["status"] == "quarantined" and return_failed_worker is not None and failed_worker is not None:
+                try:
+                    completion = return_failed_worker(recover_quarantined=True)
+                    self._registry.retire_completed_worker(failed_worker, completion, recover_quarantined=True)
+                    lease = reserved._attempt.lease_binding.lease
+                    coordinator.allocator.revoke(lease, "quarantined-worker-returned")
+                    if not coordinator.allocator.revocation_confirmed(lease):
+                        _fail("root_agent_managed_cleanup_unconfirmed")
+                except Exception as error:
+                    _report_control2_failure(error, include_location=True)
             return outcome
         finally:
             recorded.set()

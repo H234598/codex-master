@@ -137,7 +137,7 @@ from the_hive.runtime_process import BoundedProcessError, worker_service_unit_sn
 from the_hive.worker_spawn_ledger import (
     teamlead_assignment_request_id,
     CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureOriginV1, WorkerPermissionReceipt,
-    WorkerSpawnLedger, WorkerSpawnTicketV2,
+    WorkerSpawnLedger, WorkerSpawnTicketV2, worker_quarantine_has_a3_journal,
 )
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state as _decode_worker_ledger
 from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
@@ -1464,13 +1464,16 @@ def return_worker_project_once(
                 next((row for row in ledger.tickets if row.ticket_id == worker.ticket_id), None),
                 next((row for row in ledger.registry_intents if row.ticket_id == worker.ticket_id), None),
             )
+            quarantined = worker_quarantine_has_a3_journal(ticket, ledger.failure_journals)
             if (
-                ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+                (not quarantined and ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED))
                 or ticket.work_package_id != request.bound.assignment_id
                 or ticket.request_id != teamlead_assignment_request_id(request.bound.session_id)
                 or intent.project_permissions != request.permissions
             ):
                 root._fail("root_worker_project_return_unverified")
+            if quarantined:
+                RuntimeEndEvidence.observe(request.bound, now=int(time()))
 
             def restore(source: int, plan: bytes) -> None:
                 require_broker()
