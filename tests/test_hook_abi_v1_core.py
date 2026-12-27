@@ -14,6 +14,7 @@ import pytest
 
 import the_hive.hook_abi_v1_core as hook_core
 from the_hive.hook_abi_v1_core import HookAbiV1Error, dispatch_hook_v1
+from the_hive.hook_session_pin_store import HookSessionPinStoreV1
 from the_hive.runtime_layout import dispatch_allowlist_bytes
 
 
@@ -1112,6 +1113,92 @@ def test_core_reads_the_retained_allowlist_for_an_active_pinned_generation(
         after.st_size,
     ) == retained_identity
     assert retained_allowlist.read_bytes() == retained_bytes
+
+
+@pytest.mark.parametrize(
+    "case",
+    (
+        "previous", "backup", "duplicate", "resume", "pretool", "concurrent", "expired",
+        "missing", "writable_archive", "fresh",
+    ),
+)
+def test_core_uses_verified_root_archives_only_for_retained_pins(
+    tmp_path: Path, case: str, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    installer, release_root, plugin_root, abi_root, state_root = _fixture(tmp_path)
+    options = dict(
+        release_root=release_root, plugin_root=plugin_root, abi_root=abi_root,
+        state_root=state_root,
+    )
+    _dispatch(
+        **options, payload=b'{"session_id":"session-one","hook_event_name":"SessionStart"}',
+        now=10,
+    ).close()
+    if case in {"resume", "expired"}:
+        _dispatch(
+            **options, payload=b'{"session_id":"session-one","hook_event_name":"SessionEnd"}',
+            now=11,
+        ).close()
+
+    archive_name = ".v1.backup-" + "a" * 40 if case == "backup" else ".v1.previous-" + "b" * 32
+    archive = abi_root.with_name(archive_name)
+    abi_root.rename(archive)
+    if case == "duplicate":
+        shutil.copytree(archive, archive.with_name(".v1.previous-" + "c" * 32))
+    second = _stage(installer, tmp_path, "two")
+    core = second / "src/the_hive/hook_abi_v1_core.py"
+    with core.open("a", encoding="utf-8") as file:
+        file.write("\n# New ABI implementation.\n")
+    _rewrite_manifest(installer, second, "two")
+    second.rename(release_root / "generations" / "two")
+    _copy_abi(abi_root)
+    shutil.copyfile(release_root / "generations/two/src/the_hive/hook_abi_v1_core.py",
+                    abi_root / "hook_abi_v1_core.py")
+    _write_pointers(release_root, current="two", previous="one")
+    shutil.rmtree(plugin_root)
+    shutil.copytree(release_root / "generations/two/TheHivePluginBundleV1", plugin_root)
+    _write_allowlist(release_root, plugin_root, abi_root)
+    if case == "missing":
+        saved = release_root / "generations/one/TheHivePluginBundleV1/release-binding.json"
+        _allowlist_path(archive, saved.read_bytes()).unlink()
+    if case == "writable_archive":
+        archive.chmod(0o777)
+    if case == "concurrent":
+        retained_bindings = HookSessionPinStoreV1.retained_bindings
+
+        def refresh_pin_during_attestation(store, *, now_unix_ns):
+            binding = store.bindings()["session-one"]
+            store.bind_session(
+                session_id="session-one", generation=binding["generation"],
+                runtime_manifest_digest=binding["runtime_manifest_digest"],
+                hooks=binding["hooks"], now_unix_ns=15,
+            )
+            return retained_bindings(store, now_unix_ns=now_unix_ns)
+
+        monkeypatch.setattr(HookSessionPinStoreV1, "retained_bindings", refresh_pin_during_attestation)
+
+    hook_name = "native_bee_event"
+    if case in {"resume", "expired"}:
+        payload = b'{"session_id":"session-one","hook_event_name":"SessionStart","source":"resume"}'
+    elif case == "fresh":
+        shutil.rmtree(plugin_root)
+        shutil.copytree(release_root / "generations/one/TheHivePluginBundleV1", plugin_root)
+        payload = b'{"session_id":"session-two","hook_event_name":"SessionStart"}'
+    elif case == "pretool":
+        hook_name = "native_spawn_admission"
+        payload = b'{"session_id":"session-one","hook_event_name":"PreToolUse"}'
+    else:
+        payload = b'{"session_id":"session-one","hook_event_name":"UserPromptSubmit"}'
+    now = 11 + 24 * 60 * 60 * 10**9 if case == "expired" else 20
+    if case in {"previous", "backup", "duplicate", "resume", "pretool", "concurrent"}:
+        dispatched = _dispatch(**options, payload=payload, now=now, hook_name=hook_name)
+        try:
+            assert dispatched.generation == ("two" if case == "pretool" else "one")
+        finally:
+            dispatched.close()
+    else:
+        with pytest.raises(HookAbiV1Error):
+            _dispatch(**options, payload=payload, now=now, hook_name=hook_name)
 
 
 def test_core_rejects_a_root_plan_core_digest_mismatch_before_dispatch(
