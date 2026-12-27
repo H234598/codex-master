@@ -71,6 +71,44 @@ def test_clean_attestation_binds_and_attributes_allowed_file(tmp_path: Path) -> 
     assert store.read(attestation.attestation_id).lifecycle == "consumed"
 
 
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    (
+        ("tracking", "ok"),
+        ("recovery", "ok"),
+        ("own_branch", "headless_attestation_invalid"),
+        ("other_config", "headless_attestation_invalid"),
+        ("outside_scope", "headless_write_scope_violation"),
+    ),
+)
+def test_worker_return_checks_tracking_changes_against_the_original_config(
+    tmp_path: Path, case: str, expected: str,
+) -> None:
+    repository, worktree = _repository(tmp_path)
+    _git(worktree, "branch", "-m", "hive/worker")
+    store = HeadlessWriteScopeStore(tmp_path / "state")
+    attestation = store.create("a", repository, worktree, base_ref=None)
+    binding = store.bind(
+        "a", repository, ["README.md"], assignment_id="assignment-1", provider_generation=4,
+    )
+    branches = ("hive/worker",) if case == "own_branch" else ("hive/feature", "hive/another")
+    if case == "other_config":
+        _git(repository, "config", "--local", "core.ignorecase", "true")
+    for branch in branches:
+        _git(repository, "config", "--local", f"branch.{branch}.remote", "origin")
+        _git(repository, "config", "--local", f"branch.{branch}.merge", f"refs/heads/{branch}")
+    if case == "outside_scope":
+        (worktree / "unexpected.txt").write_text("outside scope\n", encoding="utf-8")
+    if case != "tracking":
+        assert store.finalize(binding).code == "headless_attestation_invalid"
+        record = store._record_path(attestation.attestation_id)
+        old_record = record.read_bytes()
+        assert store.recheck_quarantined_worker_scope(binding).code == expected
+        assert record.read_bytes() == old_record
+    else:
+        assert store.finalize(binding, allow_tracking_append=True).code == expected
+
+
 def test_missing_attestation_keeps_headless_write_fail_closed(tmp_path: Path) -> None:
     repository, _worktree = _repository(tmp_path)
     store = HeadlessWriteScopeStore(tmp_path / "state")

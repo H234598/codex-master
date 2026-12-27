@@ -920,7 +920,9 @@ class WorkerProjectReturn:
         return b"F" + WorktreeLifecycleStore._worker_return_digest(self.bound).encode("ascii")
 
 
-def _finalize_worker_write_scope(store: "HeadlessWriteScopeStore", lease: UseLease) -> None:
+def _finalize_worker_write_scope(
+    store: "HeadlessWriteScopeStore", lease: UseLease, *, retry_quarantined: bool = False,
+) -> None:
     from the_hive.worktree_lifecycle import WorktreeBinding
 
     matches = [
@@ -934,10 +936,14 @@ def _finalize_worker_write_scope(store: "HeadlessWriteScopeStore", lease: UseLea
     if WorktreeBinding.from_creation_attestation(scope) != lease.binding:
         raise WorkerProjectHandoffError("worker_project_attribution_unverified")
     if scope.lifecycle == "consumed":
-        if store._read_record_path(path).get("terminal_code") != "ok":
-            raise WorkerProjectHandoffError("worker_project_attribution_unverified")
-    elif scope.lifecycle != "bound" or not store.finalize(store._bound_scope(scope)).ok:
-        raise WorkerProjectHandoffError("worker_project_attribution_unverified")
+        if store._read_record_path(path).get("terminal_code") == "ok":
+            return
+        if retry_quarantined and store.recheck_quarantined_worker_scope(store._bound_scope(scope)).ok:
+            return
+    elif scope.lifecycle == "bound":
+        if store.finalize(store._bound_scope(scope), allow_tracking_append=True).ok:
+            return
+    raise WorkerProjectHandoffError("worker_project_attribution_unverified")
 
 
 def serve_project_return_child() -> int:
@@ -945,9 +951,10 @@ def serve_project_return_child() -> int:
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
     from the_hive.server import STATE_ROOT
 
-    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 4:
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 5 or sys.argv[4] not in {"0", "1"}:
         raise WorkerProjectHandoffError("worker_project_return_unverified")
-    channel_fd, owner_fd, deadline = map(int, sys.argv[1:])
+    channel_fd, owner_fd, deadline = map(int, sys.argv[1:4])
+    retry_quarantined = sys.argv[4] == "1"
     os.set_inheritable(channel_fd, False)
     os.set_inheritable(owner_fd, False)
     request = WorkerProjectReturn.decode(sys.stdin.buffer.read(8193))
@@ -981,7 +988,7 @@ def serve_project_return_child() -> int:
             def restore_and_finalize(source: int, raw: bytes) -> bool:
                 if not restore(source, raw):
                     return False
-                _finalize_worker_write_scope(scopes, request.bound)
+                _finalize_worker_write_scope(scopes, request.bound, retry_quarantined=retry_quarantined)
                 return True
 
             with scopes._locked(repo_id=repository.repo_id):
@@ -998,7 +1005,7 @@ def serve_project_return_child() -> int:
                             now=int(time()),
                         )
                 else:
-                    _finalize_worker_write_scope(scopes, request.bound)
+                    _finalize_worker_write_scope(scopes, request.bound, retry_quarantined=retry_quarantined)
                 if not completion.confirms(request.bound):
                     raise WorkerProjectHandoffError("worker_project_return_unverified")
         _send(channel, supervisor_pidfd, request.completion(), deadline)
@@ -1011,6 +1018,7 @@ def serve_project_return_child() -> int:
 def return_operator_worker_project(
     request: WorkerProjectReturn, broker_pidfd: int, deadline_ns: int,
     restore: Callable[[int, bytes], None], *, image: Path, uid: int, gid: int, home: str, user: str,
+    retry_quarantined: bool = False,
 ) -> bytes:
     if os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute() or uid <= 0 or gid <= 0:
         raise WorkerProjectHandoffError("worker_project_return_unverified")
@@ -1026,7 +1034,7 @@ def return_operator_worker_project(
         worker = run_worker_host_mount_operation(partial(
             subprocess.Popen,
             [sys.executable, "-I", "-B", "-c", _PROJECT_RETURN_CHILD, str(image / "src"),
-             *(str(fd) for fd in child_fds), str(deadline_ns)],
+             *(str(fd) for fd in child_fds), str(deadline_ns), "1" if retry_quarantined else "0"],
             pass_fds=child_fds,
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
             **_vault_observer_process_options(uid=uid, gid=gid, home=home, user=user),

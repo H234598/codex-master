@@ -42,6 +42,12 @@ MAX_GIT_METADATA_BYTES = 64 * 1024
 MAX_GIT_METADATA_FILE_BYTES = 16 * 1024
 _ATTESTATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _GIT_OBJECT_ID_RE = re.compile(r"^[0-9a-f]{40,64}$")
+_GIT_TRACKING_SECTION_RE = re.compile(
+    rb'^\[branch "(?P<branch>hive/[a-zA-Z0-9/_-]+)"\]\n'
+    rb'\tremote = [a-zA-Z0-9._-]+\n'
+    rb'\tmerge = refs/heads/(?P=branch)\n',
+    re.MULTILINE,
+)
 _UNMERGED_PORCELAIN_STATES = {"DD", "AU", "UD", "UA", "DU", "AA", "UU"}
 
 
@@ -599,7 +605,9 @@ class HeadlessWriteScopeStore:
             )
             yield
 
-    def finalize(self, binding: ScopeBinding) -> ScopeResult:
+    def finalize(
+        self, binding: ScopeBinding, *, allow_tracking_append: bool = False,
+    ) -> ScopeResult:
         result: ScopeResult | None = None
         with self._locked():
             attestation = self._read_unlocked(binding.attestation_id)
@@ -614,48 +622,11 @@ class HeadlessWriteScopeStore:
                         "attestation is stale, consumed, or bound to another assignment",
                         "create a fresh Masterjet worktree attestation",
                     )
-                current = self._verify_binding_identity(
-                    attestation, binding, allow_descendant=True
+                result = self._check_scope_changes(
+                    attestation, binding, allow_tracking_append=allow_tracking_append,
                 )
-                checked = self._verify_declared_paths(
-                    attestation.worktree_path, binding.declared_write_paths
-                )
-                if checked != binding.declared_write_paths:
-                    raise self._failure(
-                        "headless_attestation_invalid",
-                        "declared path filesystem type changed after binding",
-                        "create a fresh Masterjet worktree attestation",
-                    )
-                changed = self._git_history_paths(
-                    attestation.worktree_path,
-                    attestation.baseline_commit,
-                    current["head"],
-                )
-                changed.extend(self._git_status(attestation.worktree_path))
-                changed = list(dict.fromkeys(changed))
-                out_of_scope: list[str] = []
-                for path in changed:
-                    declared = self._path_is_declared(
-                        path, binding.declared_write_paths
-                    )
-                    changed_target = attestation.worktree_path.joinpath(
-                        *PurePosixPath(path).parts
-                    )
-                    self._verify_no_symlink_path(
-                        attestation.worktree_path, changed_target
-                    )
-                    if not declared:
-                        out_of_scope.append(path)
-                if out_of_scope:
-                    result = ScopeResult(
-                        False,
-                        "headless_write_scope_violation",
-                        len(changed),
-                        len(changed) - len(out_of_scope),
-                        len(out_of_scope),
-                    )
-                else:
-                    result = ScopeResult(True, "ok", len(changed), len(changed), 0)
+                if allow_tracking_append:
+                    self._verify_git_metadata(attestation, allow_tracking_append=True)
             except HeadlessWriteScopeFailure as exc:
                 result = ScopeResult(False, exc.code, 0, 0, 0)
             finally:
@@ -674,6 +645,60 @@ class HeadlessWriteScopeStore:
                 self._write_record_unlocked(record)
         assert result is not None
         return result
+
+    def recheck_quarantined_worker_scope(self, binding: ScopeBinding) -> ScopeResult:
+        """Repeat verification for an operator's return, preserving the failed record."""
+
+        with self._locked():
+            path = self._record_path(binding.attestation_id)
+            attestation = self._read_unlocked(binding.attestation_id)
+            if (
+                attestation.lifecycle != "consumed"
+                or self._read_record_path(path).get("terminal_code") != "headless_attestation_invalid"
+            ):
+                return ScopeResult(False, "headless_attestation_invalid", 0, 0, 0)
+            try:
+                result = self._check_scope_changes(
+                    attestation, binding, allow_tracking_append=True
+                )
+                self._verify_git_metadata(attestation, allow_tracking_append=True)
+                return result
+            except HeadlessWriteScopeFailure as exc:
+                return ScopeResult(False, exc.code, 0, 0, 0)
+
+    def _check_scope_changes(
+        self, attestation: ScopeAttestation, binding: ScopeBinding, *,
+        allow_tracking_append: bool = False,
+    ) -> ScopeResult:
+        current = self._verify_binding_identity(
+            attestation, binding, allow_descendant=True,
+            allow_tracking_append=allow_tracking_append,
+        )
+        checked = self._verify_declared_paths(
+            attestation.worktree_path, binding.declared_write_paths
+        )
+        if checked != binding.declared_write_paths:
+            raise self._failure(
+                "headless_attestation_invalid",
+                "declared path filesystem type changed after binding",
+                "create a fresh Masterjet worktree attestation",
+            )
+        changed = self._git_history_paths(
+            attestation.worktree_path, attestation.baseline_commit, current["head"]
+        )
+        changed.extend(self._git_status(attestation.worktree_path))
+        changed = list(dict.fromkeys(changed))
+        out_of_scope = 0
+        for path in changed:
+            target = attestation.worktree_path.joinpath(*PurePosixPath(path).parts)
+            self._verify_no_symlink_path(attestation.worktree_path, target)
+            if not self._path_is_declared(path, binding.declared_write_paths):
+                out_of_scope += 1
+        return ScopeResult(
+            out_of_scope == 0,
+            "headless_write_scope_violation" if out_of_scope else "ok",
+            len(changed), len(changed) - out_of_scope, out_of_scope,
+        )
 
     def read(self, attestation_id: str) -> ScopeAttestation:
         with self._locked():
@@ -1621,6 +1646,7 @@ class HeadlessWriteScopeStore:
         *,
         repository: Path | None = None,
         allow_descendant: bool = False,
+        allow_tracking_append: bool = False,
     ) -> dict[str, Any]:
         if (
             binding.attestation_id != attestation.attestation_id
@@ -1657,11 +1683,13 @@ class HeadlessWriteScopeStore:
             )
         self._verify_repository_identity(attestation)
         return self._verify_worktree_identity(
-            attestation, allow_descendant=allow_descendant
+            attestation, allow_descendant=allow_descendant,
+            allow_tracking_append=allow_tracking_append,
         )
 
     def _verify_worktree_identity(
-        self, attestation: ScopeAttestation, *, allow_descendant: bool = False
+        self, attestation: ScopeAttestation, *, allow_descendant: bool = False,
+        allow_tracking_append: bool = False,
     ) -> dict[str, Any]:
         try:
             self._real_directory(attestation.worktree_path.parent)
@@ -1696,7 +1724,7 @@ class HeadlessWriteScopeStore:
                 "attested Git identity changed",
                 "create a fresh Masterjet worktree attestation",
             )
-        self._verify_git_metadata(attestation)
+        self._verify_git_metadata(attestation, allow_tracking_append=allow_tracking_append)
         self._verify_index_flags(attestation, allow_descendant=allow_descendant)
         self._verify_history_evidence(
             attestation,
@@ -1839,7 +1867,9 @@ class HeadlessWriteScopeStore:
                 )
         return paths
 
-    def _capture_git_metadata_digest(self, cwd: Path) -> str:
+    def _capture_git_metadata_digest(
+        self, cwd: Path, *, tracking_baseline: tuple[str, str | None] | None = None,
+    ) -> str:
         git_dir = self._real_directory(
             self._git_path_output(cwd, ["rev-parse", "--git-dir"])
         )
@@ -1866,6 +1896,8 @@ class HeadlessWriteScopeStore:
             ("common/info/attributes", common_dir / "info" / "attributes"),
         )
         tokens: list[str] = []
+        prior_config_tokens: list[str] = []
+        config_index: int | None = None
         total_bytes = 0
         seen: set[Path] = set()
         for label, path in fixed_files:
@@ -1873,7 +1905,14 @@ class HeadlessWriteScopeStore:
             if path in seen:
                 continue
             seen.add(path)
-            token, size = self._git_metadata_token(label, path)
+            if tracking_baseline is not None and path == common_dir / "config":
+                config_index = len(tokens)
+                token, size = self._git_metadata_token(
+                    label, path, prior_config_tokens=prior_config_tokens,
+                    bound_branch=tracking_baseline[1],
+                )
+            else:
+                token, size = self._git_metadata_token(label, path)
             total_bytes += size
             if total_bytes > MAX_GIT_METADATA_BYTES:
                 raise self._failure(
@@ -1895,6 +1934,13 @@ class HeadlessWriteScopeStore:
                     "use bounded Git metadata before retrying",
                 )
             tokens.append(token)
+        if tracking_baseline is not None and config_index is not None:
+            baseline, _ = tracking_baseline
+            for prior in prior_config_tokens:
+                candidate = tokens.copy()
+                candidate[config_index] = prior
+                if hashlib.sha256("\n".join(candidate).encode("utf-8")).hexdigest() == baseline:
+                    return baseline
         return hashlib.sha256("\n".join(tokens).encode("utf-8")).hexdigest()
 
     def _reject_local_config_includes(self, cwd: Path) -> None:
@@ -1951,7 +1997,10 @@ class HeadlessWriteScopeStore:
             path = cwd / path
         return Path(os.path.abspath(path))
 
-    def _git_metadata_token(self, label: str, path: Path) -> tuple[str, int]:
+    def _git_metadata_token(
+        self, label: str, path: Path, *, prior_config_tokens: list[str] | None = None,
+        bound_branch: str | None = None,
+    ) -> tuple[str, int]:
         self._verify_metadata_parent_chain(path.parent)
         try:
             info = path.lstat()
@@ -2002,8 +2051,19 @@ class HeadlessWriteScopeStore:
                 "Git metadata evidence exceeds its bound",
                 "use bounded Git metadata before retrying",
             )
-        digest = hashlib.sha256(data).hexdigest()
-        token = f"{label}\0{stat.S_IMODE(info.st_mode):o}\0{info.st_uid}\0{digest}"
+        prefix = f"{label}\0{stat.S_IMODE(info.st_mode):o}\0{info.st_uid}\0"
+        token = prefix + hashlib.sha256(data).hexdigest()
+        if prior_config_tokens is not None:
+            branch = bound_branch.encode("utf-8") if bound_branch is not None else None
+            cutoff = len(data)
+            for section in reversed(list(_GIT_TRACKING_SECTION_RE.finditer(data))):
+                if section.end() != cutoff or section["branch"] == branch:
+                    break
+                cutoff = section.start()
+                original = data[:cutoff]
+                if original.endswith(b"\\\n"):
+                    break
+                prior_config_tokens.append(prefix + hashlib.sha256(original).hexdigest())
         return token, len(data) + len(token)
 
     def _verify_metadata_parent_chain(self, path: Path) -> None:
@@ -2027,16 +2087,21 @@ class HeadlessWriteScopeStore:
                     "repair the worktree Git metadata before retrying",
                 )
 
-    def _verify_git_metadata(self, attestation: ScopeAttestation) -> None:
+    def _verify_git_metadata(
+        self, attestation: ScopeAttestation, *, allow_tracking_append: bool = False,
+    ) -> None:
         if re.fullmatch(r"[0-9a-f]{64}", attestation.git_metadata_digest) is None:
             raise self._failure(
                 "headless_attestation_invalid",
                 "persisted Git metadata evidence is malformed",
                 "create a fresh Masterjet worktree attestation",
             )
-        if self._capture_git_metadata_digest(attestation.worktree_path) != (
-            attestation.git_metadata_digest
-        ):
+        baseline = attestation.git_metadata_digest
+        current = self._capture_git_metadata_digest(
+            attestation.worktree_path,
+            tracking_baseline=(baseline, attestation.branch) if allow_tracking_append else None,
+        )
+        if current != baseline:
             raise self._failure(
                 "headless_attestation_invalid",
                 "Git attribution metadata changed after binding",
