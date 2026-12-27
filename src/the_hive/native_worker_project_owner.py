@@ -791,9 +791,14 @@ def plan_operator_worker_project(
 
 @contextmanager
 def _lease_worker_executor_producer(
-    runtime: "HiveRuntime", lifecycle: WorktreeLifecycleStore, lease: UseLease,
-) -> Iterator[int]:
+    runtime: "HiveRuntime", lifecycle: WorktreeLifecycleStore, lease: UseLease, *,
+    prepared: UseLease, permissions: WorkerPermissionReceipt, mcs_pair: str,
+) -> Iterator[tuple[int, bytes]]:
     """Keep the Worker's registered disk producer pinned through the handoff."""
+    from the_hive.fleet_worker_project_permissions import (
+        _decode_worker_permission_plan, _read_receipt, _receipt_location,
+    )
+
     runtime.config.revalidate_digest()
     registry = runtime.repositories
     projects = [
@@ -809,6 +814,9 @@ def _lease_worker_executor_producer(
         expected_generation=registry.storage_generation,
     ) as access:
         run_id = _worker_artifact_run_id(lease)
+        artifact = access.location("artifacts", object_id=run_id)
+        raw = _read_receipt(_receipt_location(artifact, prepared), permissions)
+        _decode_worker_permission_plan(raw, prepared, mcs_pair)
         path = lifecycle.create_temporary_producer(
             lease, registry, access=access, project_id=project.repo_id, run_id=run_id,
             now=int(time()), reuse_existing=True,
@@ -816,18 +824,22 @@ def _lease_worker_executor_producer(
         with lifecycle.lease_temporary_producer_fd(
             lease, registry, access=access, project_id=project.repo_id, run_id=run_id, producer_path=path,
         ) as descriptor:
-            yield descriptor
+            yield descriptor, raw
 
 
 def serve_project_bind_child() -> int:
-    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) not in {6, 8}:
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) not in {6, 11}:
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
     channel_fd, owner_fd, worker_fd, group_fd, workspace_fd = map(int, sys.argv[1:6])
     scratch_deadline = None
-    if len(sys.argv) == 8:
+    if len(sys.argv) == 11:
         if sys.argv[6] != "--executor-scratch":
             raise WorkerProjectHandoffError("worker_project_runtime_unverified")
         scratch_deadline = int(sys.argv[7])
+        mcs_pair = sys.argv[8]
+        permissions = WorkerPermissionReceipt(sys.argv[9], int(sys.argv[10]))
+        if permissions.size > MAX_HIVE_STATE_BYTES:
+            raise WorkerProjectHandoffError("worker_project_receipt_unverified")
     for descriptor in (channel_fd, owner_fd, worker_fd, group_fd, workspace_fd):
         os.set_inheritable(descriptor, False)
     with socket.socket(fileno=channel_fd) as channel:
@@ -864,7 +876,10 @@ def serve_project_bind_child() -> int:
                 if scratch_deadline is not None:
                     with (
                         _hold_socket_peer_pidfd(channel) as native_pidfd,
-                        _lease_worker_executor_producer(runtime, lifecycle, bound) as scratch,
+                        _lease_worker_executor_producer(
+                            runtime, lifecycle, bound, prepared=lease,
+                            permissions=permissions, mcs_pair=mcs_pair,
+                        ) as (scratch, permission_bytes),
                     ):
                         peer = _CREDENTIALS.unpack(credentials)
                         _live_identity(native_pidfd, peer[0])
@@ -877,6 +892,7 @@ def serve_project_bind_child() -> int:
                         rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", project_source))]
                         if channel.sendmsg([_EXECUTOR_PROJECT_SOURCE], rights, socket.MSG_DONTWAIT) != len(_EXECUTOR_PROJECT_SOURCE):
                             raise WorkerProjectHandoffError("worker_executor_source_handoff_unverified")
+                        send_worker_permission_bytes(channel, native_pidfd, permission_bytes, deadline_ns=scratch_deadline)
                         if _receive_peer_packet(
                             channel, peer, native_pidfd, scratch_deadline, limit=len(_EXECUTOR_SCRATCH_RECEIVED),
                         ) != _EXECUTOR_SCRATCH_RECEIVED:
@@ -889,7 +905,8 @@ def serve_project_bind_child() -> int:
 def bind_operator_worker_runtime(
     observed: WorkerRuntimeUse, descriptors: tuple[int, int, int, int], deadline_ns: int, *,
     image: Path, uid: int, gid: int, home: str, user: str,
-    prepare_executor: Callable[[UseLease, int, int], None] | None = None,
+    prepare_executor: Callable[[UseLease, int, int, bytes], None] | None = None,
+    permissions: WorkerPermissionReceipt | None = None, mcs_pair: str | None = None,
 ) -> bytes:
     """Bind the Worker and optionally borrow its registered producer during preparation."""
     if (
@@ -920,7 +937,11 @@ def bind_operator_worker_runtime(
             return child.stdout
         for endpoint in (native, operator):
             endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        command.extend(("--executor-scratch", str(deadline_ns)))
+        if type(permissions) is not WorkerPermissionReceipt or type(mcs_pair) is not str:
+            raise WorkerProjectHandoffError("worker_project_receipt_unverified")
+        if permissions.size > MAX_HIVE_STATE_BYTES:
+            raise WorkerProjectHandoffError("worker_project_receipt_unverified")
+        command.extend(("--executor-scratch", str(deadline_ns), mcs_pair, permissions.sha256, str(permissions.size)))
         child = run_worker_host_mount_operation(partial(
             subprocess.Popen, command, pass_fds=held,
             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, **options,
@@ -957,7 +978,10 @@ def bind_operator_worker_runtime(
                 or not os.path.samestat(source, workspace)
             ):
                 raise WorkerProjectHandoffError("worker_executor_source_handoff_unverified")
-            prepare_executor(bound, project_source, scratch)
+            permission_bytes = _read_worker_project_permissions(
+                native, child_pidfd, credentials, permissions, deadline_ns=deadline_ns,
+            )
+            prepare_executor(bound, project_source, scratch, permission_bytes)
             _send(native, child_pidfd, _EXECUTOR_SCRATCH_RECEIVED, deadline_ns)
         if child.wait(timeout=max(0, deadline_ns - monotonic_ns()) / 1e9) != 0:
             raise WorkerProjectHandoffError("worker_project_runtime_unverified")

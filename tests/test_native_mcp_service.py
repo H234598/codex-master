@@ -40,11 +40,13 @@ class NativeMcpServiceTests(unittest.TestCase):
             return lease
 
         @contextmanager
-        def hold_scratch(runtime, store, bound):
+        def hold_scratch(runtime, store, bound, *, prepared, permissions, mcs_pair):
             self.assertIs(store, lifecycle)
             self.assertIs(bound, lease)
+            self.assertIs(prepared, lease)
+            self.assertEqual((permissions.sha256, permissions.size, mcs_pair), ("a" * 64, 4, "c1,c9"))
             operations.append("scratch")
-            yield 8
+            yield 8, b"plan"
             operations.append("scratch-closed")
 
         @contextmanager
@@ -69,7 +71,7 @@ class NativeMcpServiceTests(unittest.TestCase):
         output = BytesIO()
         arguments = ["bind", "3", "4", "5", "6", "7"]
         if scratch:
-            arguments += ["--executor-scratch", "1234"]
+            arguments += ["--executor-scratch", "1234", "c1,c9", "a" * 64, "4"]
         process = SimpleNamespace(
             flags=SimpleNamespace(isolated=1), argv=arguments,
             stdin=SimpleNamespace(buffer=BytesIO(b"observed")), stdout=SimpleNamespace(buffer=output),
@@ -91,6 +93,7 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(owner, "_receive_peer_packet", side_effect=receive_ack),
             patch.object(owner, "_live_identity"),
             patch.object(owner, "_wait"),
+            patch.object(owner, "send_worker_permission_bytes") as permissions,
         ):
             self.assertEqual(owner.serve_project_bind_child(), 0)
         prefix = ["open", "lookup", "source", "source-released"] if scratch else ["open", "lookup"]
@@ -106,6 +109,7 @@ class NativeMcpServiceTests(unittest.TestCase):
             ])
             duplicate.assert_called_once_with(10)
             close.assert_called_once_with(11)
+            permissions.assert_called_once_with(channel, 9, b"plan", deadline_ns=1234)
 
     def test_worker_project_plan_child_reports_only_classified_failures(self):
         from io import BytesIO
