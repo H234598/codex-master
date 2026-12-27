@@ -1307,8 +1307,14 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             if certificate != self.native_certificate:
                 with ExitStack() as pending:
                     self._install_native(self._capture_certified_native(certificate, pending), pending)
+            # Every pin is opened relative to the same descriptor. Check its
+            # canonical location on both sides of the complete set of file reads.
+            self.pin_directory.revalidate()
             for value, observation in zip(self.native_inputs, self.native_certificate["files"]):
-                value.revalidate()
+                if value.parent is self.pin_directory:
+                    value._revalidate_file()
+                else:
+                    value.revalidate()
                 if _native_stamp(os.fstat(value.fd)) != observation["stamp"]:
                     raise HiveStateError("lifecycle_native_source_changed")
             self.pin_directory.revalidate()

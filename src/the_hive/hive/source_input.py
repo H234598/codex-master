@@ -53,6 +53,10 @@ class _SourceInput:
 
     def revalidate(self) -> None:
         self.parent.revalidate()
+        self._revalidate_file()
+
+    def _revalidate_file(self) -> None:
+        """Check the file and its name relative to an already checked parent."""
         if self.fd is None or self.parent.fd is None:
             raise HiveRuntimeError("source_context_closed")
         if (

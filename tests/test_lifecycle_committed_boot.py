@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from the_hive.hive import config, lifecycle_boot, lifecycle_owner as owner, repositories, state
+from the_hive.hive.source_input import HiveRuntimeError, _SourceInput
 from the_hive.hook_session_pin_store import _binding_name
 from the_hive.native_registry import empty_registry
 from the_hive.hive.lifecycle_owner import digest, encode
@@ -41,6 +42,61 @@ def test_native_certificate_keeps_one_pin_directory_open(tmp_path):
         assert all(value.parent is pin for value in inputs[1:])
         for value in inputs:
             value.revalidate()
+
+
+@pytest.mark.parametrize("change", [None, "file", "directory_during_read"])
+def test_native_certificate_checks_shared_directory_around_all_pin_reads(
+    tmp_path, monkeypatch, change,
+):
+    registry = tmp_path / "native.json"
+    registry.write_bytes(encode(empty_registry()))
+    pin_root = tmp_path / "pins"
+    pin_root.mkdir()
+    sessions = ("first", "second", "third")
+    for session in sessions:
+        (pin_root / _binding_name(session)).write_bytes(session.encode())
+    pins = SimpleNamespace(
+        _store=SimpleNamespace(state_root=pin_root),
+        session_ids=lambda: sessions,
+        revalidate=lambda: None,
+    )
+    with ExitStack() as stack:
+        inputs, directory, stamp, _, certificate = owner._capture_native_inputs(registry, pins, stack)
+        source = object.__new__(owner.HostLifecycleSource)
+        source.native_inputs = inputs
+        source.native_certificate = certificate
+        source.pin_directory = directory
+        source.pin_stamp = stamp
+        source._input_guard = RLock()
+        checks = []
+        revalidate_directory = type(directory).revalidate
+        revalidate_file = _SourceInput._revalidate_file
+
+        def revalidate_parent(candidate):
+            if candidate is directory:
+                checks.append("directory")
+            return revalidate_directory(candidate)
+
+        def read_file(candidate):
+            revalidate_file(candidate)
+            if candidate.parent is directory:
+                checks.append("pin")
+            if change == "directory_during_read" and candidate is inputs[-1]:
+                pin_root.rename(tmp_path / "previous-pins")
+                pin_root.mkdir()
+
+        monkeypatch.setattr(type(directory), "revalidate", revalidate_parent)
+        monkeypatch.setattr(_SourceInput, "_revalidate_file", read_file)
+        if change == "file":
+            (pin_root / inputs[-1].name).write_bytes(b"changed")
+            with pytest.raises(HiveRuntimeError, match="source_input_changed"):
+                source._match_native(certificate)
+        elif change == "directory_during_read":
+            with pytest.raises(repositories.RepositoryError, match="storage_directory_changed"):
+                source._match_native(certificate)
+        else:
+            source._match_native(certificate)
+            assert checks == ["directory", "pin", "pin", "pin", "directory"]
 
 
 @pytest.mark.parametrize("mount_changed", [False, True])
