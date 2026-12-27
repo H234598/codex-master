@@ -135,6 +135,7 @@ from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
 from the_hive.fleet_home_broker_selection_v2 import require_worker_project_start
 from the_hive.fleet_v1_admission_mount import lease_worker_project_mount
+from the_hive.native_original import NativeBindingError
 from the_hive.fleet_control_release_v2 import (
     WORKER_OPENAI_AGENT_OVERLAY,
     WORKER_PROJECT_AGENT_OVERLAY,
@@ -6066,12 +6067,13 @@ class _RootAgentStartAttempt(_NonTransferable):
                 descriptor = held.enter_context(
                     lease_worker_project_mount(runtime, binding.identity.mcs_pair, view),
                 )
-                held.enter_context(
+                writable = held.enter_context(
                     lease_worker_project_mount(runtime, binding.identity.mcs_pair, view, writable=True),
                 )
-            except (OSError, ValueError):
+                write_root_fds = held.enter_context(workspace.lease_writable_roots(writable))
+            except (OSError, ValueError, NativeBindingError):
                 raise RootSystemBusError("root_worker_project_mount_unverified") from None
-            yield replace(workspace, source_fd=descriptor)
+            yield replace(workspace, source_fd=descriptor, write_root_fds=write_root_fds)
 
     def _require_worker_project_grant(self, binding: PendingStartBinding, stdio: _RootV1StdioHandoff) -> None:
         source = self._source

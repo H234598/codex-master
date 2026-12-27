@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 from secrets import token_hex
 import select
 import socket
+import stat
 import struct
 from threading import Event
 from time import monotonic_ns
@@ -39,6 +40,7 @@ from the_hive.native_original import (
     NATIVE_WRITE_PERMISSION_BASE,
     NATIVE_WRITE_PERMISSION_PROFILE,
     NativeBindingError,
+    lease_native_write_roots,
     native_write_filesystem,
     resolve_native_write_roots,
     worker_project_write_labels,
@@ -490,6 +492,15 @@ class NativeWorkerWorkspace:
     source: Path
     source_identity: tuple[int, int]
     source_fd: int | None = None
+    write_root_fds: tuple[int, ...] | None = None
+
+    @contextmanager
+    def lease_writable_roots(self, descriptor: int) -> Iterator[tuple[int, ...]]:
+        """Pin the approved nodes from the verified writable side of the project mount."""
+        if type(descriptor) is not int or descriptor <= 2:
+            _readback_error()
+        with _lease_worker_workspace_roots(self, descriptor) as observed:
+            yield tuple(fd for _root, fd in observed)
 
     @classmethod
     def from_project_view(
@@ -678,7 +689,10 @@ def _require_worker_thread_permissions(
         _readback_error()
 
 
-def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None:
+@contextmanager
+def _lease_worker_workspace_roots(
+    workspace: NativeWorkerWorkspace, descriptor: int | None,
+) -> Iterator[tuple[tuple[tuple[str, int, int, str], int], ...]]:
     project = PurePosixPath(workspace.path)
     if (
         not isinstance(workspace.source, Path)
@@ -688,19 +702,38 @@ def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None
         or any(type(value) is not int for value in workspace.source_identity)
         or workspace.source_identity[0] < 0
         or workspace.source_identity[1] <= 0
-        or (workspace.source_fd is not None and (type(workspace.source_fd) is not int or workspace.source_fd <= 2))
+        or (descriptor is not None and (type(descriptor) is not int or descriptor <= 2))
     ):
         _readback_error()
     relative_paths = tuple(
         PurePosixPath(path).relative_to(project).as_posix()
         for path, _device, _inode, _kind in workspace.write_roots
     )
-    observed = resolve_native_write_roots(
+    with lease_native_write_roots(
         workspace.source, relative_paths, project_identity=workspace.source_identity,
-        project_fd=workspace.source_fd, require_same_mount=True,
-    )
-    if tuple(entry[1:] for entry in observed) != tuple(entry[1:] for entry in workspace.write_roots):
-        _readback_error()
+        project_fd=descriptor, require_same_mount=True,
+    ) as observed:
+        if tuple(root[1:] for root, _fd in observed) != tuple(entry[1:] for entry in workspace.write_roots):
+            _readback_error()
+        yield observed
+
+
+def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None:
+    with _lease_worker_workspace_roots(workspace, workspace.source_fd):
+        if workspace.write_root_fds is None:
+            return
+        if len(workspace.write_root_fds) != len(workspace.write_roots):
+            _readback_error()
+        for descriptor, (_path, device, inode, kind) in zip(
+            workspace.write_root_fds, workspace.write_roots, strict=True,
+        ):
+            expected_type = stat.S_IFDIR if kind == "directory" else stat.S_IFREG
+            info = os.fstat(descriptor)
+            if (
+                (info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode)) != (device, inode, expected_type)
+                or (kind == "file" and info.st_nlink != 1)
+            ):
+                _readback_error()
 
 
 def _managed_role_parameters(

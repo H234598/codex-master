@@ -20,8 +20,8 @@ import socket
 import stat
 import struct
 import time
-from collections.abc import Callable
-from contextlib import ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from typing import Any
 from threading import RLock
 
@@ -67,24 +67,26 @@ def worker_project_write_labels(mcs_pair: str) -> tuple[bytes, bytes]:
     )
 
 
-def resolve_native_write_roots(
+@contextmanager
+def lease_native_write_roots(
     cwd: Path, declared_paths: tuple[str, ...], *,
     project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
     require_same_mount: bool = False,
     expected_label: bytes | None = None,
     expected_file_label: bytes | None = None,
-) -> tuple[tuple[str, int, int, str], ...]:
-    """Resolve exact write roots relative to one opened, verified worktree.
+) -> Iterator[tuple[tuple[tuple[str, int, int, str], int], ...]]:
+    """Keep the exact authorized inodes open for the duration of a caller's lease.
 
     A non-recursive Worker bind requires all components to stay on its mount.
     """
     if not declared_paths:
         raise NativeBindingError("native_assignment_filesystem_scope_missing")
     flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    roots: list[tuple[str, int, int, str]] = []
-    try:
-        fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
+    roots: dict[tuple[str, int, int, str], int] = {}
+    with ExitStack() as held:
         try:
+            fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
+            held.callback(os.close, fd)
             base = os.fstat(fd)
             if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
                 raise NativeBindingError("native_assignment_worktree_changed")
@@ -123,18 +125,34 @@ def resolve_native_write_roots(
                         and os.getxattr(f"/proc/self/fd/{current}", "security.selinux").rstrip(b"\0") != label
                     ):
                         raise NativeBindingError("native_assignment_filesystem_label_mismatch")
-                    roots.append((str(path), opened.st_dev, opened.st_ino, kind))
+                    root = (str(path), opened.st_dev, opened.st_ino, kind)
+                    if root not in roots:
+                        roots[root] = os.dup(current)
+                        held.callback(os.close, roots[root])
                 finally:
                     os.close(current)
-        finally:
-            os.close(fd)
-    except FleetHomeV2CutoverError as exc:
-        raise NativeBindingError("native_assignment_filesystem_mount_unavailable") from exc
-    except OSError as exc:
-        if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
-            raise NativeBindingError("native_assignment_filesystem_directory_required") from exc
-        raise NativeBindingError("native_assignment_filesystem_path_unavailable") from exc
-    return tuple(dict.fromkeys(roots))
+        except FleetHomeV2CutoverError as exc:
+            raise NativeBindingError("native_assignment_filesystem_mount_unavailable") from exc
+        except OSError as exc:
+            if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
+                raise NativeBindingError("native_assignment_filesystem_directory_required") from exc
+            raise NativeBindingError("native_assignment_filesystem_path_unavailable") from exc
+        yield tuple(roots.items())
+
+
+def resolve_native_write_roots(
+    cwd: Path, declared_paths: tuple[str, ...], *,
+    project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
+    require_same_mount: bool = False,
+    expected_label: bytes | None = None,
+    expected_file_label: bytes | None = None,
+) -> tuple[tuple[str, int, int, str], ...]:
+    """Read the identity of each authorized root without retaining descriptors."""
+    with lease_native_write_roots(
+        cwd, declared_paths, project_fd=project_fd, project_identity=project_identity,
+        require_same_mount=require_same_mount, expected_label=expected_label, expected_file_label=expected_file_label,
+    ) as roots:
+        return tuple(root for root, _descriptor in roots)
 
 
 def native_write_roots_payload(

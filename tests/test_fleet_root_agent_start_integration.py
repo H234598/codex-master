@@ -2126,19 +2126,30 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
         assert list(parent.iterdir()) == []
 
 
-@pytest.mark.parametrize("writable_available", [True, False])
-def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_path, writable_available):
+@pytest.mark.parametrize("writable_view", ["current", "missing", "replaced_file"])
+def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_path, writable_view):
     observed_mounts = []
     grants = []
+    project = tmp_path / "project"
+    project.mkdir()
+    target = project / "task.txt"
+    target.touch()
     with ExitStack() as held:
         runtime = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
         held.callback(os.close, runtime)
         info = os.fstat(runtime)
         directory = DirectoryIdentity(info.st_dev, info.st_ino, stat.S_IFDIR | 0o750)
-        view = DirectoryIdentity(27, 38, stat.S_IFDIR | 0o750)
+        project_info = project.stat()
+        view = DirectoryIdentity(project_info.st_dev, project_info.st_ino, project_info.st_mode)
+        task = target.stat()
         workspace = system_bus.NativeWorkerWorkspace(
-            "/run/the-hive-worker-project", (), tmp_path, (view.dev, view.ino),
+            "/run/the-hive-worker-project",
+            (("/run/the-hive-worker-project/task.txt", task.st_dev, task.st_ino, "file"),),
+            project, (view.dev, view.ino),
         )
+        if writable_view == "replaced_file":
+            target.rename(project / "retired.txt")
+            target.touch()
         stdio = SimpleNamespace(worker_project=(view, workspace), directory=directory, group_id=123)
         binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair="c1,c9"))
         attempt = SimpleNamespace(
@@ -2160,24 +2171,33 @@ def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_pa
         def mount(fd, mcs_pair, expected, *, writable=False):
             assert (fd, mcs_pair, expected) == (runtime, "c1,c9", view)
             observed_mounts.append(("open", writable))
-            if writable and not writable_available:
+            if writable and writable_view == "missing":
                 raise ValueError("unverified Worker view")
+            descriptor = os.open(project, os.O_RDONLY | os.O_DIRECTORY)
             try:
-                yield 56 if writable else 55
+                yield descriptor
             finally:
+                os.close(descriptor)
                 observed_mounts.append(("close", writable))
 
         monkeypatch.setattr(system_bus, "lease_worker_project_mount", mount)
         lease = system_bus._RootAgentStartAttempt._lease_worker_project(attempt, binding)
-        if writable_available:
+        if writable_view == "current":
             with lease as workspace:
-                assert workspace.source_fd == 55
+                assert os.path.samestat(os.fstat(workspace.source_fd), project_info)
+                root_fd, = workspace.write_root_fds
+                assert os.path.samestat(os.fstat(root_fd), task)
                 assert observed_mounts == [("open", False), ("open", True)]
             assert observed_mounts[-2:] == [("close", True), ("close", False)]
+            with pytest.raises(OSError):
+                os.fstat(root_fd)
         else:
             with pytest.raises(system_bus.RootSystemBusError, match="root_worker_project_mount_unverified"), lease:
                 pytest.fail("the launch consumed a Worker with an unverified writable view")
-            assert observed_mounts == [("open", False), ("open", True), ("close", False)]
+            expected_mounts = [("open", False), ("open", True)]
+            if writable_view == "replaced_file":
+                expected_mounts.append(("close", True))
+            assert observed_mounts == [*expected_mounts, ("close", False)]
         assert grants == [(binding, stdio)]
 
 
