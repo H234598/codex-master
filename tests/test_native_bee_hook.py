@@ -110,6 +110,12 @@ def test_standalone_native_events_use_the_bound_registry_owner(
             assert initialized["sessions"][0]["activity_state"] == "active"
             assert initialized["reservations"] == reservations
             assert reserved_before_write == ["native-registry-cleanup"]
+            original_inode = path.stat().st_ino
+            for event in ("UserPromptSubmit", "Stop"):
+                handler({"hook_event_name": event, "session_id": "bound"})
+                assert capsys.readouterr().err == ""
+                assert path.stat().st_ino == original_inode
+                assert reserved_before_write == ["native-registry-cleanup"]
             handler({
                 "hook_event_name": "SubagentStart", "session_id": "bound",
                 "agent_id": "bound-child", "agent_type": "worker",
@@ -131,7 +137,7 @@ def test_standalone_native_events_use_the_bound_registry_owner(
             handler({"hook_event_name": "SessionStart", "session_id": "x" * 128})
             assert capsys.readouterr().err == "error_code=native_registry_byte_budget_exceeded\n"
             assert path.read_bytes() == before
-        assert len(compositions) == 4
+        assert len(compositions) == 6
     finally:
         fixture.close()
 
@@ -365,6 +371,17 @@ class NativeBeeHookTest(unittest.TestCase):
                             "type": "command",
                             "command": NATIVE_BEE_EVENT_COMMAND,
                             "timeout": 60,
+                        }
+                    ],
+                }
+            ],
+            "SessionStart": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": NATIVE_BEE_EVENT_COMMAND,
+                            "timeout": 120,
                         }
                     ],
                 }
