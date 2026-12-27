@@ -303,8 +303,16 @@ def test_worker_executor_consumer_serves_only_the_authorized_connector(monkeypat
 
     @contextmanager
     def open_executor():
-        starts.append(True)
-        yield executor
+        starts.append("executor")
+        try:
+            yield executor
+        finally:
+            starts.append("executor closed")
+
+    def run_in_mount_namespace(operation):
+        starts.append("namespace")
+        operation()
+        starts.append("namespace closed")
 
     with executor, service, broker, owner, socket.socket(socket.AF_UNIX) as listener:
         try:
@@ -322,6 +330,7 @@ def test_worker_executor_consumer_serves_only_the_authorized_connector(monkeypat
                 lease_worker_executor_consumer(
                     received, worker, Path("/run/the-hive-worker-project"),
                     authorize=authorize, open_executor=open_executor,
+                    run_in_mount_namespace=run_in_mount_namespace,
                 ) as result,
             ):
                 subprocess.run(
@@ -332,7 +341,7 @@ def test_worker_executor_consumer_serves_only_the_authorized_connector(monkeypat
                      address.hex()],
                     check=True, timeout=5,
                 )
-                assert starts == []
+                assert starts == ["namespace"]
                 with socket.socket(socket.AF_UNIX) as peer:
                     peer.settimeout(3)
                     peer.connect(address)
@@ -348,7 +357,7 @@ def test_worker_executor_consumer_serves_only_the_authorized_connector(monkeypat
                     with peer.makefile("rb") as response:
                         assert response.readline() == reply
                 result.result(timeout=3)
-            assert starts == [True]
+            assert starts == ["namespace", "executor", "executor closed", "namespace closed"]
         finally:
             os.close(worker)
 

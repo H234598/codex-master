@@ -94,6 +94,7 @@ def lease_worker_executor_consumer(
     listener: socket.socket, worker_pidfd: int, workspace: Path, *,
     authorize: Callable[[tuple[int, int, int], int], None],
     open_executor: Callable[[], AbstractContextManager[socket.socket]],
+    run_in_mount_namespace: Callable[[Callable[[], None]], None] | None = None,
 ) -> Iterator[Future[None]]:
     """Accept one authorized connector while the managed Worker remains alive."""
     if (
@@ -108,7 +109,7 @@ def lease_worker_executor_consumer(
     stop = Event()
     result: Future[None] = Future()
 
-    def serve() -> None:
+    def relay_while_worker_is_live() -> None:
         poll = select.poll()
         poll.register(worker_pidfd, select.POLLIN)
         poll.register(listener.fileno(), select.POLLIN)
@@ -119,26 +120,32 @@ def lease_worker_executor_consumer(
             authorize(credentials, peer_pidfd)
             authorized = True
 
-        try:
-            while not stop.is_set():
-                ready = dict(poll.poll(200))
-                if worker_pidfd in ready or stop.is_set():
-                    break
-                if listener.fileno() not in ready:
+        while not stop.is_set():
+            ready = dict(poll.poll(200))
+            if worker_pidfd in ready or stop.is_set():
+                return
+            if listener.fileno() not in ready:
+                continue
+            if ready[listener.fileno()] != select.POLLIN:
+                raise NativeBindingError("native_worker_executor_listener_unverified")
+            with listener.accept()[0] as connection:
+                try:
+                    relay_worker_executor(
+                        connection, workspace, authorize=verify,
+                        open_executor=open_executor, stop=stop, worker_pidfd=worker_pidfd,
+                    )
+                except NativeBindingError:
+                    if authorized:
+                        raise
                     continue
-                if ready[listener.fileno()] != select.POLLIN:
-                    raise NativeBindingError("native_worker_executor_listener_unverified")
-                with listener.accept()[0] as connection:
-                    try:
-                        relay_worker_executor(
-                            connection, workspace, authorize=verify,
-                            open_executor=open_executor, stop=stop, worker_pidfd=worker_pidfd,
-                        )
-                    except NativeBindingError:
-                        if authorized:
-                            raise
-                        continue
-                    break
+                return
+
+    def serve() -> None:
+        try:
+            if run_in_mount_namespace is None:
+                relay_while_worker_is_live()
+            else:
+                run_in_mount_namespace(relay_while_worker_is_live)
         except Exception as error:
             result.set_exception(error)
         else:
@@ -155,6 +162,22 @@ def lease_worker_executor_consumer(
             consumer.join(3 * _IO_TIMEOUT)
             if consumer.is_alive():
                 raise NativeBindingError("native_worker_executor_consumer_still_running")
+
+
+def _send_executor_frame(
+    executor: socket.socket, pipe: select.poll, frame: bytes, running: Callable[[], bool],
+) -> None:
+    remaining = memoryview(frame)
+    while remaining and running():
+        if dict(pipe.poll(int(_IO_TIMEOUT * 1000))) != {executor.fileno(): select.POLLOUT}:
+            raise NativeBindingError("native_worker_executor_transport_unavailable")
+        try:
+            sent = executor.send(remaining, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+        except BlockingIOError:
+            continue
+        if sent <= 0:
+            raise NativeBindingError("native_worker_executor_transport_unavailable")
+        remaining = remaining[sent:]
 
 
 def _relay(
@@ -191,8 +214,12 @@ def _relay(
     buffer = bytearray()
     sender.start()
     cleanup.callback(sender.join, _IO_TIMEOUT)
+
+    def running() -> bool:
+        return (stop is None or not stop.is_set()) and not peer.poll(0)
+
     try:
-        while (stop is None or not stop.is_set()) and not peer.poll(0):
+        while running():
             try:
                 chunk = receive_credentialed_bytes(connection, credentials, 65536)
             except TimeoutError:
@@ -201,7 +228,7 @@ def _relay(
                 if buffer:
                     raise NativeBindingError("native_worker_executor_request_unverified")
                 executor.shutdown(socket.SHUT_WR)
-                while sender.is_alive() and not peer.poll(0) and (stop is None or not stop.is_set()):
+                while sender.is_alive() and running():
                     sender.join(_IO_TIMEOUT)
                 break
             buffer.extend(chunk)
@@ -210,20 +237,7 @@ def _relay(
                     raise NativeBindingError("native_worker_executor_request_unverified")
                 frame = _executor_request(bytes(buffer[:newline]), sandbox)
                 del buffer[:newline + 1]
-                remaining = memoryview(frame)
-                while remaining:
-                    if stop is not None and stop.is_set():
-                        return
-                    ready = dict(pipe.poll(int(_IO_TIMEOUT * 1000)))
-                    if peer_pidfd in ready or worker_pidfd in ready or ready.get(transport_fd) != select.POLLOUT:
-                        raise NativeBindingError("native_worker_executor_transport_unavailable")
-                    try:
-                        sent = executor.send(remaining, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
-                    except BlockingIOError:
-                        continue
-                    if sent <= 0:
-                        raise NativeBindingError("native_worker_executor_transport_unavailable")
-                    remaining = remaining[sent:]
+                _send_executor_frame(executor, pipe, frame, running)
             if len(buffer) >= MAX_RPC_MESSAGE_BYTES:
                 raise NativeBindingError("native_worker_executor_request_unverified")
     finally:

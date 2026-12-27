@@ -86,6 +86,36 @@ def _hold_native_write_root(
         os.close(current)
 
 
+def _native_write_root_path(cwd: Path, raw: str) -> tuple[PurePosixPath, Path]:
+    relative = PurePosixPath(raw)
+    path = cwd / relative
+    if (
+        not raw or not raw.isprintable() or relative.is_absolute()
+        or ".." in relative.parts or relative.as_posix() != raw
+        or any(character in str(path) for character in "*?[]")
+    ):
+        raise NativeBindingError("native_assignment_filesystem_path_invalid")
+    return relative, path
+
+
+def _native_write_root_identity(
+    path: Path, descriptor: int, expected_label: bytes | None, expected_file_label: bytes | None,
+) -> tuple[str, int, int, str]:
+    opened = os.fstat(descriptor)
+    if stat.S_ISDIR(opened.st_mode):
+        kind = "directory"
+    elif stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
+        kind = "file"
+    else:
+        raise NativeBindingError("native_assignment_filesystem_target_type")
+    label = expected_file_label if kind == "file" and expected_file_label is not None else expected_label
+    if label is not None and os.getxattr(
+        f"/proc/self/fd/{descriptor}", "security.selinux",
+    ).rstrip(b"\0") != label:
+        raise NativeBindingError("native_assignment_filesystem_label_mismatch")
+    return str(path), opened.st_dev, opened.st_ino, kind
+
+
 @contextmanager
 def lease_native_write_roots(
     cwd: Path, declared_paths: tuple[str, ...], *,
@@ -111,31 +141,9 @@ def lease_native_write_roots(
                 raise NativeBindingError("native_assignment_worktree_changed")
             project_mount = LocalFleetHomeV2Filesystem.mount_id(fd) if require_same_mount else None
             for raw in declared_paths:
-                relative = PurePosixPath(raw)
-                path = cwd / relative
-                if (
-                    not raw or not raw.isprintable() or relative.is_absolute()
-                    or ".." in relative.parts or relative.as_posix() != raw
-                    or any(character in str(path) for character in "*?[]")
-                ):
-                    raise NativeBindingError("native_assignment_filesystem_path_invalid")
+                relative, path = _native_write_root_path(cwd, raw)
                 with _hold_native_write_root(fd, relative, flags, project_mount) as current:
-                    opened = os.fstat(current)
-                    if stat.S_ISDIR(opened.st_mode):
-                        kind = "directory"
-                    elif stat.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
-                        kind = "file"
-                    else:
-                        raise NativeBindingError("native_assignment_filesystem_target_type")
-                    label = expected_label
-                    if kind == "file" and expected_file_label is not None:
-                        label = expected_file_label
-                    if (
-                        label is not None
-                        and os.getxattr(f"/proc/self/fd/{current}", "security.selinux").rstrip(b"\0") != label
-                    ):
-                        raise NativeBindingError("native_assignment_filesystem_label_mismatch")
-                    root = (str(path), opened.st_dev, opened.st_ino, kind)
+                    root = _native_write_root_identity(path, current, expected_label, expected_file_label)
                     if root not in roots:
                         roots[root] = os.dup(current)
                         held.callback(os.close, roots[root])

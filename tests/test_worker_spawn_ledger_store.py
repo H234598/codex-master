@@ -1049,8 +1049,12 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
         _lease_current_snapshot=lambda: nullcontext(SimpleNamespace(generation=7)),
         _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: b"root-ledger"),
     )
-    authority = SimpleNamespace(registry=registry, home_parent=42)
-    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    @contextmanager
+    def installed_authority(*args, **kwargs):
+        with proc_pid(None, None) as runtime_fd:
+            yield SimpleNamespace(registry=registry, home_parent=42, runtime_fd=runtime_fd)
+
+    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", installed_authority)
     monkeypatch.setattr(boot, "read_worker_project_start", lambda *a, **k: ("worker", "receipt", "ticket"))
     monkeypatch.setattr(boot, "_reopen_worker_project_home", lambda *a, **k: None)
     monkeypatch.setattr(root, "_NativePid1ProcessOperations", lambda: process)
@@ -1068,6 +1072,7 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
     def bind_executor(observed, worker_fd, group_fd, workspace_fd, proof):
         assert (proof.permissions, proof.mcs_pair) == ("receipt", mcs)
         assert os.path.samestat(os.fstat(proof.executable_fd), binary.stat())
+        assert os.path.samestat(os.fstat(proof.runtime_fd), tmp_path.stat())
         return bind(observed, worker_fd, group_fd, workspace_fd)
 
     def execute():
@@ -1090,7 +1095,8 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
 
 
 @pytest.mark.parametrize("drift", [None, "group", "uid", "extra_group", "membership"])
-def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path, monkeypatch, drift):
+@pytest.mark.parametrize("broker_gid", [None, 965])
+def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path, monkeypatch, drift, broker_gid):
     boot = fleet_v1_boot_owner
     cgroup = tmp_path / "cgroup.procs"
     cgroup.touch()
@@ -1104,6 +1110,7 @@ def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path
         boot.root._Pid1StartProcObservation(123, 0 if drift == "uid" else 10010, 10010, "/system.slice/owner"),
         boot.root._Pid1StartProcObservation(123, 10010, 10010, "/system.slice/owner" if drift == "membership" else group),
     ))
+    allowed_groups = (10010,) if broker_gid is None else (broker_gid, 10010)
     process = SimpleNamespace(
         lease_pidfd=lambda pid: nullcontext(31),
         lease_proc_root=lambda: nullcontext(32),
@@ -1112,7 +1119,7 @@ def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path
         lease_cgroup=lambda fd, path: nullcontext(35),
         read_pid1_start_proc=lambda fd: next(observations),
         cgroup_identity=lambda fd: (7, 9) if drift == "group" and fd == 35 else (7, 8),
-        read_proc_groups=lambda fd: (0, 10010) if drift == "extra_group" else (10010,),
+        read_proc_groups=lambda fd: (0, *allowed_groups) if drift == "extra_group" else allowed_groups,
     )
     monkeypatch.setattr(boot.root, "_NativePid1ProcessOperations", lambda: process)
     monkeypatch.setattr(boot.root, "_require_control2_pidfd", lambda fd, pid: None)
@@ -1120,7 +1127,9 @@ def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path
     descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         def admit():
-            return boot.admit_worker_executor(18, worker, descriptor, require_current=lambda: checks.append(True))
+            return boot.admit_worker_executor(
+                18, worker, descriptor, require_current=lambda: checks.append(True), project_gid=broker_gid,
+            )
 
         if drift is None:
             admit()

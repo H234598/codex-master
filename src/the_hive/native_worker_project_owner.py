@@ -827,6 +827,26 @@ def _lease_worker_executor_producer(
             yield descriptor, raw
 
 
+def _handoff_worker_executor_inputs(
+    channel: socket.socket, peer: tuple[int, int, int], bound: UseLease,
+    project_source: int, scratch: int, permission_bytes: bytes, deadline_ns: int,
+) -> None:
+    with _hold_socket_peer_pidfd(channel) as native_pidfd:
+        _live_identity(native_pidfd, peer[0])
+        for payload, descriptor in (
+            (_encode_lease(bound), scratch), (_EXECUTOR_PROJECT_SOURCE, project_source),
+        ):
+            _wait(channel, native_pidfd, select.POLLOUT, deadline_ns)
+            rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", descriptor))]
+            if channel.sendmsg([payload], rights, socket.MSG_DONTWAIT) != len(payload):
+                raise WorkerProjectHandoffError("worker_executor_inputs_handoff_unverified")
+        send_worker_permission_bytes(channel, native_pidfd, permission_bytes, deadline_ns=deadline_ns)
+        if _receive_peer_packet(
+            channel, peer, native_pidfd, deadline_ns, limit=len(_EXECUTOR_SCRATCH_RECEIVED),
+        ) != _EXECUTOR_SCRATCH_RECEIVED:
+            raise WorkerProjectHandoffError("worker_executor_inputs_handoff_unverified")
+
+
 def serve_project_bind_child() -> int:
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) not in {6, 11}:
         raise WorkerProjectHandoffError("worker_project_runtime_unverified")
@@ -874,29 +894,14 @@ def serve_project_bind_child() -> int:
                     now=int(time()), owner_pidfd=owner_fd, workspace_fd=workspace_fd,
                 )
                 if scratch_deadline is not None:
-                    with (
-                        _hold_socket_peer_pidfd(channel) as native_pidfd,
-                        _lease_worker_executor_producer(
-                            runtime, lifecycle, bound, prepared=lease,
-                            permissions=permissions, mcs_pair=mcs_pair,
-                        ) as (scratch, permission_bytes),
-                    ):
-                        peer = _CREDENTIALS.unpack(credentials)
-                        _live_identity(native_pidfd, peer[0])
-                        _wait(channel, native_pidfd, select.POLLOUT, scratch_deadline)
-                        payload = _encode_lease(bound)
-                        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", scratch))]
-                        if channel.sendmsg([payload], rights, socket.MSG_DONTWAIT) != len(payload):
-                            raise WorkerProjectHandoffError("worker_executor_scratch_handoff_unverified")
-                        _wait(channel, native_pidfd, select.POLLOUT, scratch_deadline)
-                        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", project_source))]
-                        if channel.sendmsg([_EXECUTOR_PROJECT_SOURCE], rights, socket.MSG_DONTWAIT) != len(_EXECUTOR_PROJECT_SOURCE):
-                            raise WorkerProjectHandoffError("worker_executor_source_handoff_unverified")
-                        send_worker_permission_bytes(channel, native_pidfd, permission_bytes, deadline_ns=scratch_deadline)
-                        if _receive_peer_packet(
-                            channel, peer, native_pidfd, scratch_deadline, limit=len(_EXECUTOR_SCRATCH_RECEIVED),
-                        ) != _EXECUTOR_SCRATCH_RECEIVED:
-                            raise WorkerProjectHandoffError("worker_executor_scratch_handoff_unverified")
+                    with _lease_worker_executor_producer(
+                        runtime, lifecycle, bound, prepared=lease,
+                        permissions=permissions, mcs_pair=mcs_pair,
+                    ) as (scratch, permission_bytes):
+                        _handoff_worker_executor_inputs(
+                            channel, _CREDENTIALS.unpack(credentials), bound,
+                            project_source, scratch, permission_bytes, scratch_deadline,
+                        )
                     return 0
     sys.stdout.buffer.write(_encode_lease(bound))
     return 0

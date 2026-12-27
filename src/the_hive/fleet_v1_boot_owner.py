@@ -1363,6 +1363,7 @@ class WorkerExecutorBinding:
     permissions: WorkerPermissionReceipt
     mcs_pair: str
     executable_fd: int
+    runtime_fd: int
 
 
 def bind_worker_project_once(
@@ -1441,7 +1442,9 @@ def bind_worker_project_once(
                         root._fail("root_worker_runtime_unverified")
                     _check_v2_program(program, order.executable, mode)
                     result = bind_executor(
-                        observed, worker_fd, group_fd, workspace_fd, WorkerExecutorBinding(permissions, mcs_pair, program),
+                        observed, worker_fd, group_fd, workspace_fd, WorkerExecutorBinding(
+                            permissions, mcs_pair, program, authority.runtime_fd,
+                        ),
                     )
                     if not os.path.samestat(executable, os.stat("exe", dir_fd=proc_fd)):
                         root._fail("root_worker_runtime_unverified")
@@ -1451,10 +1454,14 @@ def bind_worker_project_once(
 
 def admit_worker_executor(
     pid: int, worker: root.Pid1PostStart, group_fd: int, *, require_current: Callable[[], None],
+    project_gid: int | None = None,
 ) -> None:
     """Put the held executor in the verified Worker cgroup before it can fork."""
     if type(pid) is not int or pid <= 1 or pid == worker.main_process.pid:
         root._fail("root_worker_executor_scope_unverified")
+    if project_gid is not None and (type(project_gid) is not int or not 1 <= project_gid < 2**32 - 1):
+        root._fail("root_worker_executor_scope_unverified")
+    allowed_groups = tuple(sorted({worker.agent_gid, project_gid} if project_gid is not None else {worker.agent_gid}))
     control_group = f"/system.slice/{worker.unit_name}"
     expected_group = (worker.cgroup_dev, worker.cgroup_ino)
     process = root._NativePid1ProcessOperations()
@@ -1472,7 +1479,7 @@ def admit_worker_executor(
             process.cgroup_identity(group_fd) != expected_group
             or process.cgroup_identity(current_group) != expected_group
             or (before.effective_uid, before.effective_gid) != (worker.agent_uid, worker.agent_gid)
-            or process.read_proc_groups(proc_fd) != (worker.agent_gid,)
+            or process.read_proc_groups(proc_fd) != allowed_groups
         ):
             root._fail("root_worker_executor_scope_unverified")
         payload = f"{pid}\n".encode("ascii")
@@ -2802,12 +2809,16 @@ def _discard_worker_home(
         with _open_at(parent_fd, target, flags) as home_fd:
             require_owned(home_fd)
             names = set(os.listdir(home_fd))
-            if not grave_absent or names not in ({"auth.json"}, {"auth.json", "AGENTS.md"}):
+            if not grave_absent or "auth.json" not in names or names - {"auth.json", "AGENTS.md", WORKER_EXECUTOR_CONFIG}:
                 root._fail("root_worker_home_scope_unverified")
             owner = (expected.uid, expected.gid)
             _check_v2_staged_auth_file(home_fd, committed.auth.auth_sha256, mcs_pair, owner=owner)
             if "AGENTS.md" in names:
                 _check_unstarted_worker_instructions(home_fd, owner, mcs_pair)
+            if WORKER_EXECUTOR_CONFIG in names:
+                from the_hive.fleet_worker_executor_endpoint import require_worker_executor_config
+
+                require_worker_executor_config(home_fd, mcs_pair, *owner)
     else:
         with _open_at(parent_fd, grave, flags) as grave_fd:
             if not filesystem._lstat_absent(grave_fd, "root"):

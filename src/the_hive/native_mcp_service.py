@@ -214,7 +214,11 @@ def _lease_bound_worker_executor(
 ) -> Iterator[Future[None]]:
     from the_hive import fleet_root_system_bus as root
     from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
-    from the_hive.fleet_v1_admission_mount import run_worker_host_mount_operation
+    from the_hive.fleet_home_broker_protocol import DirectoryIdentity
+    from the_hive.fleet_v1_admission_mount import (
+        lease_executor_runtime, lease_executor_scratch_mount, lease_worker_project_mount,
+        run_worker_executor_mount_operation,
+    )
     from the_hive.fleet_v1_boot_owner import admit_worker_executor
     from the_hive.fleet_worker_executor import lease_executor_scratch, lease_worker_executor
     from the_hive.fleet_worker_executor_bridge import lease_worker_executor_consumer
@@ -233,6 +237,12 @@ def _lease_bound_worker_executor(
     identity = post.agent_uid, post.agent_gid
     group = f"/system.slice/{post.unit_name}"
     label = f"system_u:system_r:the_hive_agent_t:s0:{proof.mcs_pair}".encode("ascii")
+    project_gid = os.fstat(proof.runtime_fd).st_gid
+    if not 1 <= project_gid < 2**32 - 1:
+        raise NativeBindingError("native_worker_executor_scope_unverified")
+    project_groups = tuple(sorted({post.agent_gid, project_gid}))
+    project_info = os.fstat(source)
+    project_identity = DirectoryIdentity(project_info.st_dev, project_info.st_ino, project_info.st_mode)
     process = root._NativePid1ProcessOperations()
     with ExitStack() as held:
         def duplicate(descriptor: int) -> int:
@@ -242,7 +252,7 @@ def _lease_bound_worker_executor(
 
         worker = duplicate(worker_fd)
         cgroup = duplicate(group_fd)
-        project = duplicate(source)
+        runtime = duplicate(proof.runtime_fd)
         scratch_root = duplicate(producer)
         executable = duplicate(proof.executable_fd)
         endpoint = held.enter_context(listener.dup())
@@ -257,6 +267,7 @@ def _lease_bound_worker_executor(
                     post.main_process.start_time, *identity, group,
                 )
                 or process.read_proc_label(main_proc) != label
+                or process.read_proc_groups(main_proc) != project_groups
                 or process.cgroup_identity(cgroup) != (post.cgroup_dev, post.cgroup_ino)
                 or worker_service_unit_snapshot(post.unit_name) != (group, post.invocation_id, "loaded")
             ):
@@ -283,18 +294,25 @@ def _lease_bound_worker_executor(
         def open_executor() -> Iterator[socket.socket]:
             side, child = socket.socketpair()
             with side, child, ExitStack() as running:
-                scratch = running.enter_context(lease_executor_scratch(scratch_root, identity))
-                executor = lease_worker_executor(
-                    workspace, project, executable, scratch, identity=identity, transport=child,
-                    admit=partial(admit_worker_executor, worker=post, group_fd=cgroup, require_current=require_worker),
+                broker = running.enter_context(lease_executor_runtime(runtime))
+                project = running.enter_context(
+                    lease_worker_project_mount(broker, proof.mcs_pair, project_identity, writable=True)
                 )
-                run_worker_host_mount_operation(partial(running.enter_context, executor))
+                disk = running.enter_context(lease_executor_scratch(scratch_root, identity))
+                scratch = running.enter_context(lease_executor_scratch_mount(broker, disk, project_gid))
+                running.enter_context(lease_worker_executor(
+                    workspace, project, executable, scratch, identity=identity, transport=child,
+                    project_gid=project_gid,
+                    admit=partial(admit_worker_executor, worker=post, group_fd=cgroup,
+                                  project_gid=project_gid, require_current=require_worker),
+                ))
                 child.close()
                 yield side
 
         require_worker()
         yield held.enter_context(lease_worker_executor_consumer(
             endpoint, worker, Path(workspace.path), authorize=authorize, open_executor=open_executor,
+            run_in_mount_namespace=run_worker_executor_mount_operation,
         ))
 
 
@@ -417,6 +435,38 @@ def _managed_worker_project_owner(
 
         prepared.add_done_callback(finished)
 
+    def serve_capacity(
+        connection: socket.socket, order: bytes, broker_pidfd: int,
+        credentials: tuple[int, int, int], deadline: int,
+    ) -> bytes:
+        request, separator, manifest = order.partition(b"\n")
+        if request != WORKER_CAPACITY_REQUEST or (separator and not manifest):
+            raise NativeBindingError("native_worker_capacity_request_invalid")
+        ready = WORKER_CAPACITY_READY
+        if separator:
+            release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
+            try:
+                bindings = qualify_worker_credentials(
+                    release, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid,
+                    operator_gid=account.pw_gid, require_broker=partial(_require_live, broker_pidfd), deadline_ns=deadline,
+                )
+            except (ImportError, KeyError, OSError, RootSystemBusError, RuntimeError, ValueError):
+                _require_live(broker_pidfd)
+                bindings = {}
+            ready += b"\n" + json.dumps(bindings, sort_keys=True, separators=(",", ":")).encode("ascii")
+        with host_operator() as operator, hold_operator_worker_capacity(deadline, **operator) as require_operator:
+            require_operator()
+            if separator:
+                send_worker_authorization(connection, broker_pidfd, ready, deadline_ns=deadline)
+            else:
+                send_worker_project_prepared(connection, ready, deadline_ns=deadline)
+            if _receive_peer_packet(
+                connection, credentials, broker_pidfd, deadline, limit=len(WORKER_CAPACITY_RELEASE),
+            ) != WORKER_CAPACITY_RELEASE:
+                raise NativeBindingError("native_worker_capacity_release_invalid")
+            require_operator()
+        return WORKER_CAPACITY_RELEASED
+
     def serve_operation(connection: socket.socket) -> None:
         received_at = monotonic_ns()
         deadline = received_at + _REGULAR_REQUEST_BUDGET_NS
@@ -429,33 +479,7 @@ def _managed_worker_project_owner(
             order = receive_worker_owner_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
             require_broker = partial(_require_live, broker_pidfd)
             if operation == WORKER_CAPACITY_FRAME:
-                request, separator, manifest = order.partition(b"\n")
-                if request != WORKER_CAPACITY_REQUEST or (separator and not manifest):
-                    raise NativeBindingError("native_worker_capacity_request_invalid")
-                ready = WORKER_CAPACITY_READY
-                if separator:
-                    release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
-                    try:
-                        bindings = qualify_worker_credentials(
-                            release, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid,
-                            operator_gid=account.pw_gid, require_broker=require_broker, deadline_ns=deadline,
-                        )
-                    except (ImportError, KeyError, OSError, RootSystemBusError, RuntimeError, ValueError):
-                        require_broker()
-                        bindings = {}
-                    ready += b"\n" + json.dumps(bindings, sort_keys=True, separators=(",", ":")).encode("ascii")
-                with host_operator() as operator, hold_operator_worker_capacity(deadline, **operator) as require_operator:
-                    require_operator()
-                    if separator:
-                        send_worker_authorization(connection, broker_pidfd, ready, deadline_ns=deadline)
-                    else:
-                        send_worker_project_prepared(connection, ready, deadline_ns=deadline)
-                    if _receive_peer_packet(
-                        connection, credentials, broker_pidfd, deadline, limit=len(WORKER_CAPACITY_RELEASE),
-                    ) != WORKER_CAPACITY_RELEASE:
-                        raise NativeBindingError("native_worker_capacity_release_invalid")
-                    require_operator()
-                reply = WORKER_CAPACITY_RELEASED
+                reply = serve_capacity(connection, order, broker_pidfd, credentials, deadline)
             elif operation == WORKER_AUTHORIZATION_FRAME:
                 with host_operator() as operator:
                     reply = read_operator_worker_assignment(order, deadline, **operator)

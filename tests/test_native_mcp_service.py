@@ -18,7 +18,7 @@ class NativeMcpServiceTests(unittest.TestCase):
         from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
 
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
-        proof = fleet_v1_boot_owner.WorkerExecutorBinding(WorkerPermissionReceipt("a" * 64, 4), "c1,c9", 24)
+        proof = fleet_v1_boot_owner.WorkerExecutorBinding(WorkerPermissionReceipt("a" * 64, 4), "c1,c9", 24, 25)
         finished: Future[None] = Future()
         events = []
         broker, native = socket.socketpair(type=socket.SOCK_SEQPACKET)

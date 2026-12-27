@@ -6,6 +6,7 @@ from contextlib import contextmanager
 import ctypes
 import fcntl
 import os
+import secrets
 import stat
 from typing import TypeVar
 
@@ -116,6 +117,96 @@ def run_worker_host_mount_operation(operation: Callable[[], _MOUNT_RESULT]) -> _
             return worker.submit(in_host_namespace).result()
     finally:
         os.close(namespace)
+
+
+def run_worker_executor_mount_operation(operation: Callable[[], None]) -> None:
+    """Keep the live project views and any temporary bind mounts off the host."""
+    def private_operation() -> None:
+        kernel = ctypes.CDLL(None, use_errno=True)
+        _require_kernel_success(kernel.unshare(0x00020000))  # CLONE_NEWNS
+        _require_kernel_success(kernel.mount(None, b"/", None, 0x4000 | 0x40000, None))  # MS_REC | MS_PRIVATE
+        operation()
+
+    run_worker_host_mount_operation(private_operation)
+
+
+@contextmanager
+def lease_executor_runtime(expected_fd: int) -> Iterator[int]:
+    """Reopen the broker's runtime on the current thread's cloned mount."""
+    runtime = os.open(DIRECTORY_PATH, _PATH_FLAGS | os.O_DIRECTORY)
+    try:
+        if not os.path.samestat(os.fstat(runtime), os.fstat(expected_fd)):
+            raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+        yield runtime
+    finally:
+        os.close(runtime)
+
+
+def _bind_executor_scratch(source_fd: int, target_fd: int) -> int:
+    from the_hive.fleet_root_system_bus import _openat2
+
+    # open_tree needs a descriptor on a mount in this thread's namespace.
+    path = os.readlink(f"/proc/thread-self/fd/{source_fd}")
+    if not path.startswith("/"):
+        raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+    root = os.open("/", _PATH_FLAGS | os.O_DIRECTORY)
+    try:
+        source = _openat2(root, path[1:], _PATH_FLAGS | os.O_DIRECTORY)
+        try:
+            if not os.path.samestat(os.fstat(source), os.fstat(source_fd)):
+                raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+            return _bind_project_view(source, target_fd, writable=True)
+        finally:
+            os.close(source)
+    finally:
+        os.close(root)
+
+
+@contextmanager
+def lease_executor_scratch_mount(runtime_fd: int, scratch_fd: int, broker_gid: int) -> Iterator[int]:
+    """Expose the registered scratch leaf through a traversable private mount."""
+    runtime = os.fstat(runtime_fd)
+    if (
+        runtime.st_uid != 0 or runtime.st_gid != broker_gid
+        or runtime.st_mode != (stat.S_IFDIR | 0o750)
+        or os.path.samestat(os.stat("/proc/thread-self/ns/mnt"), os.stat("/proc/1/ns/mnt"))
+    ):
+        raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+    name = "executor-scratch-" + secrets.token_hex(16)
+    os.mkdir(name, 0o700, dir_fd=runtime_fd)
+    placeholder = os.stat(name, dir_fd=runtime_fd, follow_symlinks=False)
+    path = f"{DIRECTORY_PATH}/{name}"
+    attached = None
+    try:
+        target = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=runtime_fd)
+        try:
+            if not os.path.samestat(os.fstat(target), placeholder):
+                raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+            attached = _bind_executor_scratch(scratch_fd, target)
+        finally:
+            os.close(target)
+        mounted = os.open(name, _PATH_FLAGS | os.O_DIRECTORY, dir_fd=runtime_fd)
+        try:
+            if (
+                LocalFleetHomeV2Filesystem.mount_id(mounted) != attached
+                or not os.path.samestat(os.fstat(mounted), os.fstat(scratch_fd))
+            ):
+                raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+            yield mounted
+        finally:
+            os.close(mounted)
+    finally:
+        if attached is not None:
+            mounted = os.open(name, _PATH_FLAGS | os.O_DIRECTORY, dir_fd=runtime_fd)
+            try:
+                if LocalFleetHomeV2Filesystem.mount_id(mounted) != attached:
+                    raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+            finally:
+                os.close(mounted)
+            _unmount_worker_view(path)
+        if not os.path.samestat(os.stat(name, dir_fd=runtime_fd, follow_symlinks=False), placeholder):
+            raise LegacyAdmissionMountError("root_worker_executor_mount_unverified")
+        os.rmdir(name, dir_fd=runtime_fd)
 
 
 def _require_worker_runtime(runtime_fd: int) -> None:

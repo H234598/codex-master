@@ -87,6 +87,7 @@ def lease_executor_scratch(producer_fd: int, identity: tuple[int, int]) -> Itera
 def lease_worker_executor(
     workspace: NativeWorkerWorkspace, project_fd: int, executable_fd: int, scratch_fd: int,
     *, identity: tuple[int, int] | None = None,
+    project_gid: int | None = None,
     admit: Callable[[int], None] | None = None,
     transport: socket.socket | None = None,
 ) -> Iterator[subprocess.Popen[bytes]]:
@@ -99,6 +100,10 @@ def lease_worker_executor(
     executing Bubblewrap or starting any descendants.
     """
     project = PurePosixPath(workspace.path)
+    if project_gid is not None and (
+        identity is None or type(project_gid) is not int or not 1 <= project_gid < 2**32 - 1
+    ):
+        raise NativeBindingError("native_worker_executor_inputs_unverified")
     if identity is None:
         uid, gid = os.geteuid(), os.getegid()
         if 0 in os.getgroups():
@@ -108,9 +113,9 @@ def lease_worker_executor(
         if os.geteuid() != 0 or type(identity) is not tuple or len(identity) != 2 or admit is None:
             raise NativeBindingError("native_worker_executor_inputs_unverified")
         uid, gid = identity
-        # Popen applies these in the child before exec. The privileged owner
-        # keeps its own credentials while the executor inherits no groups.
-        drop_credentials = {"user": uid, "group": gid, "extra_groups": ()}
+        # Preserve only the broker group's granted Worktree ACL in the child.
+        extra_groups = (project_gid,) if project_gid is not None and project_gid != gid else ()
+        drop_credentials = {"user": uid, "group": gid, "extra_groups": extra_groups}
     if (
         any(type(number) is not int or not 1 <= number < 2**32 - 1 for number in (uid, gid))
         or not project.is_absolute()
