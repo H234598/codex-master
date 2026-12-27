@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 import hashlib
@@ -35,6 +35,7 @@ from the_hive.hive.repositories import RepositoryRegistry, StorageAccess
 _STATE_PATH = PurePosixPath("worktree-lifecycle-v1.json")
 # Keep the existing state file; schema 2 separates object lifetime from history.
 _MAX_HISTORY_PER_WORKTREE = 128
+_WORKER_RETIRED_BEFORE_BINDING = "worker_retired_before_binding"
 _RUNTIME_BINDING_SEAL = object()
 _G5_SCOPE_BINDING_SEAL = object()
 _END_EVIDENCE_SEAL = object()
@@ -60,6 +61,18 @@ def _required_text(value: object, *, maximum: int = 512) -> bool:
 
 def _valid_integer(value: object, *, minimum: int = 0) -> bool:
     return type(value) is int and value >= minimum
+
+
+def _last_observed_use_end(history: Iterable[Mapping[str, object]]) -> int | None:
+    return max(
+        (
+            cast(int, row["observed_at"])
+            for row in history
+            if row.get("event") in ("process_exit_observed", _WORKER_RETIRED_BEFORE_BINDING)
+            and _valid_integer(row.get("observed_at"))
+        ),
+        default=None,
+    )
 
 
 def _require_text(value: object, *, code: str, maximum: int = 512) -> None:
@@ -3256,16 +3269,7 @@ class WorktreeLifecycleStore:
         claimed = tree["maintenance_claim"] is not None
         ended_at = None
         if tree.get("origin") is not None and not in_use and not claimed:
-            ended_at = max(
-                (
-                    row["observed_at"]
-                    for row in tree["use_history"]
-                    if row.get("event") == "process_exit_observed"
-                    and isinstance(row.get("observed_at"), int)
-                    and not isinstance(row.get("observed_at"), bool)
-                ),
-                default=None,
-            )
+            ended_at = _last_observed_use_end(tree["use_history"])
         return WorktreeUseStatus(ended_at, in_use, claimed)
 
     def last_use_ended_at_for_claim(
@@ -3286,13 +3290,7 @@ class WorktreeLifecycleStore:
                 or tree.get("origin") is None
             ):
                 raise WorktreeLifecycleError("maintenance_claim_mismatch")
-            ended = [
-                row["observed_at"]
-                for row in tree["use_history"]
-                if row.get("event") == "process_exit_observed"
-                and _valid_integer(row.get("observed_at"))
-            ]
-            return max(ended) if ended else None
+            return _last_observed_use_end(tree["use_history"])
 
     def source_origin_snapshot(self) -> WorktreeSourceOriginSnapshot:
         """Project persisted source membership through the read-only owner."""
@@ -4056,7 +4054,7 @@ class WorktreeLifecycleStore:
             tree["active_uses"].remove(_lease_payload(lease))
             tree["use_history"].append({
                 "lease_id": lease.lease_id,
-                "event": "worker_retired_before_binding",
+                "event": _WORKER_RETIRED_BEFORE_BINDING,
                 "observed_at": now,
                 "worker_return_digest": self._worker_return_digest(lease),
             })
@@ -4078,7 +4076,7 @@ class WorktreeLifecycleStore:
             if retired_pending else type(lease.runtime_scope) is not WorkerServiceScopeIdentity
         ):
             raise WorktreeLifecycleError("worker_project_return_unverified")
-        event = "worker_retired_before_binding" if retired_pending else "process_exit_observed"
+        event = _WORKER_RETIRED_BEFORE_BINDING if retired_pending else "process_exit_observed"
         proof = self._worker_return_digest(lease)
         with self._owner_entry(read_only=True):
             tree = self._get_tree(self._read_locked(), _binding_key(lease.binding), lease.binding, create=False)

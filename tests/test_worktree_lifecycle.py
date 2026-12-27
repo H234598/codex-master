@@ -709,6 +709,9 @@ def test_retired_pending_worker_return_is_transactional(worker_project_owner):
     assert completion is not None and completion.confirms(lease)
     with pytest.raises(WorktreeLifecycleError, match="worker_project_return_unverified"):
         reopened.completed_worker_use(lease)
+    assert reopened.use_status(binding) == WorktreeUseStatus(3, False, False)
+    claim = reopened.claim_maintenance(binding, now=5)
+    assert reopened.last_use_ended_at_for_claim(binding, claim) == 3
 
 
 def _persist_joined_native_use(
