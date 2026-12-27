@@ -75,6 +75,7 @@ def test_clean_attestation_binds_and_attributes_allowed_file(tmp_path: Path) -> 
     ("case", "expected"),
     (
         ("tracking", "ok"),
+        ("long_branch", "ok"),
         ("recovery", "ok"),
         ("own_branch", "headless_attestation_invalid"),
         ("ambiguous_own_branch", "headless_attestation_invalid"),
@@ -87,7 +88,8 @@ def test_worker_return_checks_tracking_changes_against_the_original_config(
     tmp_path: Path, case: str, expected: str,
 ) -> None:
     repository, worktree = _repository(tmp_path)
-    _git(worktree, "branch", "-m", "hive/worker")
+    branch_name = "hive/" + "/".join(["a" * 99] * 10) if case == "long_branch" else "hive/worker"
+    _git(worktree, "branch", "-m", branch_name)
     if case == "ambiguous_own_branch":
         _git(worktree, "tag", "hive/worker")
     config = repository / ".git" / "config"
@@ -114,7 +116,7 @@ def test_worker_return_checks_tracking_changes_against_the_original_config(
             _git(repository, "config", "--local", f"branch.{branch}.merge", f"refs/heads/{branch}")
     if case == "outside_scope":
         (worktree / "unexpected.txt").write_text("outside scope\n", encoding="utf-8")
-    if case != "tracking":
+    if case not in {"tracking", "long_branch"}:
         assert store.finalize(binding).code == "headless_attestation_invalid"
         record = store._record_path(attestation.attestation_id)
         old_record = record.read_bytes()

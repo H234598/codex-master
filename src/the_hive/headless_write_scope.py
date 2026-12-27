@@ -40,6 +40,7 @@ MAX_INDEX_EVIDENCE_ENTRIES = 8192
 MAX_INDEX_EVIDENCE_BYTES = 32 * 1024
 MAX_GIT_METADATA_BYTES = 64 * 1024
 MAX_GIT_METADATA_FILE_BYTES = 16 * 1024
+MAX_GIT_BRANCH_BYTES = 4096
 _ATTESTATION_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 _GIT_OBJECT_ID_RE = re.compile(r"^[0-9a-f]{40,64}$")
 _GIT_TRACKING_SECTION_RE = re.compile(
@@ -1438,7 +1439,9 @@ class HeadlessWriteScopeStore:
         branch_result = self._git(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd)
         branch: str | None
         if branch_result.returncode == 0:
-            branch = self._bounded_output(branch_result.stdout, "branch").strip()
+            branch = self._bounded_output(
+                branch_result.stdout, "branch", max_bytes=MAX_GIT_BRANCH_BYTES,
+            ).strip()
             if not branch or any(char.isspace() for char in branch):
                 raise self._failure(
                     "headless_attestation_invalid",
@@ -2102,7 +2105,8 @@ class HeadlessWriteScopeStore:
             branch_ref = self._git(["symbolic-ref", "--quiet", "HEAD"], attestation.worktree_path)
             if branch_ref.returncode == 0 and not attestation.detached:
                 full_branch = self._bounded_output(
-                    branch_ref.stdout, "Git symbolic HEAD", max_bytes=MAX_PATH_CHARS,
+                    branch_ref.stdout, "Git symbolic HEAD",
+                    max_bytes=MAX_GIT_BRANCH_BYTES + len("refs/heads/"),
                 ).strip()
                 if full_branch.startswith("refs/heads/") and len(full_branch) > len("refs/heads/"):
                     tracking_baseline = (baseline, full_branch.removeprefix("refs/heads/"))
