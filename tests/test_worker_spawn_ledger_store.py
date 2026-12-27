@@ -660,6 +660,7 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
 @pytest.mark.parametrize("drift", (
     None, "phase", "permissions", "assignment", "quarantined", "quarantined_live",
     "administrative_running", "administrative_quarantined", "administrative_bad_ack",
+    "administrative_pending", "administrative_pending_live", "administrative_pending_running", "pending_ordinary",
 ))
 def test_root_worker_project_return_requires_the_current_ledger_grant(state_root, monkeypatch, drift):
     from test_fleet_control_release_v2 import SPEC
@@ -676,7 +677,11 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     ))
     reserved = harness.port.coordinate(harness.ticket, harness.carrier)
     administrative = drift is not None and drift.startswith("administrative_")
-    quarantined = drift in ("quarantined", "quarantined_live", "administrative_quarantined", "administrative_bad_ack")
+    pending = drift is not None and "pending" in drift
+    quarantined = drift in (
+        "quarantined", "quarantined_live", "administrative_quarantined", "administrative_bad_ack",
+        "administrative_pending", "administrative_pending_live", "pending_ordinary",
+    )
     if quarantined:
         assert harness.port.claim_start(reserved) is None
         assert harness.port.advance_start(reserved, SpawnPhase.START_GRANTED)
@@ -707,9 +712,9 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     scope = WorkerServiceScopeIdentity(unit, f"/system.slice/{unit}", "a" * 32, 1, 2, current.boot_id, 2000, 2000)
     runtime = RuntimeProcessIdentity(7, 8, current.boot_id, 7, "a" * 64)
     bound = replace(prepared, revision=4, fence=6, runtime_process=runtime, runtime_scope=scope)
-    request = WorkerProjectReturn(prepared, bound, receipt, "c1,c9")
+    request = WorkerProjectReturn(prepared, None if pending else bound, receipt, "c1,c9")
     monkeypatch.setattr(boot, "_lease_installed_worker_project_authority",
-                        lambda *a, **k: nullcontext(SimpleNamespace(registry=registry, runtime_fd=42)))
+                        lambda *a, **k: nullcontext(SimpleNamespace(registry=registry, runtime_fd=42, pid1_root=43)))
     restored = []
     observed_end = []
     retired = []
@@ -736,13 +741,25 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         return b"incomplete" if drift == "administrative_bad_ack" else request.completion()
 
     def retire(worker, completion, *, recover_quarantined):
-        assert worker.principal_id == bound.principal_id and completion.confirms(bound)
+        assert worker.principal_id == request.lease.principal_id and completion.confirms(request.lease)
         assert recover_quarantined is True and restored == [True]
         retired.append(True)
 
     registry.retire_completed_worker = retire
 
     monkeypatch.setattr(boot, "_return_worker_project_views", restore)
+
+    def require_retired(root_fd, mcs_pair):
+        assert (root_fd, mcs_pair) == (43, "c1,c9")
+        if drift == "administrative_pending_live":
+            boot.root._fail("root_worker_project_return_unverified")
+
+    def restore_pending(raw, lease, mcs_pair, pin, source, *, retire_views):
+        assert (raw, lease, mcs_pair, pin, source) == (plan, prepared, "c1,c9", receipt, 11)
+        restored.append(True)
+
+    monkeypatch.setattr(boot, "_require_retired_worker_slot", require_retired)
+    monkeypatch.setattr(boot, "restore_retired_pending_worker_source", restore_pending)
 
     def execute():
         return boot.return_worker_project_once(
@@ -751,7 +768,7 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
             retire_quarantine=administrative,
         )
 
-    if drift in (None, "quarantined", "administrative_quarantined"):
+    if drift in (None, "quarantined", "administrative_quarantined", "administrative_pending"):
         assert execute() == request.completion() and restored == [True]
     elif drift == "quarantined_live":
         from the_hive.worktree_lifecycle import WorktreeLifecycleError
@@ -762,8 +779,25 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_return_unverified"):
             execute()
         assert restored == ([True] if drift == "administrative_bad_ack" else [])
-    assert observed_end == ([True] if quarantined else [])
-    assert retired == ([True] if drift == "administrative_quarantined" else [])
+    assert observed_end == ([True] if quarantined and not pending else [])
+    assert retired == ([True] if drift in ("administrative_quarantined", "administrative_pending") else [])
+
+
+@pytest.mark.parametrize("state,cgroup_absent,accepted", (
+    (("", "", "retired"), True, True),
+    (("", "", "not-found"), False, False),
+    (("/system.slice/worker", "e" * 32, "loaded"), True, False),
+))
+def test_retired_pending_worker_slot_requires_idle_unit_and_absent_cgroup(monkeypatch, state, cgroup_absent, accepted):
+    boot = fleet_v1_boot_owner
+    monkeypatch.setattr(boot, "worker_service_unit_snapshot", lambda unit: state)
+    monkeypatch.setattr(boot, "_lease_parent", lambda *args: nullcontext((42, "unit")))
+    monkeypatch.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", staticmethod(lambda *args: cgroup_absent))
+    if accepted:
+        boot._require_retired_worker_slot(43, "c1,c9")
+    else:
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_return_unverified"):
+            boot._require_retired_worker_slot(43, "c1,c9")
 
 
 def test_native_worker_authorization_transfers_full_scoped_payload(monkeypatch):

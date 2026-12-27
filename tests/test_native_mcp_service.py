@@ -853,7 +853,7 @@ class NativeServiceGenerationTest(unittest.TestCase):
         generation = service.NativeServiceGeneration(Path("/image"), Path("/origin"), "sha256:" + "a" * 64, 1000,
                                                      (Path("/codex"), "b" * 64))
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
-        request = SimpleNamespace(bound=SimpleNamespace(owner_process=SimpleNamespace(pid=42)))
+        request = SimpleNamespace(lease=SimpleNamespace(owner_process=SimpleNamespace(pid=42)))
         unit = "the-hive-home-broker.service"
 
         for case in ("original", "changed_pid", "wrong_label"):
@@ -878,13 +878,14 @@ class NativeServiceGenerationTest(unittest.TestCase):
                 patch.object(broker, "_Pid1StartObserver", return_value=observer),
                 patch.object(broker, "_borrow_pid1_fd", side_effect=lambda *args: args[-1]),
                 patch.object(WorktreeLifecycleStore, "_require_worker_source_owner") as owner_check,
-                patch.object(boot, "_decode_worker_return_order", return_value=(object(), request)),
+                patch.object(boot, "_decode_worker_return_order", return_value=(object(), request)) as decode,
                 patch.object(boot, "return_worker_project_once") as return_once,
                 patch.object(project, "lease_worker_operator_image", return_value=nullcontext(Path("/verified-image"))),
             ):
                 if case == "original":
                     service._recover_quarantined_worker_project(generation, b"request")
-                    owner_check.assert_called_once_with(request.bound, 30)
+                    decode.assert_called_once_with(b"request", allow_retired_pending=True)
+                    owner_check.assert_called_once_with(request.lease, 30)
                     self.assertTrue(return_once.call_args.kwargs["retire_quarantine"])
                 else:
                     with self.assertRaisesRegex(NativeBindingError, "native_worker_return_owner_unverified"):

@@ -539,6 +539,37 @@ def restore_worker_project_source(
     _return_worker_files(source, plan, worker_project_write_labels(mcs_pair), worker_owner)
 
 
+def restore_retired_pending_worker_source(
+    raw: bytes, prepared: UseLease, mcs_pair: str, receipt: WorkerPermissionReceipt, source: int,
+    *, retire_views: Callable[[DirectoryIdentity], None],
+) -> None:
+    """Restore a retired slot only when all original permission targets still match."""
+    identity, plan = _verified_worker_source(raw, prepared, mcs_pair, receipt, source)
+    remaining = {entry.path: entry for entry in plan}
+    if len(remaining) != len(plan):
+        raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
+    mount = LocalFleetHomeV2Filesystem.mount_id(source)
+    source_uid = os.fstat(source).st_uid
+    pending = [PurePosixPath(".")]
+    while pending:
+        path = pending.pop()
+        entry = remaining.pop(path, None)
+        with _open_node(source, path, mount) as (fd, info):
+            if stat.S_ISLNK(info.st_mode):
+                # The launch plan grants no access to the symlink inode itself.
+                if entry is not None or info.st_uid != source_uid:
+                    raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
+                continue
+            if entry is None or not _matches_permission_inode(fd, info, entry):
+                raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
+            if stat.S_ISDIR(info.st_mode):
+                pending.extend(path / name for name in os.listdir(fd))
+    if remaining:
+        raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
+    retire_views(identity)
+    apply_worker_project_permissions(source, plan, restore=True)
+
+
 def finish_worker_project_use(
     lifecycle: WorktreeLifecycleStore,
     prepared: UseLease,
