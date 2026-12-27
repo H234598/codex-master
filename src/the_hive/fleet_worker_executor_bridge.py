@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from contextlib import AbstractContextManager, ExitStack, suppress
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
+from contextlib import AbstractContextManager, ExitStack, contextmanager, suppress
 import json
 from pathlib import Path
 import select
 import socket
 from struct import Struct
-from threading import Thread
+from threading import Event, Thread
 
 from the_hive.fleet_native_codex_readback import _invalid_constant, _object, receive_credentialed_bytes
 from the_hive.fleet_worker_executor import WORKER_EXECUTOR_ENVIRONMENT
@@ -61,6 +62,7 @@ def relay_worker_executor(
     connection: socket.socket, workspace: Path, *,
     authorize: Callable[[tuple[int, int, int], int], None],
     open_executor: Callable[[], AbstractContextManager[socket.socket]],
+    stop: Event | None = None,
 ) -> None:
     """Relay one connection for which the owner can verify the exact peer pidfd.
 
@@ -83,12 +85,78 @@ def relay_worker_executor(
         with ExitStack() as cleanup, open_executor() as executor:
             if executor.family != socket.AF_UNIX or executor.type != socket.SOCK_STREAM:
                 raise NativeBindingError("native_worker_executor_transport_unavailable")
-            _relay(connection, executor, credentials, peer_pidfd, workspace, cleanup)
+            _relay(connection, executor, credentials, peer_pidfd, workspace, cleanup, stop)
+
+
+@contextmanager
+def lease_worker_executor_consumer(
+    listener: socket.socket, worker_pidfd: int, workspace: Path, *,
+    authorize: Callable[[tuple[int, int, int], int], None],
+    open_executor: Callable[[], AbstractContextManager[socket.socket]],
+) -> Iterator[Future[None]]:
+    """Accept one authorized connector while the managed Worker remains alive."""
+    if (
+        listener.family != socket.AF_UNIX
+        or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+        or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+        or listener.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1
+        or type(worker_pidfd) is not int
+        or worker_pidfd <= 2
+    ):
+        raise NativeBindingError("native_worker_executor_listener_unverified")
+    stop = Event()
+    result: Future[None] = Future()
+
+    def serve() -> None:
+        poll = select.poll()
+        poll.register(worker_pidfd, select.POLLIN)
+        poll.register(listener.fileno(), select.POLLIN)
+        authorized = False
+
+        def verify(credentials: tuple[int, int, int], peer_pidfd: int) -> None:
+            nonlocal authorized
+            authorize(credentials, peer_pidfd)
+            authorized = True
+
+        try:
+            while not stop.is_set():
+                ready = dict(poll.poll(200))
+                if worker_pidfd in ready or stop.is_set():
+                    break
+                if listener.fileno() not in ready:
+                    continue
+                if ready[listener.fileno()] != select.POLLIN:
+                    raise NativeBindingError("native_worker_executor_listener_unverified")
+                with listener.accept()[0] as connection:
+                    try:
+                        relay_worker_executor(
+                            connection, workspace, authorize=verify,
+                            open_executor=open_executor, stop=stop,
+                        )
+                    except NativeBindingError:
+                        if authorized:
+                            raise
+                        continue
+                    break
+        except Exception as error:
+            result.set_exception(error)
+        else:
+            result.set_result(None)
+
+    consumer = Thread(target=serve, name="hive-worker-executor-consumer", daemon=True)
+    consumer.start()
+    try:
+        yield result
+    finally:
+        stop.set()
+        consumer.join(3 * _IO_TIMEOUT)
+        if consumer.is_alive():
+            raise NativeBindingError("native_worker_executor_consumer_still_running")
 
 
 def _relay(
     connection: socket.socket, executor: socket.socket, credentials: tuple[int, int, int],
-    peer_pidfd: int, workspace: Path, cleanup: ExitStack,
+    peer_pidfd: int, workspace: Path, cleanup: ExitStack, stop: Event | None,
 ) -> None:
     connection.settimeout(_IO_TIMEOUT)
 
@@ -118,7 +186,7 @@ def _relay(
     sender.start()
     cleanup.callback(sender.join, _IO_TIMEOUT)
     try:
-        while not peer.poll(0):
+        while (stop is None or not stop.is_set()) and not peer.poll(0):
             try:
                 chunk = receive_credentialed_bytes(connection, credentials, 65536)
             except TimeoutError:
@@ -133,6 +201,8 @@ def _relay(
                 del buffer[:newline + 1]
                 remaining = memoryview(frame)
                 while remaining:
+                    if stop is not None and stop.is_set():
+                        return
                     ready = dict(pipe.poll(int(_IO_TIMEOUT * 1000)))
                     if peer_pidfd in ready or ready.get(transport_fd) != select.POLLOUT:
                         raise NativeBindingError("native_worker_executor_transport_unavailable")

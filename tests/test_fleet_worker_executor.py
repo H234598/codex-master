@@ -1,3 +1,4 @@
+from contextlib import contextmanager
 import io
 import json
 import os
@@ -15,7 +16,9 @@ from the_hive import fleet_worker_executor_endpoint as endpoint
 from the_hive.fleet_native_codex_readback import (
     NativeCodexReadbackError, NativeWorkerWorkspace, receive_credentialed_bytes,
 )
-from the_hive.fleet_worker_executor_bridge import _executor_request, relay_worker_executor
+from the_hive.fleet_worker_executor_bridge import (
+    _executor_request, lease_worker_executor_consumer, relay_worker_executor,
+)
 from the_hive.native_original import NativeBindingError
 
 
@@ -245,6 +248,57 @@ def test_worker_executor_requires_message_credentials_before_opening_executor():
                 authorize=lambda *_: pytest.fail("unqualified socket was authorized"),
                 open_executor=lambda: pytest.fail("unqualified socket opened an executor"),
             )
+
+
+def test_worker_executor_consumer_serves_only_the_authorized_connector():
+    executor, service = socket.socketpair()
+    worker = os.pidfd_open(os.getpid())
+    starts = []
+
+    def authorize(credentials, _pidfd):
+        if credentials != (os.getpid(), os.getuid(), os.getgid()):
+            raise NativeBindingError("fixture_peer_unverified")
+
+    @contextmanager
+    def open_executor():
+        starts.append(True)
+        yield executor
+
+    with executor, service, socket.socket(socket.AF_UNIX) as listener:
+        try:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            listener.bind(b"")
+            listener.listen(1)
+            service.settimeout(3)
+            address = listener.getsockname()
+            with lease_worker_executor_consumer(
+                listener, worker, Path("/run/the-hive-worker-project"),
+                authorize=authorize, open_executor=open_executor,
+            ) as result:
+                subprocess.run(
+                    [sys.executable, "-c",
+                     "import socket, sys; "
+                     "s=socket.socket(socket.AF_UNIX); s.settimeout(3); "
+                     "s.connect(bytes.fromhex(sys.argv[1])); assert s.recv(1)==b''",
+                     address.hex()],
+                    check=True, timeout=5,
+                )
+                assert starts == []
+                with socket.socket(socket.AF_UNIX) as peer:
+                    peer.settimeout(3)
+                    peer.connect(address)
+                    frame = b'{"id":1,"method":"environment/info"}\n'
+                    peer.sendall(frame)
+                    with service.makefile("rb") as request:
+                        assert request.readline() == frame
+                    reply = b'{"id":1,"result":{}}\n'
+                    service.sendall(reply)
+                    with peer.makefile("rb") as response:
+                        assert response.readline() == reply
+                result.result(timeout=3)
+            assert starts == [True]
+        finally:
+            os.close(worker)
 
 
 def test_worker_executor_rejects_data_from_a_different_sender_on_the_connected_socket():
