@@ -607,7 +607,7 @@ def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw
     with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as filesystem, _lease_system_site_paths(filesystem):
         from the_hive import fleet_root_system_bus as root, fleet_v1_boot_owner as boot
 
-        _, request = boot._decode_worker_return_order(raw)
+        _, request = boot._decode_worker_return_order(raw, allow_retired_pending=True)
         with root._RootAgentStartAttempt._lease_native_system_bus() as bus:
             sender = bus.call_blocking(
                 root._DBUS_NAME, root._DBUS_PATH, root._DBUS_INTERFACE, "GetNameOwner", "s", (root._SYSTEMD_NAME,),
@@ -618,7 +618,7 @@ def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw
             unit = "the-hive-home-broker.service"
             service = observer._service(unit, deadline)
             if (
-                service.main_pid != request.bound.owner_process.pid
+                service.main_pid != request.lease.owner_process.pid
                 or service.control_group != f"/system.slice/{unit}"
                 or observer._process.read_enforcing() is not True
             ):
@@ -635,7 +635,7 @@ def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw
                     observer._checked_main_process(
                         unit, service, broker_pidfd, deadline, borrow, check_proc=verify_label, root_identity=True,
                     )
-                    WorktreeLifecycleStore._require_worker_source_owner(request.bound, broker_pidfd)
+                    WorktreeLifecycleStore._require_worker_source_owner(request.lease, broker_pidfd)
 
                 require_broker()
                 with lease_worker_operator_image(

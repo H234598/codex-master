@@ -124,7 +124,7 @@ from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.fleet_worker_project_permissions import (
     _decode_worker_permission_plan, _verified_worker_source, apply_worker_project_permissions,
     require_prepared_worker_source, require_worker_return_binding,
-    restore_worker_project_source,
+    restore_retired_pending_worker_source, restore_worker_project_source,
 )
 from the_hive.fleet_worker_project_handoff import (
     WORKER_HOME_CLEANUP_FRAME, WORKER_HOME_COMMIT_FRAME, WorkerProjectHandoff, WorkerRuntimeUse,
@@ -1428,17 +1428,33 @@ def encode_worker_return_order(release: ControlReleaseSpecV2, request: WorkerPro
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def _decode_worker_return_order(raw: bytes) -> tuple[ControlReleaseSpecV2, WorkerProjectReturn]:
+def _decode_worker_return_order(
+    raw: bytes, *, allow_retired_pending: bool = False,
+) -> tuple[ControlReleaseSpecV2, WorkerProjectReturn]:
     try:
         body = json.loads(raw.decode("utf-8"))
         manifest = body["release"].encode("utf-8")
         release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
-        request = WorkerProjectReturn.decode(body["return"].encode("utf-8"))
+        request = WorkerProjectReturn.decode(
+            body["return"].encode("utf-8"), allow_retired_pending=allow_retired_pending,
+        )
         if encode_worker_return_order(release, request) != raw:
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise root.RootSystemBusError("root_worker_project_return_unverified") from error
     return release, request
+
+
+def _require_retired_worker_slot(pid1_root: int, mcs_pair: str) -> None:
+    unit = root.agent_unit_name_for_mcs(mcs_pair)
+    idle = (("", "", "retired"), ("", "", "not-found"))
+    if worker_service_unit_snapshot(unit) not in idle:
+        root._fail("root_worker_project_return_unverified")
+    with _lease_parent(pid1_root, f"/sys/fs/cgroup/system.slice/{unit}", (0, 0)) as (parent, name):
+        if not LocalFleetHomeV2Filesystem()._lstat_absent(parent, name):
+            root._fail("root_worker_project_return_unverified")
+    if worker_service_unit_snapshot(unit) not in idle:
+        root._fail("root_worker_project_return_unverified")
 
 
 def return_worker_project_once(
@@ -1449,9 +1465,12 @@ def return_worker_project_once(
     from time import time
     from the_hive.runtime_process import WorkerServiceScopeIdentity
 
-    release, request = _decode_worker_return_order(raw)
-    scope = request.bound.runtime_scope
-    if type(scope) is not WorkerServiceScopeIdentity or scope.worker_uid is None or scope.worker_gid is None:
+    release, request = _decode_worker_return_order(raw, allow_retired_pending=retire_quarantine)
+    lease = request.lease
+    scope = lease.runtime_scope
+    if request.bound is not None and (
+        type(scope) is not WorkerServiceScopeIdentity or scope.worker_uid is None or scope.worker_gid is None
+    ):
         root._fail("root_worker_project_return_unverified")
     with _lease_installed_worker_project_authority(release, deadline_ns=deadline_ns) as authority:
         registry = authority.registry
@@ -1460,7 +1479,7 @@ def return_worker_project_once(
                 registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
             )
             worker = next((row for row in snapshot.runtime_principals if (
-                type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == request.bound.principal_id
+                type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == lease.principal_id
             )), None)
             if worker is None:
                 root._fail("root_worker_project_return_unverified")
@@ -1473,32 +1492,46 @@ def return_worker_project_once(
             if (
                 (retire_quarantine and not quarantined)
                 or (not quarantined and ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED))
-                or ticket.work_package_id != request.bound.assignment_id
-                or ticket.request_id != teamlead_assignment_request_id(request.bound.session_id)
+                or ticket.work_package_id != lease.assignment_id
+                or ticket.request_id != teamlead_assignment_request_id(lease.session_id)
                 or intent.project_permissions != request.permissions
             ):
                 root._fail("root_worker_project_return_unverified")
-            if quarantined:
-                RuntimeEndEvidence.observe(request.bound, now=int(time()))
+            if request.bound is None:
+                _require_retired_worker_slot(authority.pid1_root, request.mcs_pair)
+            elif quarantined:
+                RuntimeEndEvidence.observe(lease, now=int(time()))
 
             def restore(source: int, plan: bytes) -> None:
                 require_broker()
                 root._pid1_now(deadline_ns)
-                _return_worker_project_views(
-                    authority.runtime_fd, request.prepared, request.bound, request.permissions,
-                    plan, source, mcs_pair=request.mcs_pair, worker_owner=(scope.worker_uid, scope.worker_gid),
-                    now=int(time()),
-                )
+                if request.bound is None:
+                    _require_retired_worker_slot(authority.pid1_root, request.mcs_pair)
+                    restore_retired_pending_worker_source(
+                        plan, request.prepared, request.mcs_pair, request.permissions, source,
+                        retire_views=lambda identity: _retire_worker_project_views(
+                            authority.runtime_fd, request.mcs_pair, identity,
+                        ),
+                    )
+                    _require_retired_worker_slot(authority.pid1_root, request.mcs_pair)
+                else:
+                    _return_worker_project_views(
+                        authority.runtime_fd, request.prepared, request.bound, request.permissions,
+                        plan, source, mcs_pair=request.mcs_pair, worker_owner=(scope.worker_uid, scope.worker_gid),
+                        now=int(time()),
+                    )
 
             require_broker()
             result = finish(request, restore)
             require_broker()
             if result != request.completion():
                 root._fail("root_worker_project_return_unverified")
+            if request.bound is None:
+                _require_retired_worker_slot(authority.pid1_root, request.mcs_pair)
         if retire_quarantine:
             require_broker()
             registry.retire_completed_worker(
-                worker, WorkerUseCompletion._issue(request.bound), recover_quarantined=True,
+                worker, WorkerUseCompletion._issue(lease), recover_quarantined=True,
             )
         return result
 
@@ -2766,6 +2799,14 @@ def _publish_worker_project_views(
         return run_worker_host_mount_operation(publish)
 
 
+def _retire_worker_project_views(runtime_fd: int, mcs_pair: str, identity: root.DirectoryIdentity) -> None:
+    def unmount() -> None:
+        remove_worker_project_mount(runtime_fd, mcs_pair, identity, writable=True)
+        remove_worker_project_mount(runtime_fd, mcs_pair, identity)
+
+    run_worker_host_mount_operation(unmount)
+
+
 def _return_worker_project_views(
     runtime_fd: int, prepared: UseLease, bound: UseLease, receipt: WorkerPermissionReceipt,
     permission_bytes: bytes, source_fd: int,
@@ -2775,16 +2816,10 @@ def _return_worker_project_views(
     require_worker_return_binding(prepared, bound, mcs_pair)
     RuntimeEndEvidence.observe(bound, now=now)
 
-    def retire_views(identity: root.DirectoryIdentity) -> None:
-        def unmount() -> None:
-            remove_worker_project_mount(runtime_fd, mcs_pair, identity, writable=True)
-            remove_worker_project_mount(runtime_fd, mcs_pair, identity)
-
-        run_worker_host_mount_operation(unmount)
-
     restore_worker_project_source(
         permission_bytes, prepared, mcs_pair, receipt, source_fd,
-        worker_owner=worker_owner, retire_views=retire_views,
+        worker_owner=worker_owner,
+        retire_views=lambda identity: _retire_worker_project_views(runtime_fd, mcs_pair, identity),
     )
     RuntimeEndEvidence.observe(bound, now=now)
     return True

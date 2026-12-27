@@ -4029,19 +4029,63 @@ class WorktreeLifecycleStore:
         self._end_use(lease, observed, now=now, restore_worker=restore)
         return WorkerUseCompletion._issue(lease)
 
-    def completed_worker_use(self, lease: UseLease) -> WorkerUseCompletion | None:
+    def finish_retired_pending_worker_use(
+        self, lease: UseLease, *, owner_pidfd: int, now: int, restore: Callable[[int], bool],
+    ) -> WorkerUseCompletion:
+        """Close a prepared use after the privileged owner returns a retired slot."""
+        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+
+        if (
+            type(lease) is not UseLease
+            or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(lease.principal_id) is None
+            or lease.runtime_process is not None
+            or lease.runtime_scope is not None
+            or not callable(restore)
+        ):
+            raise WorktreeLifecycleError("worker_project_return_unverified")
+        _require_integer(now, code="lifecycle_time_invalid", minimum=lease.started_at)
+        with self._owner_entry():
+            document = self._read_locked()
+            tree = self._require_pending_worker_source(document, lease)
+            if self._pending_use_has_dependents(document, tree, lease):
+                raise WorktreeLifecycleError("runtime_reference_active")
+            self._require_worker_source_owner(lease, owner_pidfd)
+            self._return_worker_worktree(lease, restore)
+            self._require_worker_source_owner(lease, owner_pidfd)
+            _validate_live_binding(lease.binding)
+            tree["active_uses"].remove(_lease_payload(lease))
+            tree["use_history"].append({
+                "lease_id": lease.lease_id,
+                "event": "worker_retired_before_binding",
+                "observed_at": now,
+                "worker_return_digest": self._worker_return_digest(lease),
+            })
+            del tree["use_history"][:-_MAX_HISTORY_PER_WORKTREE]
+            tree["revision"] += 1
+            tree["fence"] += 1
+            document["revision"] += 1
+            self._write_locked(document)
+        return WorkerUseCompletion._issue(lease)
+
+    def completed_worker_use(
+        self, lease: UseLease, *, retired_pending: bool = False,
+    ) -> WorkerUseCompletion | None:
         """Recover exactly the return already committed by this lifecycle owner."""
         from the_hive.runtime_process import WorkerServiceScopeIdentity
 
-        if type(lease) is not UseLease or type(lease.runtime_scope) is not WorkerServiceScopeIdentity:
+        if type(lease) is not UseLease or (
+            (lease.runtime_scope is not None or lease.runtime_process is not None)
+            if retired_pending else type(lease.runtime_scope) is not WorkerServiceScopeIdentity
+        ):
             raise WorktreeLifecycleError("worker_project_return_unverified")
+        event = "worker_retired_before_binding" if retired_pending else "process_exit_observed"
         proof = self._worker_return_digest(lease)
         with self._owner_entry(read_only=True):
             tree = self._get_tree(self._read_locked(), _binding_key(lease.binding), lease.binding, create=False)
             if (
                 tree is None or any(row["lease_id"] == lease.lease_id for row in tree["active_uses"])
                 or not any(
-                    row.get("lease_id") == lease.lease_id and row.get("event") == "process_exit_observed"
+                    row.get("lease_id") == lease.lease_id and row.get("event") == event
                     and row.get("worker_return_digest") == proof
                     for row in tree["use_history"]
                 )

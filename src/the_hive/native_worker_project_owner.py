@@ -886,30 +886,41 @@ def _decode_lease(raw: bytes, *, bound: bool = False) -> UseLease:
 @dataclass(frozen=True, slots=True, repr=False)
 class WorkerProjectReturn:
     prepared: UseLease
-    bound: UseLease
+    bound: UseLease | None
     permissions: WorkerPermissionReceipt
     mcs_pair: str
+
+    @property
+    def lease(self) -> UseLease:
+        return self.prepared if self.bound is None else self.bound
 
     def encode(self) -> bytes:
         return json.dumps({
             "prepared": _encode_lease(self.prepared).decode("utf-8"),
-            "bound": _encode_lease(self.bound).decode("utf-8"),
+            "bound": None if self.bound is None else _encode_lease(self.bound).decode("utf-8"),
             "permissions": asdict(self.permissions),
             "mcs_pair": self.mcs_pair,
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
-    def decode(cls, raw: bytes) -> "WorkerProjectReturn":
+    def decode(cls, raw: bytes, *, allow_retired_pending: bool = False) -> "WorkerProjectReturn":
+        from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
         from the_hive.fleet_worker_project_permissions import require_worker_return_binding
 
         try:
             data = json.loads(raw.decode("utf-8"))
+            bound = data["bound"]
             request = cls(
                 _decode_lease(data["prepared"].encode("utf-8")),
-                _decode_lease(data["bound"].encode("utf-8"), bound=True),
+                None if bound is None else _decode_lease(bound.encode("utf-8"), bound=True),
                 WorkerPermissionReceipt(**data["permissions"]), data["mcs_pair"],
             )
-            require_worker_return_binding(request.prepared, request.bound, request.mcs_pair)
+            if request.bound is None:
+                if not allow_retired_pending:
+                    raise ValueError
+                agent_unit_name_for_mcs(request.mcs_pair)
+            else:
+                require_worker_return_binding(request.prepared, request.bound, request.mcs_pair)
             if request.permissions.size > MAX_HIVE_STATE_BYTES or request.encode() != raw:
                 raise ValueError
             return request
@@ -917,7 +928,7 @@ class WorkerProjectReturn:
             raise WorkerProjectHandoffError("worker_project_return_unverified") from error
 
     def completion(self) -> bytes:
-        return b"F" + WorktreeLifecycleStore._worker_return_digest(self.bound).encode("ascii")
+        return b"F" + WorktreeLifecycleStore._worker_return_digest(self.lease).encode("ascii")
 
 
 def _finalize_worker_write_scope(
@@ -947,7 +958,9 @@ def _finalize_worker_write_scope(
 
 
 def serve_project_return_child() -> int:
-    from the_hive.fleet_worker_project_permissions import finish_worker_project_use
+    from the_hive.fleet_worker_project_permissions import (
+        _decode_worker_permission_plan, _read_receipt, _receipt_location, finish_worker_project_use,
+    )
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
     from the_hive.server import STATE_ROOT
 
@@ -957,13 +970,14 @@ def serve_project_return_child() -> int:
     retry_quarantined = sys.argv[4] == "1"
     os.set_inheritable(channel_fd, False)
     os.set_inheritable(owner_fd, False)
-    request = WorkerProjectReturn.decode(sys.stdin.buffer.read(8193))
+    request = WorkerProjectReturn.decode(sys.stdin.buffer.read(8193), allow_retired_pending=retry_quarantined)
+    lease = request.lease
     with socket.socket(fileno=channel_fd) as channel, _hold_socket_peer_pidfd(channel) as supervisor_pidfd:
         credentials = _CREDENTIALS.unpack(channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size))
         if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET or credentials[1:] != (0, 0):
             raise WorkerProjectHandoffError("worker_project_return_unverified")
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        WorktreeLifecycleStore._require_worker_source_owner(request.bound, owner_fd)
+        WorktreeLifecycleStore._require_worker_source_owner(lease, owner_fd)
 
         def restore(source: int, raw: bytes) -> bool:
             _wait(channel, supervisor_pidfd, select.POLLOUT, deadline)
@@ -978,7 +992,7 @@ def serve_project_return_child() -> int:
             repositories = [
                 row for row in runtime.repositories._bindings.values()
                 if row.common_git_identity is not None
-                and row.common_git_identity.path == request.bound.binding.git_common_directory
+                and row.common_git_identity.path == lease.binding.git_common_directory
             ]
             if len(repositories) != 1:
                 raise WorkerProjectHandoffError("worker_project_return_unverified")
@@ -988,25 +1002,36 @@ def serve_project_return_child() -> int:
             def restore_and_finalize(source: int, raw: bytes) -> bool:
                 if not restore(source, raw):
                     return False
-                _finalize_worker_write_scope(scopes, request.bound, retry_quarantined=retry_quarantined)
+                _finalize_worker_write_scope(scopes, lease, retry_quarantined=retry_quarantined)
                 return True
 
             with scopes._locked(repo_id=repository.repo_id):
-                completion = lifecycle.completed_worker_use(request.bound)
-                if completion is None:
+                completion = lifecycle.completed_worker_use(lease, retired_pending=request.bound is None)
+                already_returned = completion is not None
+                if request.bound is None or not already_returned:
                     run_id = _worker_artifact_run_id(request.prepared)
                     with runtime.repositories.storage_access(
                         repository.repo_id, common_git_identity=repository.common_git_identity.key,
                         expected_generation=runtime.repositories.storage_generation,
                     ) as access:
-                        completion = finish_worker_project_use(
-                            lifecycle, request.prepared, request.bound, access.location("artifacts", object_id=run_id),
-                            request.permissions, mcs_pair=request.mcs_pair, restore_project=restore_and_finalize,
-                            now=int(time()),
-                        )
-                else:
-                    _finalize_worker_write_scope(scopes, request.bound, retry_quarantined=retry_quarantined)
-                if not completion.confirms(request.bound):
+                        location = access.location("artifacts", object_id=run_id)
+                        if request.bound is None:
+                            # Verify the slot in the original receipt even on an idempotent retry.
+                            raw = _read_receipt(_receipt_location(location, lease), request.permissions)
+                            _decode_worker_permission_plan(raw, lease, request.mcs_pair)
+                            if not already_returned:
+                                completion = lifecycle.finish_retired_pending_worker_use(
+                                    lease, owner_pidfd=owner_fd, now=int(time()),
+                                    restore=lambda source: restore_and_finalize(source, raw),
+                                )
+                        else:
+                            completion = finish_worker_project_use(
+                                lifecycle, request.prepared, request.bound, location, request.permissions,
+                                mcs_pair=request.mcs_pair, restore_project=restore_and_finalize, now=int(time()),
+                            )
+                if already_returned:
+                    _finalize_worker_write_scope(scopes, lease, retry_quarantined=retry_quarantined)
+                if completion is None or not completion.confirms(lease):
                     raise WorkerProjectHandoffError("worker_project_return_unverified")
         _send(channel, supervisor_pidfd, request.completion(), deadline)
         _wait(channel, supervisor_pidfd, select.POLLIN, deadline)

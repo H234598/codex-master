@@ -364,6 +364,23 @@ def test_worker_permission_receipt_survives_retry_and_requires_the_same_scope(tm
         assert os.getxattr(child, permissions._LABEL) == b"old-label\0"
         assert finish_project() is completion
         assert removed == [True, False] * 3
+
+        assert permissions.apply_worker_permission_receipt(artifact, lease, "c1,c9", receipt, descriptor) == raw
+        unexpected = child / "unexpected"
+        unexpected.touch()
+        retired = []
+        with pytest.raises(permissions.WorkerProjectPermissionError, match="return_scope_unverified"):
+            permissions.restore_retired_pending_worker_source(
+                raw, lease, "c1,c9", receipt, descriptor, retire_views=retired.append,
+            )
+        assert not retired
+        assert os.getxattr(child, permissions._LABEL).endswith(b":c1,c9\0")
+        unexpected.unlink()
+        permissions.restore_retired_pending_worker_source(
+            raw, lease, "c1,c9", receipt, descriptor, retire_views=retired.append,
+        )
+        assert retired == [prepared]
+        assert os.getxattr(child, permissions._LABEL) == b"old-label\0"
     finally:
         os.close(descriptor)
         os.close(artifact_fd)

@@ -1263,6 +1263,10 @@ def worker_service_unit_snapshot(unit_name: str) -> tuple[str, str, str]:
         ("ControlGroup", "InvocationID", "LoadState", "ActiveState", "MainPID", "Job"),
         system=True,
     )
+    if values["LoadState"] == "not-found" and (
+        values["ActiveState"] != "inactive" or values["MainPID"] != "0" or values["Job"]
+    ):
+        raise BoundedProcessError("command_group_unavailable")
     if (
         values["LoadState"] == "loaded"
         and values["ActiveState"] in ("inactive", "failed")

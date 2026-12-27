@@ -678,6 +678,39 @@ def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
     assert reopened.completed_worker_use(replace(bound, revision=bound.revision + 1)) is None
 
 
+def test_retired_pending_worker_return_is_transactional(worker_project_owner):
+    fixture = worker_project_owner
+    binding, owner = fixture.binding, fixture.store
+    owner._record_created_worktree(binding, fixture.attestation)
+    lease = owner.begin_use(
+        binding, principal_id="dw-" + "7" * 32, session_id="worker-session",
+        assignment_id="assignment-1", now=1,
+    )
+    owner_fd = os.pidfd_open(os.getpid())
+    try:
+        assert owner.completed_worker_use(lease, retired_pending=True) is None
+        with pytest.raises(WorktreeLifecycleError, match="worker_project_return_unverified"):
+            owner.finish_retired_pending_worker_use(
+                lease, owner_pidfd=owner_fd, now=2, restore=lambda descriptor: False,
+            )
+        assert owner.active_use_for_assignment(lease.assignment_id) == lease
+
+        def restore(descriptor):
+            source = os.fstat(descriptor)
+            return (source.st_dev, source.st_ino) == (binding.device, binding.inode)
+
+        completion = owner.finish_retired_pending_worker_use(lease, owner_pidfd=owner_fd, now=3, restore=restore)
+        assert completion.confirms(lease)
+    finally:
+        os.close(owner_fd)
+    reopened = WorktreeLifecycleStore(owner._state)
+    assert reopened.active_use_for_assignment(lease.assignment_id) is None
+    completion = reopened.completed_worker_use(lease, retired_pending=True)
+    assert completion is not None and completion.confirms(lease)
+    with pytest.raises(WorktreeLifecycleError, match="worker_project_return_unverified"):
+        reopened.completed_worker_use(lease)
+
+
 def _persist_joined_native_use(
     root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> tuple[Path, WorktreeBinding, UseLease, object]:
