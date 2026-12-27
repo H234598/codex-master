@@ -1,5 +1,6 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
+from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
@@ -887,9 +888,7 @@ class _WorkerHomeCommitOrder:
                     raise ValueError
             if (
                 not order.identity.agent_id.startswith("dw-")
-                or (order.renewed_binding_id is not None and (
-                    order.profile_id != "GPT1" or order.lease_expires_at_utc is None
-                ))
+                or (order.renewed_binding_id is not None and order.lease_expires_at_utc is None)
                 or type(order.request_id) is not str
                 or not 1 <= len(order.request_id) <= 256
                 or type(order.snapshot_generation) is not int
@@ -2008,6 +2007,24 @@ def _require_gpt1_backend(
         root._fail("root_worker_gpt1_backend_unverified")
 
 
+def _require_worker_renewal_backend(
+    authority: _InstalledWorkerProjectAuthority, account_ref: str,
+    registered: ProfileCredentialBinding, usage_account: str, backend: str,
+) -> None:
+    if registered.profile_id == "GPT1":
+        _require_gpt1_backend(registered, backend, authority.gpt1_auth)
+        return
+    enrolled = [
+        entry for entry in authority.teamlead_slots
+        if entry.account_id == account_ref and entry.slot.profile_id == registered.profile_id
+    ]
+    if len(enrolled) != 1 or (
+        enrolled[0].usage_account_id != usage_account
+        or enrolled[0].backend_account_sha256 != sha256(backend.encode("ascii")).hexdigest()
+    ):
+        root._fail("root_worker_renewal_backend_unverified")
+
+
 def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:
     path = "/var/lib/codex-master-home-broker/.v1-gpt1-qualification/openai-signing-keys.json"
     with (
@@ -2058,11 +2075,11 @@ def _project_renewed_v1_access(
         return qualified, payload, expiry
 
 
-def qualify_worker_gpt1(
+def qualify_worker_credentials(
     release: ControlReleaseSpecV2, *, operator_home: Path, operator_uid: int, operator_gid: int,
     require_broker: Callable[[], None], deadline_ns: int,
-) -> ProfileCredentialBinding:
-    """Requalify the fixed GPT1 account before the broker creates a new lease."""
+) -> dict[str, str]:
+    """Qualify the current credentials before the broker creates a Worker lease."""
     from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
 
     require_broker()
@@ -2071,31 +2088,36 @@ def qualify_worker_gpt1(
         authority.registry._lease_current_snapshot() as snapshot,
         _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid) as (usage, credentials),
     ):
-        routes = [
-            (account_ref, binding)
-            for account_ref, profile_id, binding in registered_worker_account_profiles(snapshot)
-            if profile_id == "GPT1"
-        ]
-        if len(routes) != 1:
-            root._fail("root_worker_gpt1_backend_unverified")
-        (account_ref, registered_binding), = routes
-        account = next((row for row in snapshot.accounts if row.account_id == account_ref), None)
-        if account is None or _eligible_account(account).credential_binding_id != registered_binding:
-            root._fail("root_worker_gpt1_backend_unverified")
-        account_id = _usage_account_for_profile(usage, "GPT1", operator_uid)
-        backend = _queen_usage_account(usage, account_id, operator_uid)["backend_account_id"]
-        registered = ProfileCredentialBinding("GPT1", registered_binding)
-        _require_gpt1_backend(registered, backend, authority.gpt1_auth)
-        entry = _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False)
-        ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
-        if qualified != registered:
-            entry = replace(entry, access_verifier=_worker_openai_access_verifier(authority.pid1_root))
-        with credentials._lock:
-            credentials._require_open()
-            credentials._managed_access_only_auth(entry, qualified.binding_id)
+        routes = registered_worker_account_profiles(snapshot)
+        profile_counts = Counter(profile_id for _, profile_id, _ in routes)
+        accounts = {row.account_id: row for row in snapshot.accounts}
+        bindings = {}
+        for account_ref, profile_id, registered_binding in routes:
+            require_broker()
+            root._pid1_now(deadline_ns)
+            if profile_counts[profile_id] != 1:
+                continue
+            try:
+                if _eligible_account(accounts[account_ref]).credential_binding_id != registered_binding:
+                    continue
+                usage_account = _usage_account_for_profile(usage, profile_id, operator_uid)
+                backend = _queen_usage_account(usage, usage_account, operator_uid)["backend_account_id"]
+                registered = ProfileCredentialBinding(profile_id, registered_binding)
+                entry = _OpenAIProfileQualificationInput(account_ref, profile_id, backend, False)
+                ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
+                if profile_id == "GPT1" or qualified != registered:
+                    _require_worker_renewal_backend(authority, account_ref, registered, usage_account, backend)
+                if qualified != registered:
+                    entry = replace(entry, access_verifier=_worker_openai_access_verifier(authority.pid1_root))
+                with credentials._lock:
+                    credentials._require_open()
+                    credentials._managed_access_only_auth(entry, qualified.binding_id)
+            except (ImportError, KeyError, OSError, root.RootSystemBusError, RuntimeError, ValueError):
+                continue
+            bindings[profile_id] = qualified.binding_id
         require_broker()
         root._pid1_now(deadline_ns)
-        return qualified
+        return bindings
 
 
 def commit_worker_home_once(
@@ -2139,7 +2161,7 @@ def commit_worker_home_once(
                     root._fail("root_worker_home_scope_unverified")
             record = _queen_usage_account(usage, account_id, operator_uid)
             if order.renewed_binding_id is not None:
-                _require_gpt1_backend(profile, record["backend_account_id"], authority.gpt1_auth)
+                _require_worker_renewal_backend(authority, account_ref, profile, account_id, record["backend_account_id"])
                 profile = ProfileCredentialBinding(profile.profile_id, order.renewed_binding_id)
             qualification = _OpenAIProfileQualificationInput(
                 account_ref, profile.profile_id, record["backend_account_id"], False,

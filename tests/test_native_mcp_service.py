@@ -108,10 +108,11 @@ class NativeMcpServiceTests(unittest.TestCase):
             }), expected)
 
     def test_worker_capacity_guard_stays_held_until_the_broker_acknowledges(self):
-        for result in (None, "hmac-sha256:" + "e" * 64, ""):
-            with self.subTest(gpt1_binding=result):
+        bindings = {"GPT1": "hmac-sha256:" + "e" * 64, "Worker_Profile": "hmac-sha256:" + "f" * 64}
+        for result in (None, bindings, {}):
+            with self.subTest(bindings=result):
                 self._check_worker_capacity_guard(result)
-        self._check_worker_capacity_guard("", qualification_error=ImportError("signing module missing"))
+        self._check_worker_capacity_guard({}, qualification_error=ImportError("signing module missing"))
 
     def _check_worker_capacity_guard(self, result, *, qualification_error=None):
         import socket
@@ -137,9 +138,7 @@ class NativeMcpServiceTests(unittest.TestCase):
             requests.append(release)
             if qualification_error is not None:
                 raise qualification_error
-            if not result:
-                raise broker.RootSystemBusError("root_worker_gpt1_backend_unverified")
-            return broker.ProfileCredentialBinding("GPT1", result)
+            return result
 
         @contextmanager
         def hold(deadline, **_operator):
@@ -158,7 +157,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(wire, "_require_project_owner_peer"),
                 patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
                 patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
-                patch.object(fleet_v1_boot_owner, "qualify_worker_gpt1", side_effect=qualify),
+                patch.object(fleet_v1_boot_owner, "qualify_worker_credentials", side_effect=qualify),
                 patch.object(native_worker_project_owner, "hold_operator_worker_capacity", side_effect=hold),
                 patch.object(native_worker_project_owner, "lease_worker_operator_image",
                              return_value=nullcontext(Path("/host-image"))),

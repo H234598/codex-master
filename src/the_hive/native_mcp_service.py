@@ -234,7 +234,7 @@ def _managed_worker_project_owner(
         from the_hive.fleet_v1_boot_owner import (
             _WorkerProjectPlanOrder,
             bind_worker_project_once, cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
-            prepare_teamlead_runner_once, prepare_worker_project_handoff_once, qualify_worker_gpt1,
+            prepare_teamlead_runner_once, prepare_worker_project_handoff_once, qualify_worker_credentials,
             return_worker_project_once,
         )
         from the_hive.fleet_root_system_bus import RootSystemBusError, _report_control2_failure
@@ -286,19 +286,21 @@ def _managed_worker_project_owner(
                 ready = WORKER_CAPACITY_READY
                 if separator:
                     release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
-                    ready += b"\n"
                     try:
-                        binding = qualify_worker_gpt1(
+                        bindings = qualify_worker_credentials(
                             release, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid,
                             operator_gid=account.pw_gid, require_broker=require_broker, deadline_ns=deadline,
                         )
                     except (ImportError, KeyError, OSError, RootSystemBusError, RuntimeError, ValueError):
                         require_broker()
-                    else:
-                        ready += binding.binding_id.encode("ascii")
+                        bindings = {}
+                    ready += b"\n" + json.dumps(bindings, sort_keys=True, separators=(",", ":")).encode("ascii")
                 with host_operator() as operator, hold_operator_worker_capacity(deadline, **operator) as require_operator:
                     require_operator()
-                    send_worker_project_prepared(connection, ready, deadline_ns=deadline)
+                    if separator:
+                        send_worker_authorization(connection, broker_pidfd, ready, deadline_ns=deadline)
+                    else:
+                        send_worker_project_prepared(connection, ready, deadline_ns=deadline)
                     if _receive_peer_packet(
                         connection, credentials, broker_pidfd, deadline, limit=len(WORKER_CAPACITY_RELEASE),
                     ) != WORKER_CAPACITY_RELEASE:
