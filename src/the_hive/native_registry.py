@@ -28,6 +28,8 @@ TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 HISTORY_LIMIT = 1024
 BYTE_LIMIT = 1024 * 1024
 RESERVATION_TTL_SECONDS = 30
+# The attested hook dispatcher can return after committing the end Pin.
+SESSION_END_PIN_REPLAY_V1 = True
 
 # Codex reports the default V2 namespace as a flat hook name. Also accept
 # the delimited spelling used at its function-call boundary.

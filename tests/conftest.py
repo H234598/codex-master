@@ -59,12 +59,15 @@ def private_abi_pin_owner(private_pin_host, monkeypatch: pytest.MonkeyPatch) -> 
     """Supply the owner to in-process ABI unit tests with a private host."""
     from contextlib import contextmanager
 
-    from the_hive import hook_abi_v1_core, hook_session_pin_store
+    from the_hive import hook_abi_v1_core, hook_session_pin_store, native_registry
 
     @contextmanager
     def load(_bundle, _manifest, companion):
         assert Path(hook_session_pin_store.__file__).read_bytes() == companion
-        yield hook_session_pin_store.HookSessionPinStoreV1
+        yield (
+            hook_session_pin_store.HookSessionPinStoreV1,
+            getattr(native_registry, "SESSION_END_PIN_REPLAY_V1", False) is True,
+        )
 
     monkeypatch.setattr(hook_abi_v1_core, "_pin_owner_store", load)
 

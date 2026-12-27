@@ -13,6 +13,7 @@ import sys
 import pytest
 
 import the_hive.hook_abi_v1_core as hook_core
+from the_hive import native_registry
 from the_hive.hook_abi_v1_core import HookAbiV1Error, dispatch_hook_v1
 from the_hive.hook_session_pin_store import HookSessionPinStoreV1
 from the_hive.runtime_layout import dispatch_allowlist_bytes
@@ -317,7 +318,7 @@ def test_core_reactivates_only_pinned_sessionstart_resume(tmp_path: Path) -> Non
     with pytest.raises(HookAbiV1Error, match="hook_abi_v1_invalid"):
         send("SessionStart", 50, "resume")
     assert store.bindings()["session-one"] == resumed
-    send("SessionEnd", 60)
+    send("SessionEnd", 60, pin_only=True)
     assert store.bindings()["session-one"]["state"] == "ended"
 
 
@@ -1123,7 +1124,7 @@ def test_core_reads_the_retained_allowlist_for_an_active_pinned_generation(
     "case",
     (
         "previous", "backup", "duplicate", "resume", "pretool", "concurrent", "expired", "retained_end",
-        "missing", "writable_archive", "fresh",
+        "retained_end_no_replay", "retained_end_stale_cache", "missing", "writable_archive", "fresh",
     ),
 )
 def test_core_uses_verified_root_archives_only_for_retained_pins(
@@ -1191,18 +1192,25 @@ def test_core_uses_verified_root_archives_only_for_retained_pins(
     elif case == "pretool":
         hook_name = "native_spawn_admission"
         payload = b'{"session_id":"session-one","hook_event_name":"PreToolUse"}'
-    elif case == "retained_end":
+    elif case.startswith("retained_end"):
+        if case == "retained_end_no_replay":
+            monkeypatch.delattr(native_registry, "SESSION_END_PIN_REPLAY_V1")
+        elif case == "retained_end_stale_cache":
+            _write_pointers(release_root, current="one", previous="two")
         payload = b'{"session_id":"session-one","hook_event_name":"SessionEnd"}'
     else:
         payload = b'{"session_id":"session-one","hook_event_name":"UserPromptSubmit"}'
     now = 11 + 24 * 60 * 60 * 10**9 if case == "expired" else 20
-    if case in {"previous", "backup", "duplicate", "resume", "pretool", "concurrent", "retained_end"}:
+    if case in {"previous", "backup", "duplicate", "resume", "pretool", "concurrent"} or case.startswith("retained_end"):
         dispatched = _dispatch(**options, payload=payload, now=now, hook_name=hook_name)
         try:
             assert dispatched.generation == ("two" if case == "pretool" else "one")
-            if case == "retained_end":
-                assert not dispatched.session_end_committed
-                assert dispatched.hook_fd > 2
+            if case.startswith("retained_end"):
+                assert dispatched.session_end_committed is (case == "retained_end")
+                if dispatched.session_end_committed:
+                    assert (dispatched.hook_fd, dispatched.bundle_fd) == (-1, -1)
+                else:
+                    assert dispatched.hook_fd > 2
                 assert HookSessionPinStoreV1.open_at(state_root).bindings()["session-one"]["state"] == "ended"
         finally:
             dispatched.close()
