@@ -804,20 +804,22 @@ def serve_project_bind_child() -> int:
         request = observed.project
         with _worker_project_runtime() as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
-            lease = lifecycle.active_use_for_assignment(request.assignment_id, lease_id=request.lease_id,
-                                                        principal_id=request.principal_id)
-            if lease is None or (
-                WorkerProjectHandoff.from_lease(lease) != request
-                and (
-                    lease.runtime_scope is None
-                    or lease.revision <= request.revision or lease.fence <= request.fence
+            with lifecycle.hold_owner_inputs():
+                lease = lifecycle.active_use_for_assignment(
+                    request.assignment_id, lease_id=request.lease_id, principal_id=request.principal_id,
                 )
-            ):
-                raise WorkerProjectHandoffError("worker_project_runtime_unverified")
-            bound = lifecycle.bind_worker_runtime(
-                lease, observed.process, worker_fd, group_fd,
-                now=int(time()), owner_pidfd=owner_fd, workspace_fd=workspace_fd,
-            )
+                if lease is None or (
+                    WorkerProjectHandoff.from_lease(lease) != request
+                    and (
+                        lease.runtime_scope is None
+                        or lease.revision <= request.revision or lease.fence <= request.fence
+                    )
+                ):
+                    raise WorkerProjectHandoffError("worker_project_runtime_unverified")
+                bound = lifecycle.bind_worker_runtime(
+                    lease, observed.process, worker_fd, group_fd,
+                    now=int(time()), owner_pidfd=owner_fd, workspace_fd=workspace_fd,
+                )
     sys.stdout.buffer.write(_encode_lease(bound))
     return 0
 
