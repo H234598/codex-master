@@ -146,6 +146,28 @@ def _invalid_constant(_: str) -> None:
     _readback_error()
 
 
+def receive_credentialed_bytes(
+    channel: socket.socket, credentials: tuple[int, int, int], limit: int, *, flags: int = 0,
+) -> bytes:
+    data, ancillary, received_flags, _ = channel.recvmsg(
+        limit, socket.CMSG_SPACE(_CREDENTIALS.size), flags | socket.MSG_CMSG_CLOEXEC,
+    )
+    # Close any unexpected descriptors even when the kernel truncated ancillary data.
+    for level, kind, value in ancillary:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            for (fd,) in struct.iter_unpack("=i", value):
+                os.close(fd)
+    if received_flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+        _readback_error()
+    # Linux can attach a zero-PID credential record at stream EOF. Only
+    # nonempty application data must carry the authenticated sender.
+    if data and ancillary != [
+        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS, _CREDENTIALS.pack(*credentials)),
+    ]:
+        _readback_error()
+    return data
+
+
 class _NativeReadbackExchange:
     def __init__(
         self,
@@ -227,31 +249,12 @@ class _NativeReadbackExchange:
         while True:
             self._wait(select.POLLIN)
             try:
-                data, ancillary, flags, _ = self._channel.recvmsg(
-                    limit,
-                    socket.CMSG_SPACE(_CREDENTIALS.size),
-                    socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+                data = receive_credentialed_bytes(
+                    self._channel, self._credentials, limit, flags=socket.MSG_DONTWAIT,
                 )
             except BlockingIOError:
                 continue
-            # The ancillary buffer has exactly room for Linux's preceding
-            # SCM_CREDENTIALS. Reject truncation and close any unexpected FD
-            # delivered by the kernel on a different message layout.
-            for level, kind, value in ancillary:
-                if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
-                    for fd in struct.iter_unpack("=i", value):
-                        os.close(fd[0])
-            if (
-                not data
-                or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-                or len(ancillary) != 1
-                or ancillary[0]
-                != (
-                    socket.SOL_SOCKET,
-                    socket.SCM_CREDENTIALS,
-                    _CREDENTIALS.pack(*self._credentials),
-                )
-            ):
+            if not data:
                 _readback_error()
             return data
 

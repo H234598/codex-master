@@ -18,6 +18,13 @@ _EXECUTOR_ROOT = "/run/the-hive-executor"
 _EXECUTOR_PROGRAM = f"{_EXECUTOR_ROOT}/codex"
 _EXECUTOR_HOME = "/tmp/codex-home"
 _EXECUTOR_TMP = "/tmp/codex-tmp"
+WORKER_EXECUTOR_ENVIRONMENT = (
+    ("PATH", "/usr/bin:/bin"),
+    ("HOME", _EXECUTOR_HOME),
+    ("CODEX_HOME", _EXECUTOR_HOME),
+    ("TMPDIR", _EXECUTOR_TMP),
+    ("LANG", "C.UTF-8"),
+)
 _SYSTEM_TOOLS = ("/usr/bin", "/usr/lib", "/usr/lib64")
 _RESERVED_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/tmp", "/proc", "/dev", _EXECUTOR_ROOT)
 
@@ -66,15 +73,12 @@ def lease_worker_executor(
                 _BWRAP, "--unshare-user", "--unshare-pid", "--unshare-ipc",
                 "--unshare-net", "--unshare-uts", "--disable-userns",
                 "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
-                "--setenv", "PATH", "/usr/bin:/bin",
-                "--setenv", "HOME", _EXECUTOR_HOME,
-                "--setenv", "CODEX_HOME", _EXECUTOR_HOME,
-                "--setenv", "TMPDIR", _EXECUTOR_TMP,
-                "--setenv", "LANG", "C.UTF-8",
                 "--dev", "/dev", "--proc", "/proc",
                 "--bind", f"/proc/self/fd/{scratch_fd}", "/tmp",
                 "--dir", _EXECUTOR_HOME, "--dir", _EXECUTOR_TMP,
             ]
+            for name, value in WORKER_EXECUTOR_ENVIRONMENT:
+                argv.extend(("--setenv", name, value))
             for path in _SYSTEM_TOOLS:
                 argv.extend(("--ro-bind", path, path))
             for link, target in (("/bin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64")):

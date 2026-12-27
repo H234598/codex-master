@@ -1,11 +1,18 @@
 import io
+import json
 import os
+from pathlib import Path
+import socket
 import subprocess
+import sys
 
 import pytest
 
 from the_hive import fleet_worker_executor
-from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
+from the_hive.fleet_native_codex_readback import (
+    NativeCodexReadbackError, NativeWorkerWorkspace, receive_credentialed_bytes,
+)
+from the_hive.fleet_worker_executor_bridge import _executor_request, relay_worker_executor
 from the_hive.native_original import NativeBindingError
 
 
@@ -90,3 +97,70 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
         os.close(project_fd)
         os.close(executable_fd)
         os.close(scratch_fd)
+
+
+def test_worker_executor_replaces_host_environment_and_caller_sandbox():
+    sandbox = {
+        "permissions": {"type": "external", "network": "restricted"},
+        "cwd": "file:///run/the-hive-worker-project",
+        "windowsSandboxLevel": "disabled",
+    }
+    request = {
+        "id": 7,
+        "method": "process/start",
+        "params": {
+            "argv": ["head", "task.txt"],
+            "env": {"FIXTURE_PRIVATE_VALUE": "must not pass through"},
+            "envPolicy": {"inherit": "all"},
+            "sandbox": {"permissions": {"type": "disabled"}},
+        },
+    }
+    relayed = json.loads(_executor_request(json.dumps(request).encode(), sandbox))
+    assert relayed["id"] == 7
+    assert relayed["params"] == {
+        "argv": ["head", "task.txt"],
+        "env": dict(fleet_worker_executor.WORKER_EXECUTOR_ENVIRONMENT),
+        "envPolicy": None,
+        "sandbox": sandbox,
+    }
+
+
+@pytest.mark.parametrize("method, params", [
+    ("process/start", {"enforceManagedNetwork": True}),
+    ("process/start", {"networkProxy": {"fixture": True}}),
+    ("process/start", {"managedNetwork": {"fixture": True}}),
+    ("http/request", {}),
+])
+def test_worker_executor_blocks_rpc_network_routes(method, params):
+    frame = json.dumps({"id": 1, "method": method, "params": params}).encode()
+    with pytest.raises(NativeBindingError, match="native_worker_executor_"):
+        _executor_request(frame, {})
+
+
+def test_worker_executor_requires_message_credentials_before_opening_executor():
+    channel, peer = socket.socketpair()
+    with channel, peer:
+        with pytest.raises(NativeBindingError, match="native_worker_executor_peer_unverified"):
+            relay_worker_executor(
+                channel, Path("/run/the-hive-worker-project"),
+                authorize=lambda *_: pytest.fail("unqualified socket was authorized"),
+                open_executor=lambda: pytest.fail("unqualified socket opened an executor"),
+            )
+
+
+def test_worker_executor_rejects_data_from_a_different_sender_on_the_connected_socket():
+    channel, peer = socket.socketpair()
+    with channel, peer:
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        expected = (os.getpid(), os.getuid(), os.getgid())
+        peer.sendall(b"expected sender\n")
+        assert receive_credentialed_bytes(channel, expected, 128) == b"expected sender\n"
+        subprocess.run(
+            [sys.executable, "-c", "import os, sys; os.write(int(sys.argv[1]), b'other sender\\n')",
+             str(peer.fileno())],
+            pass_fds=(peer.fileno(),), check=True, timeout=5,
+        )
+        with pytest.raises(NativeCodexReadbackError):
+            receive_credentialed_bytes(channel, expected, 128)
+        peer.shutdown(socket.SHUT_WR)
+        assert receive_credentialed_bytes(channel, expected, 128) == b""
