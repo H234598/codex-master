@@ -1225,10 +1225,10 @@ def dispatch_hook_v1(
             try:
                 selected_bundle, selected_manifest = attest_selected(abi_root)
             except HookAbiV1Error:
-                if (
-                    selected == descriptor
-                    or store.retained_bindings(now_unix_ns=now_unix_ns).get(session_id) != existing
-                ):
+                if selected == descriptor:
+                    raise
+                retained = store.retained_bindings(now_unix_ns=now_unix_ns).get(session_id)
+                if retained is None or _binding_descriptor(retained) != selected:
                     raise
                 archive = _archived_abi_for_pin(
                     abi_root=abi_root, abi_owner_uid=abi_owner_uid,
