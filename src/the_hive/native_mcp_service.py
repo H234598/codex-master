@@ -648,6 +648,7 @@ def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw
                         return return_operator_worker_project(
                             request, broker_pidfd, deadline, restore, image=image,
                             uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name,
+                            retry_quarantined=True,
                         )
 
                     boot.return_worker_project_once(
