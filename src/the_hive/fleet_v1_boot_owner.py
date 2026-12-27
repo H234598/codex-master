@@ -140,7 +140,7 @@ from the_hive.worker_spawn_ledger import (
     WorkerSpawnLedger, WorkerSpawnTicketV2, worker_quarantine_has_a3_journal,
 )
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state as _decode_worker_ledger
-from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
+from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease, WorkerUseCompletion
 from the_hive.native_worker_project_owner import WorkerProjectReturn
 
 
@@ -1428,14 +1428,7 @@ def encode_worker_return_order(release: ControlReleaseSpecV2, request: WorkerPro
     }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
-def return_worker_project_once(
-    raw: bytes, *,
-    finish: Callable[[WorkerProjectReturn, Callable[[int, bytes], None]], bytes],
-    require_broker: Callable[[], None], deadline_ns: int,
-) -> bytes:
-    from time import time
-    from the_hive.runtime_process import WorkerServiceScopeIdentity
-
+def _decode_worker_return_order(raw: bytes) -> tuple[ControlReleaseSpecV2, WorkerProjectReturn]:
     try:
         body = json.loads(raw.decode("utf-8"))
         manifest = body["release"].encode("utf-8")
@@ -1445,6 +1438,18 @@ def return_worker_project_once(
             raise ValueError
     except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
         raise root.RootSystemBusError("root_worker_project_return_unverified") from error
+    return release, request
+
+
+def return_worker_project_once(
+    raw: bytes, *,
+    finish: Callable[[WorkerProjectReturn, Callable[[int, bytes], None]], bytes],
+    require_broker: Callable[[], None], deadline_ns: int, retire_quarantine: bool = False,
+) -> bytes:
+    from time import time
+    from the_hive.runtime_process import WorkerServiceScopeIdentity
+
+    release, request = _decode_worker_return_order(raw)
     scope = request.bound.runtime_scope
     if type(scope) is not WorkerServiceScopeIdentity or scope.worker_uid is None or scope.worker_gid is None:
         root._fail("root_worker_project_return_unverified")
@@ -1466,7 +1471,8 @@ def return_worker_project_once(
             )
             quarantined = worker_quarantine_has_a3_journal(ticket, ledger.failure_journals)
             if (
-                (not quarantined and ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED))
+                (retire_quarantine and not quarantined)
+                or (not quarantined and ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED))
                 or ticket.work_package_id != request.bound.assignment_id
                 or ticket.request_id != teamlead_assignment_request_id(request.bound.session_id)
                 or intent.project_permissions != request.permissions
@@ -1489,7 +1495,12 @@ def return_worker_project_once(
             require_broker()
             if result != request.completion():
                 root._fail("root_worker_project_return_unverified")
-            return result
+        if retire_quarantine:
+            require_broker()
+            registry.retire_completed_worker(
+                worker, WorkerUseCompletion._issue(request.bound), recover_quarantined=True,
+            )
+        return result
 
 
 @dataclass(frozen=True, slots=True, repr=False)
