@@ -7,7 +7,7 @@ class NativeMcpServiceTests(unittest.TestCase):
     def test_worker_project_bind_reuses_owner_inputs_for_lookup_and_commit(self):
         self._exercise_worker_project_bind(scratch=False)
 
-    def test_worker_project_bind_hands_off_scratch_before_closing_owner_inputs(self):
+    def test_worker_project_bind_hands_off_source_and_scratch_before_closing_owner_inputs(self):
         self._exercise_worker_project_bind(scratch=True)
 
     def _exercise_worker_project_bind(self, *, scratch):
@@ -15,7 +15,7 @@ class NativeMcpServiceTests(unittest.TestCase):
         from io import BytesIO
         from socket import AF_UNIX, SOCK_SEQPACKET
         from types import SimpleNamespace
-        from unittest.mock import Mock, patch
+        from unittest.mock import Mock, call, patch
 
         from the_hive import native_worker_project_owner as owner
 
@@ -47,6 +47,14 @@ class NativeMcpServiceTests(unittest.TestCase):
             yield 8
             operations.append("scratch-closed")
 
+        @contextmanager
+        def hold_source(pending, *, owner_pidfd):
+            self.assertIs(pending, lease)
+            self.assertEqual(owner_pidfd, 4)
+            operations.append("source")
+            yield 10
+            operations.append("source-released")
+
         def receive_ack(*args, **kwargs):
             operations.append("ack")
             return owner._EXECUTOR_SCRATCH_RECEIVED
@@ -54,9 +62,10 @@ class NativeMcpServiceTests(unittest.TestCase):
         lifecycle.hold_owner_inputs.side_effect = hold_inputs
         lifecycle.active_use_for_assignment.side_effect = find_lease
         lifecycle.bind_worker_runtime.side_effect = bind_lease
+        lifecycle.lease_worker_source.side_effect = hold_source
         channel = Mock(family=AF_UNIX, type=SOCK_SEQPACKET)
         channel.getsockopt.return_value = owner._CREDENTIALS.pack(42, 0, 0)
-        channel.sendmsg.return_value = len(b"bound")
+        channel.sendmsg.side_effect = lambda frames, *_: len(frames[0])
         output = BytesIO()
         arguments = ["bind", "3", "4", "5", "6", "7"]
         if scratch:
@@ -69,6 +78,8 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(owner, "sys", process),
             patch.object(owner.os, "geteuid", return_value=1000),
             patch.object(owner.os, "set_inheritable"),
+            patch.object(owner.os, "dup", return_value=11) as duplicate,
+            patch.object(owner.os, "close") as close,
             patch.object(owner.socket, "socket", return_value=nullcontext(channel)),
             patch.object(owner.WorkerRuntimeUse, "decode", return_value=observed),
             patch.object(owner.WorkerProjectHandoff, "from_lease", return_value=request),
@@ -82,12 +93,19 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(owner, "_wait"),
         ):
             self.assertEqual(owner.serve_project_bind_child(), 0)
+        prefix = ["open", "lookup", "source", "source-released"] if scratch else ["open", "lookup"]
         tail = ["scratch", "ack", "scratch-closed", "close"] if scratch else ["close"]
-        self.assertEqual(operations, ["open", "lookup", "bind", *tail])
+        self.assertEqual(operations, [*prefix, "bind", *tail])
         self.assertEqual(output.getvalue(), b"" if scratch else b"bound")
         if scratch:
             rights = [(owner.socket.SOL_SOCKET, owner.socket.SCM_RIGHTS, owner.pack("=i", 8))]
-            channel.sendmsg.assert_called_once_with([b"bound"], rights, owner.socket.MSG_DONTWAIT)
+            source_rights = [(owner.socket.SOL_SOCKET, owner.socket.SCM_RIGHTS, owner.pack("=i", 11))]
+            self.assertEqual(channel.sendmsg.call_args_list, [
+                call([b"bound"], rights, owner.socket.MSG_DONTWAIT),
+                call([owner._EXECUTOR_PROJECT_SOURCE], source_rights, owner.socket.MSG_DONTWAIT),
+            ])
+            duplicate.assert_called_once_with(10)
+            close.assert_called_once_with(11)
 
     def test_worker_project_plan_child_reports_only_classified_failures(self):
         from io import BytesIO
