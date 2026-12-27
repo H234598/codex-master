@@ -16,9 +16,16 @@ from the_hive.fleet_worker_executor_bridge import _executor_request, relay_worke
 from the_hive.native_original import NativeBindingError
 
 
-@pytest.mark.parametrize("effective_uid", [1000, 0])
+@pytest.mark.parametrize("effective_uid, identity, scratch_uid", [
+    (1000, None, 1000),
+    (0, (1234, 1235), 1234),
+    (0, None, 1000),
+    (0, (0, 1235), 1234),
+    (0, (1234, 1235), 1000),
+    (1000, (1234, 1235), 1234),
+])
 def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
-    tmp_path, monkeypatch, effective_uid,
+    tmp_path, monkeypatch, effective_uid, identity, scratch_uid,
 ):
     source = tmp_path / "source"
     source.mkdir()
@@ -55,11 +62,13 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
         process_calls.append((args, project_fd, executable_fd, scratch_fd, write_fd))
         assert os.path.samestat(os.fstat(write_fd), granted)
         assert kwargs["env"] == {}
+        expected = {} if identity is None else {"user": 1234, "group": 1235, "extra_groups": ()}
+        assert {key: kwargs[key] for key in ("user", "group", "extra_groups") if key in kwargs} == expected
         return Process()
 
     monkeypatch.setattr(fleet_worker_executor.os, "geteuid", lambda: effective_uid)
     monkeypatch.setattr(fleet_worker_executor.os, "getegid", lambda: 1000)
-    monkeypatch.setattr(fleet_worker_executor.os, "getgroups", lambda: [1000])
+    monkeypatch.setattr(fleet_worker_executor.os, "getgroups", lambda: [effective_uid])
     monkeypatch.setattr(fleet_worker_executor.subprocess, "Popen", popen)
     project_fd = os.open(source, os.O_PATH | os.O_DIRECTORY)
     executable_fd = os.open(executable, os.O_PATH)
@@ -69,13 +78,17 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
     def fstat(fd):
         info = real_fstat(fd)
         if fd == scratch_fd:
-            return os.stat_result((*info[:4], effective_uid, *info[5:]))
+            scratch_gid = 1000 if identity is None else identity[1]
+            return os.stat_result((*info[:4], scratch_uid, scratch_gid, *info[6:]))
         return info
 
     monkeypatch.setattr(fleet_worker_executor.os, "fstat", fstat)
     try:
-        lease = fleet_worker_executor.lease_worker_executor(workspace, project_fd, executable_fd, scratch_fd)
-        if effective_uid == 0:
+        lease = fleet_worker_executor.lease_worker_executor(
+            workspace, project_fd, executable_fd, scratch_fd, identity=identity,
+        )
+        permitted = (effective_uid, identity, scratch_uid) in {(1000, None, 1000), (0, (1234, 1235), 1234)}
+        if not permitted:
             with pytest.raises(NativeBindingError, match="native_worker_executor_inputs_unverified"), lease:
                 pytest.fail("the executor ran as root")
             assert process_calls == []

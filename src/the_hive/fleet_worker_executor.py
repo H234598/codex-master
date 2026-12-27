@@ -32,18 +32,29 @@ _RESERVED_ROOTS = ("/usr", "/bin", "/lib", "/lib64", "/tmp", "/proc", "/dev", _E
 @contextmanager
 def lease_worker_executor(
     workspace: NativeWorkerWorkspace, project_fd: int, executable_fd: int, scratch_fd: int,
+    *, identity: tuple[int, int] | None = None,
 ) -> Iterator[subprocess.Popen[bytes]]:
     """Keep the executor's stdio and private PID namespace scoped to one owner.
 
     The caller supplies the approved worktree, pinned Codex executable and
-    separate disk scratch already registered to this run.
-    Invoke this after dropping to the executor's unprivileged user and group.
+    separate disk scratch already registered to this run. A privileged owner
+    must also supply the verified, unprivileged executor UID and GID.
     """
     project = PurePosixPath(workspace.path)
+    if identity is None:
+        uid, gid = os.geteuid(), os.getegid()
+        if 0 in os.getgroups():
+            raise NativeBindingError("native_worker_executor_inputs_unverified")
+        drop_credentials = {}
+    else:
+        if os.geteuid() != 0 or type(identity) is not tuple or len(identity) != 2:
+            raise NativeBindingError("native_worker_executor_inputs_unverified")
+        uid, gid = identity
+        # Popen applies these in the child before exec. The privileged owner
+        # keeps its own credentials while the executor inherits no groups.
+        drop_credentials = {"user": uid, "group": gid, "extra_groups": ()}
     if (
-        os.geteuid() == 0
-        or os.getegid() == 0
-        or 0 in os.getgroups()
+        any(type(number) is not int or not 1 <= number < 2**32 - 1 for number in (uid, gid))
         or not project.is_absolute()
         or len(project.parts) <= 1
         or ".." in project.parts
@@ -61,7 +72,7 @@ def lease_worker_executor(
             not stat.S_ISREG(executable.st_mode)
             or not executable.st_mode & 0o111
             or not stat.S_ISDIR(scratch.st_mode)
-            or scratch.st_uid != os.geteuid()
+            or (scratch.st_uid, scratch.st_gid) != (uid, gid)
             or stat.S_IMODE(scratch.st_mode) != 0o700
             or os.path.samestat(scratch, os.fstat(project_fd))
         ):
@@ -96,6 +107,7 @@ def lease_worker_executor(
             process = subprocess.Popen(
                 argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                 env={}, cwd="/", pass_fds=(project_fd, executable_fd, scratch_fd, *write_fds),
+                **drop_credentials,
             )
     except OSError as exc:
         raise NativeBindingError("native_worker_executor_launch_failed") from exc

@@ -1500,6 +1500,36 @@ def test_project_temporary_producer_keeps_run_identity_and_private_disk(
     assert producer.is_dir()
     assert disk.stat().st_mode & 0o777 == 0o700
     assert producer.stat().st_mode & 0o777 == 0o700
+    registry = owner.runtime.repositories
+    project = registry.get("repo-one")
+    assert project.common_git_identity is not None
+    with (
+        store.hold_owner_inputs(),
+        registry.storage_access(
+            project.repo_id, common_git_identity=project.common_git_identity.key,
+            expected_generation=registry.storage_generation,
+        ) as access,
+    ):
+        def borrow():
+            return store.lease_temporary_producer_fd(
+                lease, registry, access=access, project_id=project.repo_id, run_id="run-project", producer_path=producer,
+            )
+
+        with borrow() as descriptor:
+            assert os.path.samestat(os.fstat(descriptor), producer.stat())
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+        displaced = producer.with_name("displaced-producer")
+        producer.rename(displaced)
+        producer.mkdir(mode=0o700)
+        try:
+            with pytest.raises(WorktreeLifecycleError, match="temporary_producer_identity_invalid"), borrow():
+                pytest.fail("the replacement producer was borrowed")
+        finally:
+            producer.rmdir()
+            displaced.rename(producer)
+
     store.abort_temporary_producer_before_spawn(lease, producer, now=12)
     assert not producer.exists()
     assert store.active_use_for_assignment(lease.assignment_id) is None
