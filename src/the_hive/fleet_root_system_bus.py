@@ -5531,7 +5531,7 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
     print(f"HIVE_V1_NATIVE_COMPLETION {line}", flush=True)
 
 
-def _report_control2_failure(error: Exception, *, include_location: bool = False) -> None:
+def _control2_failure_diagnostic(error: Exception) -> tuple[Exception, str]:
     if type(error) is DynamicWorkerCoordinatorDenied:
         cause = error.__cause__
         if type(cause) in (RootSystemBusError, _WorkerHomeNotPublished) or (
@@ -5551,6 +5551,11 @@ def _report_control2_failure(error: Exception, *, include_location: bool = False
             if error.args == ("Worker credential changed",)
             else "worker_home_not_published"
         )
+    return error, code
+
+
+def _report_control2_failure(error: Exception, *, include_location: bool = False) -> None:
+    error, code = _control2_failure_diagnostic(error)
     if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
         location = None
         if include_location:
