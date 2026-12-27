@@ -162,7 +162,7 @@ def _start_worker_executor(
                 "--unshare-net", "--unshare-uts", "--disable-userns",
                 "--die-with-parent", "--new-session", "--cap-drop", "ALL", "--clearenv",
                 "--dev", "/dev", "--proc", "/proc",
-                "--bind", f"/proc/self/fd/{scratch_fd}", "/tmp",
+                "--bind-fd", str(scratch_fd), "/tmp",
                 "--dir", _EXECUTOR_HOME, "--dir", _EXECUTOR_TMP,
             ]
             for name, value in WORKER_EXECUTOR_ENVIRONMENT:
@@ -171,13 +171,13 @@ def _start_worker_executor(
                 argv.extend(("--ro-bind", path, path))
             for link, target in (("/bin", "usr/bin"), ("/lib", "usr/lib"), ("/lib64", "usr/lib64")):
                 argv.extend(("--symlink", target, link))
-            argv.extend(("--ro-bind", f"/proc/self/fd/{project_fd}", workspace.path))
+            argv.extend(("--ro-bind-fd", str(project_fd), workspace.path))
             for (target, _dev, _ino, _kind), fd in zip(workspace.write_roots, write_fds, strict=True):
                 if not PurePosixPath(target).is_relative_to(project) or target == workspace.path:
                     raise NativeBindingError("native_worker_executor_inputs_unverified")
-                argv.extend(("--bind", f"/proc/self/fd/{fd}", target))
+                argv.extend(("--bind-fd", str(fd), target))
             argv.extend((
-                "--ro-bind", f"/proc/self/fd/{executable_fd}", _EXECUTOR_PROGRAM,
+                "--ro-bind-fd", str(executable_fd), _EXECUTOR_PROGRAM,
                 "--remount-ro", "/", "--chdir", workspace.path, "--", _EXECUTOR_PROGRAM,
                 "exec-server", "--listen", "stdio",
             ))

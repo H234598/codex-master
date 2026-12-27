@@ -192,6 +192,11 @@ def _relay(
             except TimeoutError:
                 continue
             if not chunk:
+                if buffer:
+                    raise NativeBindingError("native_worker_executor_request_unverified")
+                executor.shutdown(socket.SHUT_WR)
+                while sender.is_alive() and not peer.poll(0) and (stop is None or not stop.is_set()):
+                    sender.join(_IO_TIMEOUT)
                 break
             buffer.extend(chunk)
             while (newline := buffer.find(b"\n")) != -1:

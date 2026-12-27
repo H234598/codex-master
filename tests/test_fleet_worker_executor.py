@@ -7,12 +7,14 @@ import socket
 import stat
 import subprocess
 import sys
+from time import monotonic_ns
 import tomllib
 
 import pytest
 
 from the_hive import fleet_worker_executor
 from the_hive import fleet_worker_executor_endpoint as endpoint
+from the_hive import fleet_worker_project_handoff as handoff
 from the_hive.fleet_native_codex_readback import (
     NativeCodexReadbackError, NativeWorkerWorkspace, receive_credentialed_bytes,
 )
@@ -186,10 +188,15 @@ def test_worker_executor_uses_verified_mount_fds_and_reaps_a_stuck_process(
             [(argv, used_project, used_executable, used_scratch, write_fd)] = process_calls
             assert (used_project, used_executable, used_scratch) == (project_fd, executable_fd, scratch_fd)
             assert {"--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent"} <= set(argv)
-            writable = [argv[index + 1:index + 3] for index, value in enumerate(argv) if value == "--bind"]
+            writable = [argv[index + 1:index + 3] for index, value in enumerate(argv) if value == "--bind-fd"]
             assert writable == [
-                [f"/proc/self/fd/{scratch_fd}", "/tmp"],
-                [f"/proc/self/fd/{write_fd}", "/run/the-hive-worker-project/task.txt"],
+                [str(scratch_fd), "/tmp"],
+                [str(write_fd), "/run/the-hive-worker-project/task.txt"],
+            ]
+            readonly = [argv[index + 1:index + 3] for index, value in enumerate(argv) if value == "--ro-bind-fd"]
+            assert readonly == [
+                [str(project_fd), "/run/the-hive-worker-project"],
+                [str(executable_fd), "/run/the-hive-executor/codex"],
             ]
             with pytest.raises(OSError):
                 os.fstat(write_fd)
@@ -250,13 +257,17 @@ def test_worker_executor_requires_message_credentials_before_opening_executor():
             )
 
 
-def test_worker_executor_consumer_serves_only_the_authorized_connector():
+def test_worker_executor_consumer_serves_only_the_authorized_connector(monkeypatch):
     executor, service = socket.socketpair()
+    broker, owner = socket.socketpair(type=socket.SOCK_SEQPACKET)
     worker = os.pidfd_open(os.getpid())
     starts = []
+    credentials = (os.getpid(), os.getuid(), os.getgid())
+    deadline = monotonic_ns() + 10_000_000_000
+    monkeypatch.setattr(handoff, "_require_project_owner_peer", lambda _: None)
 
-    def authorize(credentials, _pidfd):
-        if credentials != (os.getpid(), os.getuid(), os.getgid()):
+    def authorize(peer_credentials, _pidfd):
+        if peer_credentials != credentials:
             raise NativeBindingError("fixture_peer_unverified")
 
     @contextmanager
@@ -264,17 +275,24 @@ def test_worker_executor_consumer_serves_only_the_authorized_connector():
         starts.append(True)
         yield executor
 
-    with executor, service, socket.socket(socket.AF_UNIX) as listener:
+    with executor, service, broker, owner, socket.socket(socket.AF_UNIX) as listener:
         try:
+            owner.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             listener.bind(b"")
             listener.listen(1)
             service.settimeout(3)
             address = listener.getsockname()
-            with lease_worker_executor_consumer(
-                listener, worker, Path("/run/the-hive-worker-project"),
-                authorize=authorize, open_executor=open_executor,
-            ) as result:
+            handoff.send_worker_executor_listener(broker, worker, listener, deadline_ns=deadline)
+            with (
+                handoff.lease_received_worker_executor_listener(
+                    owner, worker, credentials, deadline_ns=deadline,
+                ) as received,
+                lease_worker_executor_consumer(
+                    received, worker, Path("/run/the-hive-worker-project"),
+                    authorize=authorize, open_executor=open_executor,
+                ) as result,
+            ):
                 subprocess.run(
                     [sys.executable, "-c",
                      "import socket, sys; "
@@ -289,10 +307,13 @@ def test_worker_executor_consumer_serves_only_the_authorized_connector():
                     peer.connect(address)
                     frame = b'{"id":1,"method":"environment/info"}\n'
                     peer.sendall(frame)
+                    peer.shutdown(socket.SHUT_WR)
                     with service.makefile("rb") as request:
                         assert request.readline() == frame
+                        assert request.read() == b""
                     reply = b'{"id":1,"result":{}}\n'
                     service.sendall(reply)
+                    service.shutdown(socket.SHUT_WR)
                     with peer.makefile("rb") as response:
                         assert response.readline() == reply
                 result.result(timeout=3)
