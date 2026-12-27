@@ -52,6 +52,7 @@ _MAX_FRAME_BYTES = 64 * 1024
 _MAX_THREAD_ID_CHARS = 128
 _MAX_NOTIFICATIONS = 32
 _MAX_CANARY_EVENTS = 512
+WORKER_EXECUTOR_ENVIRONMENT_ID = "hive-worker"
 
 
 class NativeCodexReadbackError(ValueError):
@@ -81,6 +82,7 @@ class NativeCodexManagedThread:
     review_workspace: bool = False
     teamlead_worker_orders: bool = False
     pending_worker_tool_status: str | None = None
+    worker_executor_workspace: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -113,19 +115,23 @@ def _authorized_frame(message: dict[str, object]) -> bytes:
 
 def _turn_request(
     request_id: str, thread_id: str, selection: AgentStartCodexSelection, text: str,
+    *, worker_executor_workspace: str | None = None,
 ) -> dict[str, object]:
     if type(text) is not str or not text.strip():
         _readback_error()
-    return {
-        "id": request_id,
-        "method": "turn/start",
-        "params": {
-            "threadId": thread_id,
-            "model": selection.model,
-            "effort": selection.reasoning,
-            "input": [{"type": "text", "text": text, "text_elements": []}],
-        },
+    params: dict[str, object] = {
+        "threadId": thread_id,
+        "model": selection.model,
+        "effort": selection.reasoning,
+        "input": [{"type": "text", "text": text, "text_elements": []}],
     }
+    if worker_executor_workspace is not None:
+        params["environments"] = [{
+            "environmentId": WORKER_EXECUTOR_ENVIRONMENT_ID,
+            "cwd": worker_executor_workspace,
+            "runtimeWorkspaceRoots": [worker_executor_workspace],
+        }]
+    return {"id": request_id, "method": "turn/start", "params": params}
 
 
 def require_native_review_input_fits(selection: AgentStartCodexSelection, text: str) -> None:
@@ -311,9 +317,14 @@ class _NativeReadbackExchange:
         selection: AgentStartCodexSelection,
         text: str,
         authorize: Callable[[], AbstractContextManager[None]],
+        *,
+        worker_executor_workspace: str | None = None,
     ) -> str:
         request_id = token_hex(16)
-        self.send_authorized(_turn_request(request_id, thread_id, selection, text), authorize)
+        self.send_authorized(
+            _turn_request(request_id, thread_id, selection, text, worker_executor_workspace=worker_executor_workspace),
+            authorize,
+        )
         return request_id
 
 
@@ -668,13 +679,14 @@ def _worker_thread_permissions(
 
 def _require_worker_thread_permissions(
     response: dict[str, object], workspace: NativeWorkerWorkspace,
+    *, defer_worker_executor: bool = False,
 ) -> None:
     profile = response.get("activePermissionProfile")
     sandbox = response.get("sandbox")
     if (
         profile != {"id": NATIVE_WRITE_PERMISSION_PROFILE, "extends": NATIVE_WRITE_PERMISSION_BASE}
         or response.get("approvalPolicy") != "never"
-        or response.get("runtimeWorkspaceRoots") != [workspace.path]
+        or response.get("runtimeWorkspaceRoots") != ([] if defer_worker_executor else [workspace.path])
         or type(sandbox) is not dict
         or sandbox.get("type") != "workspaceWrite"
         or sandbox.get("networkAccess") is not False
@@ -785,12 +797,15 @@ def start_managed_thread(
     review_workspace: bool = False,
     worker_workspace: NativeWorkerWorkspace | None = None,
     teamlead_worker_orders: bool = False,
+    defer_worker_executor: bool = False,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
 ) -> NativeCodexManagedThread:
     """Create the declared persistent thread and leave its transport live."""
     try:
+        if defer_worker_executor and (worker_workspace is None or resume_thread_id is not None):
+            _readback_error()
         selection = validate_agent_start_codex_selection(
             selected, principal_id=None if review_workspace else agent_id,
         )
@@ -805,6 +820,10 @@ def start_managed_thread(
         authorize_send = authorize
         if worker_workspace is not None:
             worker_permissions = _worker_thread_permissions(worker_workspace, agent_id)
+            if defer_worker_executor:
+                # The Worker thread can be registered before the Worktree
+                # runtime bind. No local or remote executor is selected yet.
+                worker_permissions["environments"] = []
             _require_worker_workspace_identity(worker_workspace)
             workspace = worker_workspace.path
 
@@ -844,7 +863,9 @@ def start_managed_thread(
             response = exchange.response(ticket, pending=notifications)
             thread_id = _persistent_thread_id(response, selection, workspace)
             if worker_workspace is not None:
-                _require_worker_thread_permissions(response, worker_workspace)
+                _require_worker_thread_permissions(
+                    response, worker_workspace, defer_worker_executor=defer_worker_executor,
+                )
             if resume_thread_id is None:
                 # Naming materializes the deferred rollout without a model turn.
                 name_ticket = token_hex(16)
@@ -862,6 +883,7 @@ def start_managed_thread(
             return NativeCodexManagedThread(
                 thread_id, selection, tuple(notifications), bytes(exchange._buffer), review_workspace,
                 teamlead_worker_orders,
+                worker_executor_workspace=workspace if defer_worker_executor else None,
             )
     except (OSError, ValueError, NativeBindingError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
@@ -930,6 +952,7 @@ def _submit_managed_turn(
     authorize: Callable[[], AbstractContextManager[None]],
     agent_pidfd: int | None = None,
     require_worker_tool: bool = False,
+    worker_executor_workspace: str | None = None,
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
     ready_thread = None
@@ -950,7 +973,21 @@ def _submit_managed_turn(
             notifications = list(thread.notifications) if require_worker_tool else []
             if require_worker_tool:
                 ready_thread = _require_teamlead_worker_order_tool(exchange, thread, notifications)
-            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize_send)
+            if worker_executor_workspace is not None:
+                probe = token_hex(16)
+                exchange.send_authorized(
+                    {"id": probe, "method": "environment/info", "params": {
+                        "environmentId": WORKER_EXECUTOR_ENVIRONMENT_ID,
+                    }},
+                    authorize,
+                )
+                bound = exchange.response(probe, pending=notifications)
+                if bound.get("cwd") != Path(worker_executor_workspace).as_uri():
+                    _readback_error()
+            ticket = exchange.start_turn(
+                thread.thread_id, thread.selection, task, authorize_send,
+                worker_executor_workspace=worker_executor_workspace,
+            )
             turn = exchange.response(ticket, pending=notifications).get("turn")
             turn_id = turn.get("id") if type(turn) is dict else None
             if (
@@ -986,6 +1023,7 @@ def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_n
         _readback_error()
     return _submit_managed_turn(
         channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+        worker_executor_workspace=thread.worker_executor_workspace,
     )
 
 

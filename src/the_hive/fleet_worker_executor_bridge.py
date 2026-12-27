@@ -39,6 +39,8 @@ def _executor_request(frame: bytes, sandbox: dict[str, object]) -> bytes:
     if method not in _REQUEST_METHODS:
         raise NativeBindingError("native_worker_executor_request_unverified")
     params = request.get("params", {})
+    if params is None and method in {"initialized", "environment/info", "environment/status"}:
+        params = {}
     if not isinstance(params, dict):
         raise NativeBindingError("native_worker_executor_request_unverified")
     if method == "process/start":

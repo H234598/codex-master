@@ -106,17 +106,22 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         future.result(2)
 
 
-@pytest.mark.parametrize("role", ["worker", "teamlead", "teamlead_without_tool"])
+@pytest.mark.parametrize("role", [
+    "worker", "worker_executor", "worker_executor_wrong_scope", "teamlead", "teamlead_without_tool",
+])
 def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials, role):
     from the_hive.fleet_native_codex_readback import (
         NativeCodexManagedThread, submit_managed_teamlead_order, submit_managed_worker_turn, wait_managed_worker_turn,
     )
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
-    teamlead = role != "worker"
+    teamlead = role.startswith("teamlead")
+    workspace = "/run/hive-project" if role.startswith("worker_executor") else None
     channel, peer = socket.socketpair()
     peer.settimeout(3)
-    thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"", teamlead_worker_orders=teamlead)
+    thread = NativeCodexManagedThread(
+        "worker-thread", _SELECTION, (), b"", teamlead_worker_orders=teamlead, worker_executor_workspace=workspace,
+    )
     task = "Implement the authorized WorkPackage"
     order = TeamleadWorkerOrder("a" * 32, "repository", "work-" + "a" * 32, 1)
     authorized = Event()
@@ -138,6 +143,15 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
                 if role == "teamlead_without_tool":
                     assert native.readline() == b""
                     return
+            if workspace is not None:
+                probe = json.loads(native.readline())
+                assert probe["method"] == "environment/info"
+                assert probe["params"] == {"environmentId": "hive-worker"}
+                cwd = "file:///run/foreign-project" if role == "worker_executor_wrong_scope" else Path(workspace).as_uri()
+                peer.sendall(json.dumps({"id": probe["id"], "result": {"cwd": cwd}}).encode() + b"\n")
+                if role == "worker_executor_wrong_scope":
+                    assert native.readline() == b""
+                    return
             request = json.loads(native.readline())
             assert authorized.is_set()
             assert request["method"] == "turn/start"
@@ -149,6 +163,10 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
                 assert text.endswith(order.encode().decode())
             else:
                 assert text == task
+                if workspace is not None:
+                    assert request["params"]["environments"] == [{
+                        "environmentId": "hive-worker", "cwd": workspace, "runtimeWorkspaceRoots": [workspace],
+                    }]
             frames = [
                 {"id": request["id"], "result": {"turn": {"id": "worker-turn", "status": "inProgress"}}},
                 {"method": "item/completed", "params": {"threadId": thread.thread_id, "item": {"type": "commandExecution"}}},
@@ -170,6 +188,12 @@ def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kerne
                 submit_order()
             assert error.value.stage == "native_codex_worker_tool_unavailable"
             assert not authorized.is_set()
+            channel.shutdown(socket.SHUT_WR)
+            future.result(2)
+            return
+        if role == "worker_executor_wrong_scope":
+            with pytest.raises(NativeCodexReadbackError, match="native_codex_turn_submission_unconfirmed"):
+                submit_order()
             channel.shutdown(socket.SHUT_WR)
             future.result(2)
             return
@@ -365,7 +389,7 @@ def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_cre
         "ephemeral", "denied", "persist-denied", "persist-error",
         "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
         "teamlead", "teamlead-resume",
-        "worker-luna", "worker-project", "worker-extra-write-root",
+        "worker-luna", "worker-project", "worker-deferred-executor", "worker-extra-write-root",
         "worker-extra-workspace-root", "worker-source-drift",
         "worker-resume", "worker-resume-extra-write-root",
     ],
@@ -373,7 +397,7 @@ def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_cre
 def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift, tmp_path):
     teamlead = drift in {"teamlead", "teamlead-resume"}
     worker = drift in {
-        "worker-luna", "worker-project", "worker-extra-write-root",
+        "worker-luna", "worker-project", "worker-deferred-executor", "worker-extra-write-root",
         "worker-extra-workspace-root", "worker-source-drift",
         "worker-resume", "worker-resume-extra-write-root",
     }
@@ -464,6 +488,8 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                         },
                     },
                 })
+                if drift == "worker-deferred-executor":
+                    model_params["environments"] = []
             assert start["params"] == model_params | (
                 {"threadId": resumed_id, "excludeTurns": True} if resumed_id
                 else {"ephemeral": False, "allowProviderModelFallback": False}
@@ -486,7 +512,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 del response["result"]["cwd"]
             if worker_workspace is not None:
                 roots = ["/run/hive-project/src"]
-                workspaces = ["/run/hive-project"]
+                workspaces = [] if drift == "worker-deferred-executor" else ["/run/hive-project"]
                 if drift in {"worker-extra-write-root", "worker-resume-extra-write-root"}:
                     roots.append("/run/hive-project")
                 if drift == "worker-extra-workspace-root":
@@ -507,7 +533,9 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 b'{"method":"thread/started","params":{}}\n'
                 + json.dumps(response).encode() + b"\n"
             )
-            if drift in (None, "review", "persist-error", "worker-luna", "worker-project", "teamlead"):
+            if drift in (
+                None, "review", "persist-error", "worker-luna", "worker-project", "worker-deferred-executor", "teamlead",
+            ):
                 name = json.loads(native.readline())
                 assert name["method"] == "thread/name/set"
                 assert name["params"] == {"threadId": "persistent-thread", "name": f"Hive {agent_id}"}
@@ -537,15 +565,21 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     review_workspace=drift == "review",
                     worker_workspace=worker_workspace,
                     teamlead_worker_orders=teamlead,
+                    defer_worker_executor=drift == "worker-deferred-executor",
                     deadline_ns=monotonic_ns() + 2_000_000_000,
                     cancelled=Event(), authorize=authorize,
                 )
 
-            if drift in (None, "resume", "review", "worker-luna", "worker-project", "worker-resume") or teamlead:
+            if drift in (
+                None, "resume", "review", "worker-luna", "worker-project", "worker-resume", "worker-deferred-executor",
+            ) or teamlead:
                 session = managed()
                 assert session.thread_id == (resumed_id or "persistent-thread")
                 assert session.selection == selected
                 assert session.notifications == ({"method": "thread/started", "params": {}},)
+                assert session.worker_executor_workspace == (
+                    "/run/hive-project" if drift == "worker-deferred-executor" else None
+                )
                 assert channel.fileno() >= 0
                 if teamlead:
                     # The App Server may send notifications while no turn owns the stream.
@@ -562,7 +596,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
     assert authorized == [True] * (
         2 if drift in (
             None, "review", "persist-denied", "persist-error", "worker-luna", "worker-project",
-            "resume", "resume-mismatch", "resume-workspace",
+            "resume", "resume-mismatch", "resume-workspace", "worker-deferred-executor",
             "worker-resume", "worker-resume-extra-write-root", "teamlead", "teamlead-resume",
         ) else 1
     )
