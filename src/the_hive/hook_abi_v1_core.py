@@ -1110,7 +1110,7 @@ def _open_hook_capabilities(
 
 @dataclass(slots=True)
 class AttestedHookDispatchV1:
-    """Held immutable capabilities and untouched input for one hook exec."""
+    """Return held capabilities for hook exec or a committed SessionEnd."""
 
     hook_fd: int
     bundle_fd: int
@@ -1118,6 +1118,7 @@ class AttestedHookDispatchV1:
     generation: str
     runtime_manifest_digest: str
     hook_name: str
+    session_end_committed: bool = False
 
     def close(self) -> None:
         for descriptor in (self.hook_fd, self.bundle_fd):
@@ -1272,29 +1273,24 @@ def dispatch_hook_v1(
         or not isinstance(hooks.get(hook_name), str)
     ):
         raise _invalid()
-    bundle_fd = -1
-    hook_fd = -1
-    try:
-        bundle_fd, hook_fd = _open_hook_capabilities(
+    result = AttestedHookDispatchV1(
+        hook_fd=-1,
+        bundle_fd=-1,
+        stdin_bytes=stdin_bytes,
+        generation=generation,
+        runtime_manifest_digest=manifest_digest,
+        hook_name=hook_name,
+        session_end_committed=event_name == "SessionEnd",
+    )
+    if not result.session_end_committed:
+        # Only hooks that execute import code from the release source tree.
+        result.bundle_fd, result.hook_fd = _open_hook_capabilities(
             selected_bundle,
             manifest=selected_manifest,
             hook_name=hook_name,
             digest=hooks[hook_name],
         )
-        return AttestedHookDispatchV1(
-            hook_fd=hook_fd,
-            bundle_fd=bundle_fd,
-            stdin_bytes=stdin_bytes,
-            generation=generation,
-            runtime_manifest_digest=manifest_digest,
-            hook_name=hook_name,
-        )
-    except Exception:
-        if hook_fd >= 0:
-            os.close(hook_fd)
-        if bundle_fd >= 0:
-            os.close(bundle_fd)
-        raise
+    return result
 
 
 __all__ = ["AttestedHookDispatchV1", "HookAbiV1Error", "dispatch_hook_v1"]

@@ -28,6 +28,56 @@ NATIVE_BEE_PRE_TOOL_USE_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_bee_event_pre_
 NATIVE_SPAWN_ADMISSION_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_spawn_admission"
 
 
+def test_native_registry_write_recovers_only_a_newer_held_session_end(
+    tmp_path, monkeypatch, private_pin_host
+):
+    from the_hive import native_registry
+    from the_hive.hook_session_pin_store import HookSessionPinStoreV1
+
+    pins = HookSessionPinStoreV1.create_at(tmp_path / "pins")
+    monkeypatch.setattr(HookSessionPinStoreV1, "open_at", classmethod(lambda cls, root: pins))
+    digest = "sha256:" + "a" * 64
+    release = {
+        "generation": "one",
+        "runtime_manifest_digest": digest,
+        "hooks": {"native_bee_event": digest, "native_spawn_admission": digest},
+    }
+    for session in ("interrupted", "resumed", "newer-registry", "future"):
+        pins.bind_session(session_id=session, now_unix_ns=1_000_000_000, **release)
+        end_ns = 9_000_000_000 if session == "future" else 3_000_000_000
+        pins.end_session(session_id=session, now_unix_ns=end_ns)
+    pins.resume_session(session_id="resumed", now_unix_ns=4_000_000_000, **release)
+
+    sessions = [
+        {"session_id": session, "activity_state": "active", "updated_at": timestamp}
+        for session, timestamp in [
+            ("interrupted", 2), ("resumed", 2), ("newer-registry", 4),
+            ("future", 2), ("missing-pin", 2),
+        ]
+    ]
+    agents = [
+        {"session_id": "interrupted", "agent_id": agent, "agent_type": "worker",
+         "activity_state": activity, "updated_at": timestamp}
+        for agent, activity, timestamp in [
+            ("unfinished", "active", 2), ("completed", "completed", 2),
+            ("newer-child", "active", 4),
+        ]
+    ]
+    document = {"schema_version": 2, "sessions": sessions, "agents": agents, "reservations": []}
+    with native_registry.held_registry_encoding(document, now=5) as encoded:
+        assert native_registry.current_encoding_pin_guard().session_ids() == frozenset(
+            {"interrupted", "resumed", "newer-registry", "future"}
+        )
+    recovered = json.loads(encoded)
+    expected_sessions = [{**sessions[0], "activity_state": "ended", "updated_at": 3.0}, *sessions[1:]]
+    expected_agents = [{**agents[0], "activity_state": "unconfirmed", "updated_at": 3.0}, *agents[1:]]
+    assert recovered["sessions"] == expected_sessions
+    assert recovered["agents"] == expected_agents
+    assert document["sessions"][0]["activity_state"] == "active"
+    with native_registry.held_registry_encoding(recovered, now=5) as retried:
+        assert retried == encoded
+
+
 def test_standalone_native_events_use_the_bound_registry_owner(
     tmp_path, monkeypatch, capsys, private_pin_host
 ):
@@ -382,6 +432,17 @@ class NativeBeeHookTest(unittest.TestCase):
                             "type": "command",
                             "command": NATIVE_BEE_EVENT_COMMAND,
                             "timeout": 120,
+                        }
+                    ],
+                }
+            ],
+            "SessionEnd": [
+                {
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": NATIVE_BEE_EVENT_COMMAND,
+                            "timeout": 3,
                         }
                     ],
                 }

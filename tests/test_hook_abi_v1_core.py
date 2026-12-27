@@ -241,6 +241,7 @@ def test_core_returns_held_attested_capabilities_and_original_event_bytes(
         assert result.generation == "one"
         assert result.stdin_bytes is payload
         assert result.hook_name == "native_bee_event"
+        assert not result.session_end_committed
         assert os.get_inheritable(result.hook_fd)
         assert os.get_inheritable(result.bundle_fd)
         assert os.read(result.hook_fd, 16)
@@ -263,6 +264,9 @@ def test_core_reactivates_only_pinned_sessionstart_resume(tmp_path: Path) -> Non
             payload=json.dumps(payload).encode(),
             now=now,
         )
+        assert result.session_end_committed is (event == "SessionEnd")
+        if event == "SessionEnd":
+            assert (result.hook_fd, result.bundle_fd) == (-1, -1)
         result.close()
 
     with pytest.raises(HookAbiV1Error, match="hook_abi_v1_invalid"):

@@ -487,8 +487,12 @@ class HookSessionPinReadGuardV1:
             _close_pin_fds(named, primary=primary)
 
     def session_ids(self) -> frozenset[str]:
+        return frozenset(self.session_bindings())
+
+    def session_bindings(self) -> dict[str, dict[str, object]]:
+        """Snapshot validated pin state with the same held Pin lock."""
         self.revalidate()
-        result = frozenset(self._store._read_all_locked(self._directory))
+        result = self._store._read_all_locked(self._directory)
         self.revalidate()
         return result
 
