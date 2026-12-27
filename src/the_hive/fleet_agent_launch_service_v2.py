@@ -455,6 +455,10 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
                 info.st_mode
             ) != 0o700:
                 raise LauncherError("agent launch Home unconfirmed")
+            if prepared.worker_view is not None:
+                from the_hive.fleet_worker_executor_endpoint import require_worker_executor_config
+
+                require_worker_executor_config(home, mcs_pair, uid, gid)
             directory = DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
         expected = AgentStartExpectation(
             release,

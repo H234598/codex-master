@@ -77,6 +77,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
 from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
+from the_hive.fleet_worker_executor_endpoint import WORKER_EXECUTOR_CONFIG, worker_executor_config
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
@@ -2581,6 +2582,14 @@ def _publish_worker_home(
         root._fail("root_worker_home_scope_unverified")
 
     def seal_worker(home_fd: int, boot: str, auth: _StagedV1CanaryAuth) -> None:
+        uid = gid = _STATE_DIRECTORY_BACKING_ID
+        filesystem = LocalFleetHomeV2Filesystem()
+        with filesystem.lease_written_file_at(
+            home_fd, WORKER_EXECUTOR_CONFIG, worker_executor_config(mcs_pair), 0o600, uid, gid,
+        ) as config:
+            label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}\0".encode("ascii")
+            os.setxattr(config, "security.selinux", label)
+            os.fsync(config)
         os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
 
     boot, original, auth = _publish_managed_home(

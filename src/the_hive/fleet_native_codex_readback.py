@@ -21,6 +21,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
     DirectoryIdentity,
     REVIEW_WORKSPACE_PATH,
+    WORKER_EXECUTOR_ENVIRONMENT_ID,
     WORKER_WORKSPACE_PATH,
     _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
     agent_start_home_path_for_mcs,
@@ -52,7 +53,6 @@ _MAX_FRAME_BYTES = 64 * 1024
 _MAX_THREAD_ID_CHARS = 128
 _MAX_NOTIFICATIONS = 32
 _MAX_CANARY_EVENTS = 512
-WORKER_EXECUTOR_ENVIRONMENT_ID = "hive-worker"
 
 
 class NativeCodexReadbackError(ValueError):

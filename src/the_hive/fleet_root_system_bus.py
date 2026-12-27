@@ -135,6 +135,7 @@ from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
 from the_hive.fleet_home_broker_selection_v2 import require_worker_project_start
 from the_hive.fleet_v1_admission_mount import lease_worker_project_mount
+from the_hive.fleet_worker_executor_endpoint import lease_worker_executor_listener
 from the_hive.native_original import NativeBindingError
 from the_hive.fleet_control_release_v2 import (
     WORKER_OPENAI_AGENT_OVERLAY,
@@ -4151,6 +4152,7 @@ class _RootManagedAgentSession(_NonTransferable):
     worker_project_identity: tuple[int, int] | None = None
     worker_permissions: WorkerPermissionReceipt | None = None
     worker_use: UseLease | None = None
+    worker_executor_listener: socket.socket | None = None
     finish_worker_project: Callable[[], WorkerUseCompletion] | None = None
     teamlead_identity: BrokerIdentity | None = None
     teamlead_scope: tuple[str, str] | None = None
@@ -6329,6 +6331,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                                 authorize=partial(self._authorize_native_request, stream, pidfd),
                                 review_workspace=stdio.review_assignment is not None,
                                 worker_workspace=worker_workspace,
+                                defer_worker_executor=worker_workspace is not None,
                                 teamlead_worker_orders=stdio.review_assignment is None and worker_workspace is None,
                             )
                             self._check_started_stdio(stream, pidfd)
@@ -8939,6 +8942,9 @@ def _start_managed_v1_pool_attempt(
                 try:
                     if worker_project is not None:
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
+                        session.worker_executor_listener = lifetime.enter_context(
+                            lease_worker_executor_listener(runtime_fd, staged.mcs_pair, broker_group),
+                        )
                         session.worker_use = proof.bind_project_runtime(
                             prepared_worker_use, session, binding=prepared, deadline_ns=deadline_ns,
                         )

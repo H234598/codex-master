@@ -3512,6 +3512,18 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     session = system_bus._RootManagedAgentSession(
         object(), object(), object(), 31, ExitStack(),
     )
+    executor_listener = object()
+
+    @contextmanager
+    def lease_executor_listener(runtime_fd, mcs_pair, group):
+        assert (runtime_fd, mcs_pair, group) == (runtime_fds[0], MCS, 36)
+        events.append("executor socket open")
+        try:
+            yield executor_listener
+        finally:
+            events.append("executor socket closed")
+
+    monkeypatch.setattr(system_bus, "lease_worker_executor_listener", lease_executor_listener)
     buses = iter(("observe", "jobs", "relay"))
 
     @contextmanager
@@ -3613,6 +3625,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     def bind_worker(self, use, running, *, binding, deadline_ns):
         assert self is proof and use is prepared_use and running is session
         assert binding is source._binding and deadline_ns == deadline
+        assert running.worker_executor_listener is executor_listener
         events.append("worktree bound")
         return bound_use
 
@@ -3645,7 +3658,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         assert session.observe_worker_family_end is None
     assert events == [
         "observe opened", "jobs opened", "relay opened", "relay open", "runner started",
-        *(["worktree bound"] if role == "worker" else []),
+        *(["executor socket open", "worktree bound"] if role == "worker" else []),
         "attempt released", "jobs closed", "observe closed",
     ]
     assert len(runtime_fds) == 1
@@ -3653,7 +3666,10 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     session.close()
     with pytest.raises(OSError):
         os.fstat(runtime_fds[0])
-    assert events[-2:] == ["relay stopped", "relay closed"]
+    ended = ["relay stopped", "relay closed"]
+    if role == "worker":
+        ended.insert(0, "executor socket closed")
+    assert events[-len(ended):] == ended
 
 
 @pytest.mark.parametrize(
@@ -6899,7 +6915,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         def verify_managed_thread(
             stream, credentials, selection, mcs_pair, *, agent_id, resume_thread_id,
             deadline_ns, cancelled, authorize, review_workspace, worker_workspace,
-            teamlead_worker_orders,
+            teamlead_worker_orders, defer_worker_executor,
         ):
             from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
@@ -6908,6 +6924,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert agent_id == principal.principal_id
             assert resume_thread_id is None
             assert not review_workspace and worker_workspace is None
+            assert not defer_worker_executor
             assert teamlead_worker_orders is True
             assert deadline_ns > monotonic_ns() and not cancelled.is_set()
             assert manager.reference_held and not stdio_path.exists()

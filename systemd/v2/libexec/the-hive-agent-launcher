@@ -7,12 +7,17 @@ import sys
 def main() -> int:
     worker_order = len(sys.argv) == 6 and sys.argv[1] == "worker-order"
     worker_order_mcp = sys.argv[1:] == ["worker-order-mcp"]
-    if not worker_order and len(sys.argv) != 2:
+    worker_executor = len(sys.argv) == 3 and sys.argv[1] == "worker-executor-stdio"
+    if not (worker_order or worker_executor) and len(sys.argv) != 2:
         return 64
     try:
         bootstrap = runpy.run_path("/usr/libexec/the_hive_bootstrap.py")
         generation = bootstrap["verify_active_generation"]()
         sys.path.insert(0, generation.import_root)
+        if worker_executor:
+            from the_hive.fleet_worker_executor_endpoint import serve_worker_executor_stdio
+
+            return serve_worker_executor_stdio(sys.argv[2])
         if worker_order_mcp:
             from the_hive.fleet_worker_order_ingress import serve_worker_order_stdio
 

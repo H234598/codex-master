@@ -1111,6 +1111,10 @@ def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, mo
     assert metadata.st_mode & 0o777 == 0o600
     assert (metadata.st_uid, metadata.st_gid) == (test_uid, test_gid)
     assert get_xattr(instructions, "user.hive_context") == label
+    configuration = destination / boot.WORKER_EXECUTOR_CONFIG
+    assert configuration.read_bytes() == boot.worker_executor_config(mcs_pair)
+    assert configuration.stat().st_mode & 0o777 == 0o600
+    assert get_xattr(configuration, "user.hive_context") == label
 
 
 @pytest.mark.parametrize("renewed", (False, True))

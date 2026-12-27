@@ -3,17 +3,73 @@ import json
 import os
 from pathlib import Path
 import socket
+import stat
 import subprocess
 import sys
+import tomllib
 
 import pytest
 
 from the_hive import fleet_worker_executor
+from the_hive import fleet_worker_executor_endpoint as endpoint
 from the_hive.fleet_native_codex_readback import (
     NativeCodexReadbackError, NativeWorkerWorkspace, receive_credentialed_bytes,
 )
 from the_hive.fleet_worker_executor_bridge import _executor_request, relay_worker_executor
 from the_hive.native_original import NativeBindingError
+
+
+def test_worker_executor_accepts_only_the_staged_environment_file(tmp_path, monkeypatch):
+    pair = "c1,c9"
+    expected = endpoint.worker_executor_config(pair)
+    parsed = tomllib.loads(expected.decode())
+    assert parsed == {
+        "default": "hive-worker",
+        "include_local": False,
+        "environments": [{
+            "id": "hive-worker",
+            "program": "/usr/libexec/the-hive-agent-launcher",
+            "args": ["worker-executor-stdio", pair],
+            "cwd": "/",
+        }],
+    }
+    config = tmp_path / endpoint.WORKER_EXECUTOR_CONFIG
+    config.write_bytes(expected)
+    config.chmod(0o600)
+    monkeypatch.setattr(endpoint.os, "getxattr", lambda *_: b"system_u:object_r:the_hive_agent_home_t:s0:c1,c9\0")
+    home = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        endpoint.require_worker_executor_config(home, pair, os.geteuid(), os.getegid())
+        config.write_bytes(expected.replace(b"false", b" true"))
+        with pytest.raises(NativeBindingError, match="native_worker_executor_config_unverified"):
+            endpoint.require_worker_executor_config(home, pair, os.geteuid(), os.getegid())
+    finally:
+        os.close(home)
+
+
+def test_worker_executor_socket_has_a_protected_directory_and_exclusive_lifetime(tmp_path, monkeypatch):
+    monkeypatch.setattr(endpoint, "_RUNTIME", tmp_path)
+    tmp_path.chmod(0o750)
+    runtime = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    pair = "c1,c9"
+    path = endpoint.worker_executor_socket(pair)
+    try:
+        with endpoint.lease_worker_executor_listener(runtime, pair, os.getegid()) as listener:
+            assert path.parent.stat().st_mode == (stat.S_IFDIR | 0o750)
+            assert path.stat().st_mode == (stat.S_IFSOCK | 0o660)
+            with pytest.raises(FileExistsError), endpoint.lease_worker_executor_listener(runtime, pair, os.getegid()):
+                pytest.fail("the active Worker socket was replaced")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                peer.connect(f"/proc/self/fd/{runtime}/{path.parent.name}/{path.name}")
+                with listener.accept()[0] as channel:
+                    assert channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+                    peer.sendall(b"fixture")
+                    assert receive_credentialed_bytes(
+                        channel, (os.getpid(), os.getuid(), os.getgid()), 16,
+                    ) == b"fixture"
+        assert not path.parent.exists()
+    finally:
+        os.close(runtime)
 
 
 def test_executor_scratch_is_a_private_child_of_the_held_producer(tmp_path):
