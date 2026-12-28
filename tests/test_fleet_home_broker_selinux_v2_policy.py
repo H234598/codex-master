@@ -114,12 +114,18 @@ def test_v2_worker_order_mcp_uses_the_verified_launcher(monkeypatch, capsys) -> 
     path = POLICY.parents[1] / "libexec" / "the-hive-agent-launcher"
     launch = runpy.run_path(str(path))["main"]
     submitted = []
+    answers_read = []
     order = {"request_id": "1" * 32, "repo_id": "codex-master", "work_package_id": "work-one", "expected_version": 1}
 
     def submit(request, *, deadline_ns):
         assert deadline_ns > ingress.monotonic_ns()
         submitted.append(json.loads(request.encode()))
         return "started"
+
+    def read_answer(request, *, deadline_ns):
+        assert deadline_ns > ingress.monotonic_ns()
+        answers_read.append(json.loads(request.encode()))
+        return "Worker answer"
 
     requests = [
         {"id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}},
@@ -128,22 +134,29 @@ def test_v2_worker_order_mcp_uses_the_verified_launcher(monkeypatch, capsys) -> 
         {"id": 4, "method": "tools/call", "params": {"name": "submit_worker_order", "arguments": order | {"expected_version": True}}},
         {"id": 5, "method": "resources/list"},
         {"id": 6, "method": "prompts/list"},
+        {"id": 7, "method": "tools/call", "params": {"name": "read_worker_answer", "arguments": order}},
     ]
     frames = b"".join(json.dumps({"jsonrpc": "2.0", **request}).encode() + b"\n" for request in requests)
     monkeypatch.setattr(sys, "path", list(sys.path))
     monkeypatch.setattr(runpy, "run_path", lambda name: {"verify_active_generation": lambda: SimpleNamespace(import_root=str(POLICY))})
     monkeypatch.setattr(ingress, "submit_worker_order", submit)
+    monkeypatch.setattr(ingress, "read_worker_answer", read_answer)
     monkeypatch.setattr(sys, "argv", [str(path), "worker-order-mcp"])
     monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(frames)))
     assert launch() == 0
-    initialized, listed, accepted, rejected, resources, prompts = map(json.loads, capsys.readouterr().out.splitlines())
+    initialized, listed, accepted, rejected, resources, prompts, answer = map(
+        json.loads, capsys.readouterr().out.splitlines(),
+    )
     assert initialized["result"]["serverInfo"]["name"] == ingress.WORKER_ORDER_MCP_NAME
-    assert [tool["name"] for tool in listed["result"]["tools"]] == ["submit_worker_order"]
+    assert [tool["name"] for tool in listed["result"]["tools"]] == ["submit_worker_order", "read_worker_answer"]
     assert accepted["result"] == {"content": [{"type": "text", "text": "started"}], "isError": False}
     assert rejected["result"] == {"content": [{"type": "text", "text": "invalid_worker_order"}], "isError": True}
     assert resources["result"] == {"resources": []}
     assert prompts["result"] == {"prompts": []}
     assert submitted == [order]
+    assert answer["result"]["structuredContent"] == {"status": "completed", "answer": "Worker answer"}
+    assert answer["result"]["isError"] is False
+    assert answers_read == [order]
 
 
 @pytest.mark.parametrize(
