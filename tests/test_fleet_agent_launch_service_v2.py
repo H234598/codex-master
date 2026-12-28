@@ -15,7 +15,7 @@ import pytest
 from the_hive import fleet_agent_launch_service_v2 as launcher
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
 from the_hive.fleet_home_broker_protocol import (
-    AgentStartExecutablePin, DirectoryIdentity, ManagedTeamleadSlot,
+    AgentStartExecutablePin, AgentStartGeminiSelection, DirectoryIdentity, ManagedTeamleadSlot,
 )
 
 from test_fleet_control_release_v2 import SPEC
@@ -124,6 +124,34 @@ def test_worker_workspace_requires_the_prepared_mount(prepared, tmp_path, monkey
             launcher._check_launcher_worker_view(prepared)
     else:
         launcher._check_launcher_worker_view(prepared)
+
+
+def test_gemini_launcher_preparation_has_a_separate_pinned_selection(prepared):
+    selected = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3-flash", "low",
+    )
+    worker = replace(
+        prepared,
+        staged_auth_sha256=None,
+        worker_view=DirectoryIdentity(8, 41, stat.S_IFDIR | 0o775),
+        worker_principal_id="dw-" + "7" * 32,
+        worker_write_roots=((f"{launcher.WORKER_WORKSPACE_PATH}/editable", 8, 42, "directory"),),
+        gemini_selection=selected,
+    )
+    raw = launcher.encode_agent_launcher_preparation(worker)
+    assert launcher.decode_agent_launcher_preparation(raw) == worker
+    fields = json.loads(raw)
+    assert fields["schema_version"] == 5
+    assert fields["gemini_selection"]["credential_binding_id"] == selected.credential_binding_id
+    assert fields["staged_auth_sha256"] is None
+    for changed in (
+        replace(worker, staged_auth_sha256="e" * 64),
+        replace(worker, worker_view=None),
+        replace(worker, worker_principal_id="v1"),
+        replace(prepared, gemini_selection=selected, staged_auth_sha256=None),
+    ):
+        with pytest.raises(launcher.LauncherError, match="agent launch preparation invalid"):
+            launcher.encode_agent_launcher_preparation(changed)
 
 
 def test_worker_credential_rejects_review_view_and_unbound_principal(prepared):

@@ -10,6 +10,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartGeminiSelection,
     AttestHomeRequest,
     BrokerReply,
     BrokerResultCode,
@@ -38,6 +39,7 @@ from the_hive.fleet_home_broker_protocol import (
     _validate_executable_pin,
     agent_unit_name_for_mcs,
     decode_chpb_message,
+    validate_agent_start_gemini_selection,
     validate_chpb_message,
     validate_principal_binding,
 )
@@ -81,6 +83,7 @@ class AgentStartExpectation:
     executable: AgentStartExecutablePin
     home_directory: DirectoryIdentity
     principal_id: str | None = None
+    gemini_selection: AgentStartGeminiSelection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -387,6 +390,10 @@ def _validate_agent_start_expectation(expected: object) -> None:
     _validate_directory(expected.home_directory)
     if expected.principal_id is not None:
         _string(expected.principal_id, _AGENT, MAX_CHPB_AGENT_ID_BYTES)
+    if expected.gemini_selection is not None:
+        validate_agent_start_gemini_selection(
+            expected.gemini_selection, principal_id=expected.principal_id,
+        )
 
 
 def _attest_agent_start_frame(
@@ -441,6 +448,7 @@ def _attest_agent_start_frame(
         or (expected.principal_id is not None and principal.agent_id != expected.principal_id)
         or envelope.executable != expected.executable
         or envelope.home_preparation.directory != expected.home_directory
+        or envelope.gemini_selection != expected.gemini_selection
     ):
         raise BrokerClientError("agent start envelope binding drifted")
 

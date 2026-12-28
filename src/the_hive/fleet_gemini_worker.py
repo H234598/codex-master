@@ -21,6 +21,21 @@ _MAX_REQUESTS = 8
 _MAX_CALLS_PER_RESPONSE = 8
 
 
+class _GeminiRelayConnection(HTTPSConnection):
+    def _tunnel(self) -> None:
+        # Python 3.11's default CONNECT is HTTP/1.0, which the relay rejects.
+        host = urlsplit(GEMINI_MODELS_URL).hostname
+        if self._tunnel_host != host or self._tunnel_port != 443 or self.sock is None:
+            raise HTTPException("Gemini relay tunnel target invalid")
+        authority = f"{host}:443"
+        request = f"CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        self.send(request.encode("ascii"))
+        with HTTPResponse(self.sock, method="CONNECT") as reply:
+            reply.begin()
+            if reply.status != 200:
+                raise HTTPException("Gemini relay tunnel refused")
+
+
 @contextmanager
 def open_gemini_worker_relay(
     request: Request, *, timeout: float, tls_context: ssl.SSLContext
@@ -45,7 +60,7 @@ def open_gemini_worker_relay(
         raise FleetRunnerError("gemini_worker_transport_unavailable")
     validate_gemini_probe_model(url.path[len(model_prefix) : -len(model_suffix)])
     proxy_host, proxy_port = OPENAI_CANARY_LISTEN_ADDRESS
-    connection = HTTPSConnection(
+    connection = _GeminiRelayConnection(
         proxy_host, proxy_port, timeout=timeout, context=tls_context
     )
     connection.set_tunnel(endpoint.hostname, 443)

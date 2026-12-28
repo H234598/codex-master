@@ -20,6 +20,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartGeminiSelection,
     AgentStartHomePreparation,
     AttestHomeRequest,
     B2aRecoveryPhase,
@@ -1355,6 +1356,35 @@ def test_agent_start_client_checks_principal_pinned_by_launcher(match):
         ):
             pytest.fail("different principal received Worker start")
     assert operations.closed == [61]
+
+
+def test_agent_start_client_requires_the_exact_local_gemini_selection():
+    envelope = agent_start_envelope()
+    worker = "dw-" + "7" * 32
+    selected = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3-flash", "low",
+    )
+    envelope = replace(
+        envelope, codex_selection=None, gemini_selection=selected,
+        principal=replace(envelope.principal, agent_id=worker),
+        expected=replace(envelope.expected, agent_id=worker),
+        identity=replace(envelope.identity, agent_id=worker),
+    )
+    expected = replace(agent_start_expectation(), principal_id=worker, gemini_selection=selected)
+    operations = FakeAgentStartOperations(agent_start_frame(envelope))
+    with client.receive_attested_agent_start(agent_start_claim(), expected, operations) as received:
+        assert received.envelope.gemini_selection == selected
+    assert operations.closed == [61]
+    for wrong in (None, replace(selected, account_id="another-project")):
+        operations = FakeAgentStartOperations(agent_start_frame(envelope))
+        with (
+            pytest.raises(client.BrokerClientError, match="agent start envelope binding drifted"),
+            client.receive_attested_agent_start(
+                agent_start_claim(), replace(expected, gemini_selection=wrong), operations
+            ),
+        ):
+            pytest.fail("the launcher accepted a different provider or account")
+        assert operations.closed == [61]
 
 
 def test_agent_start_client_accepts_server_preparation_and_fresh_generation():

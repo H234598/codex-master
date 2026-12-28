@@ -26,6 +26,7 @@ from .fleet_home_broker_client import AttestedHome
 from .fleet_home_broker_identity import BrokerIdentity
 from .fleet_home_broker_protocol import BindingExpectation, PrincipalBinding
 from .fleet_registry import (
+    GEMINI_MODEL_ID_RE,
     AgentDescriptor,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -61,7 +62,6 @@ MAX_GEMINI_PROBE_REQUEST_BYTES = 4096
 MAX_GEMINI_PROBE_RESPONSE_BYTES = 64 * 1024
 OLLAMA_MODELS_URL = "http://127.0.0.1:11434/api/tags"
 HUGGINGFACE_MODELS_URL = "https://router.huggingface.co/v1/models"
-_GEMINI_MODEL_ID_RE = re.compile(r"gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*\Z")
 _GEMINI_GENERATION_METHODS: Final[frozenset[str]] = frozenset(
     {
         "batchEmbedContents",
@@ -266,7 +266,7 @@ def validate_gemini_probe_model(model: object | None) -> str:
     try:
         valid = (
             1 <= len(candidate.encode("utf-8")) <= MAX_GEMINI_MODEL_ID_BYTES
-            and _GEMINI_MODEL_ID_RE.fullmatch(candidate) is not None
+            and GEMINI_MODEL_ID_RE.fullmatch(candidate) is not None
         )
     except UnicodeError:
         valid = False

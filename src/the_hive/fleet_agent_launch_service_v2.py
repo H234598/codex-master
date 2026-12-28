@@ -26,6 +26,7 @@ from the_hive.fleet_home_broker_client_seqpacket import (
 )
 from the_hive.fleet_home_broker_protocol import (
     AgentStartExecutablePin,
+    AgentStartGeminiSelection,
     DirectoryIdentity,
     ManagedTeamleadSlot,
     MAX_CHPB_DEVICE,
@@ -34,9 +35,12 @@ from the_hive.fleet_home_broker_protocol import (
     REVIEW_WORKSPACE_PATH,
     WORKER_WORKSPACE_PATH,
     _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
+    _gemini_selection_doc,
+    _gemini_selection_from,
     _validate_executable_pin,
     agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
+    validate_agent_start_gemini_selection,
 )
 from the_hive.fleet_openai_canary_relay_service import _open
 from the_hive.native_original import (
@@ -74,13 +78,14 @@ class AgentLauncherPreparationV2:
     executable: AgentStartExecutablePin
     executable_mode: int
     deadline_ns: int
-    staged_auth_sha256: str
+    staged_auth_sha256: str | None
     review_view: DirectoryIdentity | None = None
     review_manifest_sha256: str | None = None
     worker_view: DirectoryIdentity | None = None
     worker_principal_id: str | None = None
     worker_write_roots: tuple[tuple[str, int, int, str], ...] = ()
     teamlead_slot: ManagedTeamleadSlot | None = None
+    gemini_selection: AgentStartGeminiSelection | None = None
 
 
 def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> bytes:
@@ -90,7 +95,6 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
         (prepared.activation_id, _INVOCATION),
         (prepared.boot_id, _BOOT_ID),
         (prepared.release_sha256, _DIGEST),
-        (prepared.staged_auth_sha256, _DIGEST),
     ):
         if type(value) is not str or pattern.fullmatch(value) is None:
             raise LauncherError("agent launch preparation invalid")
@@ -110,6 +114,14 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
     try:
         agent_unit_name_for_mcs(prepared.mcs_pair)
         executable = _validate_executable_pin(prepared.executable)
+        if prepared.gemini_selection is not None:
+            validate_agent_start_gemini_selection(
+                prepared.gemini_selection, principal_id=prepared.worker_principal_id,
+            )
+            if prepared.staged_auth_sha256 is not None or prepared.worker_view is None:
+                raise ValueError
+        elif type(prepared.staged_auth_sha256) is not str or _DIGEST.fullmatch(prepared.staged_auth_sha256) is None:
+            raise ValueError
     except ValueError:
         raise LauncherError("agent launch preparation invalid") from None
     document = {
@@ -177,6 +189,11 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
             worker_view=[identity.dev, identity.ino, identity.mode],
             worker_write_roots=prepared.worker_write_roots,
         )
+        if prepared.gemini_selection is not None:
+            document.update(
+                schema_version=5, profile="Gemini",
+                gemini_selection=_gemini_selection_doc(prepared.gemini_selection),
+            )
     if prepared.teamlead_slot is not None:
         slot = prepared.teamlead_slot
         if (
@@ -227,6 +244,10 @@ def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
             teamlead_slot=(
                 ManagedTeamleadSlot(fields["agent"], fields["profile"], fields["mcs_pair"])
                 if fields["schema_version"] == 4 else None
+            ),
+            gemini_selection=(
+                _gemini_selection_from(fields["gemini_selection"])
+                if fields["schema_version"] == 5 else None
             ),
         )
         if raw == encode_agent_launcher_preparation(prepared):
@@ -473,6 +494,7 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
                 prepared.teamlead_slot.principal_id
                 if prepared.teamlead_slot is not None else prepared.worker_principal_id
             ),
+            gemini_selection=prepared.gemini_selection,
         )
         responder = AgentStartResponderIdentity(
             prepared.broker_pid,
