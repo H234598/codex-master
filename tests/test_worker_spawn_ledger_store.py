@@ -1017,7 +1017,7 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
     gemini = executor == "gemini"
     executor_pin = root.AgentStartExecutablePin("/usr/libexec/the-hive-native-codex", "b" * 64)
     home = SimpleNamespace(
-        identity=identity, release="released", executable="pinned program",
+        identity=identity, release="released", executable=executor_pin if gemini else "pinned program",
         auth=boot._StagedGeminiWorkerHome(
             ref.principal_id, root.DirectoryIdentity(2, 3, 0o40700), mcs,
             boot.AgentStartGeminiSelection("gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low"),
@@ -1038,6 +1038,19 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
         checked.append((pin, mode))
 
     monkeypatch.setattr(fleet_agent_launcher, "_check_v2_program", check_program)
+    if gemini:
+        stat_file = os.stat
+
+        def stat_fixture(path, *args, **kwargs):
+            if path == "usr/bin/python3" and kwargs.get("dir_fd") == 42:
+                return stat_file(binary)
+            return stat_file(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "stat", stat_fixture)
+        monkeypatch.setattr(
+            fleet_agent_launcher, "_check_v2_python_interpreter",
+            lambda running, installed: checked.append(("interpreter", os.path.samestat(running, installed))),
+        )
 
     @contextmanager
     def proc_pid(_root, _pid):
@@ -1119,7 +1132,8 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
         assert execute() == b"bound use"
         assert forwarded == [(expected, 31, 35, 37)]
         assert checked == (
-            ([("pinned program", 0o755)] if executor else []) + ([(executor_pin, 0o755)] if gemini else [])
+            [("interpreter", True), (executor_pin, 0o755)] if gemini else
+            [("pinned program", 0o755)] if executor else []
         )
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_runtime_unverified"):

@@ -561,6 +561,18 @@ def _check_v2_staged_auth_file(
         os.close(candidate)
 
 
+def _check_v2_python_interpreter(observed: os.stat_result, installed: os.stat_result) -> None:
+    """Verify the running interpreter of the release launcher against its system shebang."""
+    if (
+        (observed.st_dev, observed.st_ino) != (installed.st_dev, installed.st_ino)
+        or not stat.S_ISREG(installed.st_mode)
+        or (installed.st_uid, installed.st_gid) != (0, 0)
+        or stat.S_IMODE(installed.st_mode) not in (0o555, 0o755)
+        or installed.st_nlink < 1
+    ):
+        _fail("agent start interpreter identity drifted")
+
+
 def _check_v2_program(fd: int, executable: AgentStartExecutablePin, mode: int) -> None:
     before = os.fstat(fd)
     if (

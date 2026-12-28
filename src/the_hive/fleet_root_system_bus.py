@@ -24,6 +24,7 @@ import sys
 from threading import Event, Lock, Thread, current_thread, main_thread
 from time import monotonic_ns, sleep
 from typing import TYPE_CHECKING, Callable, Iterator, Literal, Protocol, TypeGuard
+from uuid import UUID
 
 import dbus
 import dbus.service
@@ -255,6 +256,7 @@ from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
     GEMINI_MODEL_ID_RE,
+    MAX_FLEET_SECRET_BYTES,
     Provider,
     SecretState,
     _RUNTIME_PRINCIPAL_ID_RE,
@@ -313,6 +315,7 @@ from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_RELEASE,
     WORKER_CAPACITY_RELEASED,
     WORKER_CAPACITY_REQUEST,
+    WORKER_GEMINI_CREDENTIAL_FRAME,
     WORKER_PLAN_PROJECT_FRAME,
     WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE,
     WORKER_RETURN_PROJECT_FRAME,
@@ -4208,6 +4211,80 @@ class _RootNativeCanaryProof:
 @dataclass(frozen=True, slots=True)
 class _RootManagedGeminiWorker:
     selection: AgentStartGeminiSelection
+
+
+def _collect_managed_gemini_worker(
+    session: _RootManagedAgentSession,
+    worker: FleetDynamicWorkerPrincipalV2,
+    order: TeamleadWorkerOrder,
+    objective: str,
+    *,
+    registry: RootFleetV2RegistryStore,
+    release: ControlReleaseSpecV2,
+    deadline_ns: int,
+    authorize: Callable[[], AbstractContextManager[None]],
+    cancelled: Event,
+) -> None:
+    from the_hive.fleet_gemini_worker_evidence import GeminiWorkerCredentialOrder, root_gemini_quota_service
+    from the_hive.fleet_gemini_worker_stream import GeminiWorkerStreamClient
+    from the_hive.fleet_service import FleetSecretError, GeminiRequestReservation
+
+    use = session.worker_use
+    if not isinstance(session.thread, _RootManagedGeminiWorker) or type(use) is not UseLease:
+        raise NativeCodexReadbackError("native_gemini_worker_scope_unconfirmed")
+    selection = session.thread.selection
+    post = session.process
+
+    def deny_direct_key_read(_account: str) -> bytes:
+        raise FleetSecretError("gemini_credential_unverified")
+
+    def read_reserved_credential(reservation: GeminiRequestReservation) -> str:
+        credential_order = GeminiWorkerCredentialOrder(
+            release, worker.principal_id, worker.ticket_id, selection,
+            reservation.reservation_id, reservation.expires_at_utc,
+        )
+        with authorize():
+            with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+                send_worker_owner_request(
+                    connection, owner_pidfd, WORKER_GEMINI_CREDENTIAL_FRAME, credential_order.encode(),
+                    deadline_ns=deadline_ns,
+                )
+                raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        if not 1 <= len(raw) <= MAX_FLEET_SECRET_BYTES or not all(32 < byte < 127 for byte in raw):
+            raise FleetSecretError("gemini_credential_unverified")
+        with authorize():
+            return raw.decode("ascii")
+
+    def wait_for_capacity(seconds: int) -> None:
+        if monotonic_ns() + seconds * 1_000_000_000 >= deadline_ns or cancelled.wait(seconds):
+            raise NativeCodexReadbackError("native_gemini_worker_capacity_window_expired")
+        with authorize():
+            _pid1_now(deadline_ns)
+
+    try:
+        client = GeminiWorkerStreamClient(
+            session.stream, (post.main_process.pid, post.agent_uid, post.agent_gid), selection,
+            agent_pidfd=session.pidfd, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+        )
+        quota = root_gemini_quota_service(registry, selection, read_legacy_key=deny_direct_key_read)
+        with authorize():
+            _pid1_now(deadline_ns)
+        answer = quota.run_gemini_pool_turn(
+            objective, account_id=selection.account_id, model=selection.model,
+            credential_binding_id=selection.credential_binding_id, files=client,
+            wait_for_capacity=wait_for_capacity, timeout_seconds=120,
+            read_reserved_credential=read_reserved_credential,
+        )
+        invocation = UUID(post.invocation_id)
+        with authorize():
+            registry.retain_worker_answer(
+                worker, use, WorkerTerminalAnswer(str(invocation), f"gemini-{invocation.hex}", answer), order=order,
+            )
+        client.finish()
+    except NativeCodexReadbackError:
+        raise
+    except (ValueError, RootSystemBusError, OSError):
+        raise NativeCodexReadbackError("native_gemini_worker_turn_unconfirmed") from None
 
 
 @dataclass(slots=True, repr=False, eq=False)
@@ -10499,7 +10576,11 @@ def _serve_installed_regular_v1(
                     binding = PendingStartBinding(
                         release, selection.registry_generation, worker.principal_id, projection.home_projection,
                         auth.home, sha256(attempt.home_receipt.encode()).hexdigest(), 65534, 65534, executable,
-                        AgentStartCodexSelection(worker.model, worker.reasoning),
+                        codex_selection=(
+                            AgentStartCodexSelection(worker.model, worker.reasoning)
+                            if selection.gemini_selection is None else None
+                        ),
+                        gemini_selection=selection.gemini_selection,
                     )
                     with (
                         _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd,
@@ -10515,7 +10596,8 @@ def _serve_installed_regular_v1(
                         )
                         session = _start_managed_v1_pool_attempt(
                             service, source, proof, origin_pidfd, expires, require_gateway_owner, activity,
-                            listener=listener, staged=auth, relay_assets=relay_assets,
+                            listener=listener, staged=auth if selection.gemini_selection is None else None,
+                            relay_assets=relay_assets,
                             runtime_directory=runtime, broker_group=broker_group,
                             native_executable_mode=inputs["executable_mode"], worker_project=workspace,
                             worker_permissions=selection.permissions, prepared_worker_use=lease,
@@ -10530,6 +10612,13 @@ def _serve_installed_regular_v1(
                         proof.require_current(running=True)
                         _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
                         yield
+
+                    if isinstance(session.thread, _RootManagedGeminiWorker):
+                        session.collect_worker = partial(
+                            _collect_managed_gemini_worker, session, worker, request.order, approval.package.objective,
+                            registry=registry, release=release, deadline_ns=expires, authorize=authorize_task,
+                        )
+                        return session
 
                     credentials = (
                         session.process.main_process.pid, session.process.agent_uid, session.process.agent_gid,

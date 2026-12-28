@@ -412,7 +412,7 @@ def test_root_quota_initializes_from_legacy_without_resetting_current_usage(work
 
 
 @pytest.mark.parametrize("condition", ("ready", "unknown_proven", "no_baseline", "quota_used", "stale", "rotated", "bad_quota"))
-def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker_authority, condition):
+def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker_authority, condition, monkeypatch):
     from the_hive import fleet_gemini_worker_evidence as evidence
     from the_hive.fleet_home_broker_protocol import AgentStartGeminiSelection
     from the_hive.fleet_service import FleetRateLimitError, FleetSecretError
@@ -491,10 +491,56 @@ def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker
             quota.read_gemini_pool_secret(replace(reservation, reservation_id="0" * 32))
         assert key_reads == []
         assert quota.read_gemini_pool_secret(reservation) == key.decode("ascii")
+        if condition == "ready":
+            from the_hive.fleet_registry import FleetDynamicWorkerPrincipalV2
+            from the_hive.fleet_worker_credential_enrollment import gemini_worker_account_digest
+            from the_hive.worker_spawn_ledger import SpawnPhase
+
+            worker = FleetDynamicWorkerPrincipalV2(
+                principal_id="dw-" + "7" * 32, ticket_id="ticket-gemini", ticket_ledger_revision=1,
+                ticket_fence_epoch=1, ticket_resolution_generation=1, ticket_policy_digest="policy",
+                ticket_policy_generation=1, capability_binding_digest="capability",
+                resolution_decision_digest="resolution", resolver_offer_generation="offer",
+                lease_binding_reference=None, class_id="arbeitsbiene", lifecycle="ephemeral",
+                model=model, reasoning="low", enabled=True, resolution_evidence=None,
+                reservation_lease_binding_reference=None, reservation_account_binding_digest=None,
+                reservation_profile_binding_digest=None,
+            )
+            credential_order = evidence.GeminiWorkerCredentialOrder(
+                SPEC, worker.principal_id, worker.ticket_id, selection,
+                reservation.reservation_id, reservation.expires_at_utc,
+            )
+            assert evidence.GeminiWorkerCredentialOrder.decode(credential_order.encode()) == credential_order
+            ticket = SimpleNamespace(
+                ticket_id=worker.ticket_id, phase=SpawnPhase.START_GRANTED,
+                account_binding_digest=gemini_worker_account_digest(selection),
+            )
+            state = SimpleNamespace(tickets=(ticket,), registry_intents=(ticket,))
+            with monkeypatch.context() as native:
+                native.setattr(authority, "read_legacy_gemini_credential", read_key, raising=False)
+                native.setattr(owner, "_decode_pool_snapshot", lambda _raw: replace(
+                    snapshot, runtime_principals=(worker,),
+                ))
+                native.setattr(owner, "_decode_worker_ledger", lambda _raw: state)
+                native.setattr(owner, "_require_worker_registry_intent", lambda *args: (ticket, ticket))
+                native.setattr(owner, "_LEDGER_PATH", evidence._RATE)
+
+                def read_native(order):
+                    return owner.read_running_gemini_credential_once(
+                        order.encode(), require_broker=lambda: None, deadline_ns=monotonic_ns() + 5_000_000_000,
+                    )
+
+                with pytest.raises(owner.root.RootSystemBusError, match="root_worker_gemini_credential_unverified"):
+                    read_native(credential_order)
+                ticket.phase = SpawnPhase.RUNNING
+                with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
+                    read_native(replace(credential_order, reservation_id="0" * 32))
+                assert key_reads == [account.account_id]
+                assert read_native(credential_order) == key
         current_key = b"unexpected-key"
         with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
             quota.read_gemini_pool_secret(reservation)
-        assert key_reads == [account.account_id, account.account_id]
+        assert key_reads == [account.account_id] * (3 if condition == "ready" else 2)
         quota.record_gemini_usage(
             account.account_id, model=model, input_tokens=7, output_tokens=3, include_status=False,
         )

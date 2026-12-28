@@ -1583,30 +1583,39 @@ def bind_worker_project_once(
                 assert bind is not None
                 result = bind(observed, worker_fd, group_fd, workspace_fd)
             else:
-                from the_hive.fleet_agent_launcher import _check_v2_program
+                from the_hive.fleet_agent_launcher import _check_v2_program, _check_v2_python_interpreter
+
+                gemini = type(order.auth) is _StagedGeminiWorkerHome
+                flags = os.O_PATH if gemini else os.O_RDONLY
 
                 with (
-                    process._lease(partial(os.open, "exe", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)) as program,
+                    process._lease(partial(os.open, "exe", flags | os.O_CLOEXEC, dir_fd=proc_fd)) as program,
                     ExitStack() as executor_lease,
                 ):
                     executable = os.fstat(program)
                     mode = stat.S_IMODE(executable.st_mode)
                     if mode not in (0o555, 0o755):
                         root._fail("root_worker_runtime_unverified")
-                    _check_v2_program(program, order.executable, mode)
                     executor_program = program
-                    if type(order.auth) is _StagedGeminiWorkerHome:
+                    if gemini:
                         scope = authority.regular_scope
                         if type(scope) is not RegularV1Preparation:
                             root._fail("root_worker_executor_scope_unverified")
+                        _check_v2_python_interpreter(
+                            executable, os.stat("usr/bin/python3", dir_fd=authority.pid1_root),
+                        )
                         executor_pin = root._validate_executable_pin(root.AgentStartExecutablePin(
                             scope.inputs["executable_path"], scope.inputs["identity"]["executable_fingerprint"],
                         ))
+                        if executor_pin != order.executable:
+                            root._fail("root_worker_executor_scope_unverified")
                         executor_program = executor_lease.enter_context(process._lease(
                             root._openat2, authority.pid1_root, executor_pin.path.removeprefix("/"),
                             os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
                         ))
                         _check_v2_program(executor_program, executor_pin, scope.inputs["executable_mode"])
+                    else:
+                        _check_v2_program(program, order.executable, mode)
                     result = bind_executor(
                         observed, worker_fd, group_fd, workspace_fd, WorkerExecutorBinding(
                             permissions, mcs_pair, executor_program, authority.runtime_fd,
@@ -2487,6 +2496,57 @@ def enroll_installed_gemini_worker_credentials(
             prepare_staged=_label_worker_credential_enrollment,
             generate=generate, require_current=partial(root._pid1_now, deadline_ns),
         )
+
+
+def read_running_gemini_credential_once(
+    raw: bytes, *, require_broker: Callable[[], None], deadline_ns: int,
+) -> bytes:
+    """Provide one current key to the authenticated broker for its active request."""
+    from the_hive.fleet_gemini_worker_evidence import GeminiWorkerCredentialOrder, root_gemini_quota_service
+    from the_hive.fleet_worker_credential_enrollment import gemini_worker_account_digest
+
+    order = GeminiWorkerCredentialOrder.decode(raw)
+    with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
+        registry = authority.registry
+        read_key = authority.read_legacy_gemini_credential
+        if read_key is None:
+            root._fail("root_worker_gemini_credential_unverified")
+
+        def require_running_worker() -> None:
+            root._pid1_now(deadline_ns)
+            require_broker()
+            snapshot = _decode_pool_snapshot(registry._read_bytes())
+            worker = next((
+                row for row in snapshot.runtime_principals
+                if type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == order.principal_id
+            ), None)
+            if (
+                worker is None or worker.enabled is not True or worker.ticket_id != order.ticket_id
+                or (worker.model, worker.reasoning) != (order.selection.model, order.selection.reasoning)
+            ):
+                root._fail("root_worker_gemini_credential_unverified")
+            state = _decode_worker_ledger(registry._state._read_private_bytes_locked(
+                _LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES,
+            ))
+            ticket, _ = _require_worker_registry_intent(
+                worker,
+                next((row for row in state.tickets if row.ticket_id == worker.ticket_id), None),
+                next((row for row in state.registry_intents if row.ticket_id == worker.ticket_id), None),
+            )
+            if (
+                ticket.phase is not SpawnPhase.RUNNING
+                or ticket.account_binding_digest != gemini_worker_account_digest(order.selection)
+            ):
+                root._fail("root_worker_gemini_credential_unverified")
+
+        quota = root_gemini_quota_service(
+            registry, order.selection, read_legacy_key=read_key,
+            prepare_staged=_label_worker_credential_enrollment, require_credential_scope=require_running_worker,
+        )
+        key = quota.read_gemini_pool_secret(order.reservation)
+        require_broker()
+        root._pid1_now(deadline_ns)
+        return key.encode("ascii")
 
 
 def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:

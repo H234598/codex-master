@@ -4041,6 +4041,7 @@ class FleetService:
         tls_context: SSLContext | None = None,
         wait_for_capacity: Callable[[int], None],
         timeout_seconds: float,
+        read_reserved_credential: Callable[[GeminiRequestReservation], str] | None = None,
     ) -> str:
         """Drive a Gemini Worker using the owner's relay and scoped tool executor."""
 
@@ -4058,7 +4059,7 @@ class FleetService:
                 raise FleetSecretError("gemini_credential_unverified")
             generate_content = files.generate
         else:
-            if tls_context is None:
+            if tls_context is None or read_reserved_credential is not None:
                 raise FleetRunnerError("gemini_worker_transport_unavailable")
             opener = partial(open_gemini_worker_relay, tls_context=tls_context)
             generate_content = partial(generate_gemini_worker_content, model=model, opener=opener)
@@ -4079,22 +4080,32 @@ class FleetService:
                 wait_for_capacity(error.retry_after_seconds)
                 reservation = reserve()
             outcome = "provider_error"
+            settled = True
             try:
+                read_secret = read_reserved_credential or self.read_gemini_pool_secret
+                secret = read_secret(reservation)
+                settled = False
                 try:
                     response = generate_content(
                         payload,
-                        secret=self.read_gemini_pool_secret(reservation),
+                        secret=secret,
                         timeout_seconds=timeout_seconds,
                     )
                 except FleetRunnerError as error:
                     if error.code == "account_limited":
                         outcome = "rate_limited"
+                    self.record_gemini_usage(
+                        account_id, model=model, status="failed", include_status=False,
+                    )
+                    settled = True
                     raise
                 self.record_gemini_provider_response(account_id, model, response)
+                settled = True
                 outcome = "completed"
                 return response
             finally:
-                self.release_gemini_request(reservation, outcome=outcome)
+                if settled:
+                    self.release_gemini_request(reservation, outcome=outcome)
 
         return run_gemini_worker_turn(
             prompt,

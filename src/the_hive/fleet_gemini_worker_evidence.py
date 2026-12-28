@@ -6,13 +6,20 @@ from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path, PurePosixPath
+import re
 
 from .dynamic_teamlead_a3_registry import (
     RootFleetV2RegistryStore,
     _decode_pool_snapshot,
 )
+from .fleet_control_release_v2 import (
+    ControlReleaseSpecV2,
+    decode_control_release_v2,
+    encode_control_release_v2,
+)
 from .fleet_home_broker_protocol import (
     AgentStartGeminiSelection,
+    validate_agent_start_gemini_selection,
     validate_gemini_worker_parameters,
 )
 from .fleet_registry import FleetSnapshotV2, LimitState, Provider, fleet_document
@@ -46,6 +53,74 @@ _QUOTA_DOCUMENTS = (
 )
 _MAX_PROOF_BYTES = 64 * 1024
 _PROOF_SECONDS = 900
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class GeminiWorkerCredentialOrder:
+    release: ControlReleaseSpecV2
+    principal_id: str
+    ticket_id: str
+    selection: AgentStartGeminiSelection
+    reservation_id: str
+    expires_at_utc: str
+
+    @property
+    def reservation(self) -> GeminiRequestReservation:
+        return GeminiRequestReservation(
+            self.selection.account_id,
+            self.selection.model,
+            self.reservation_id,
+            self.expires_at_utc,
+            self.selection.credential_binding_id,
+        )
+
+    def encode(self) -> bytes:
+        return (
+            json.dumps(
+                {
+                    "release": encode_control_release_v2(self.release).decode("utf-8"),
+                    "principal_id": self.principal_id,
+                    "ticket_id": self.ticket_id,
+                    "selection": asdict(self.selection),
+                    "reservation_id": self.reservation_id,
+                    "expires_at_utc": self.expires_at_utc,
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            )
+            + "\n"
+        ).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "GeminiWorkerCredentialOrder":
+        try:
+            data = json.loads(raw)
+            manifest = data.pop("release").encode("utf-8")
+            data["selection"] = AgentStartGeminiSelection(**data["selection"])
+            order = cls(
+                decode_control_release_v2(
+                    manifest, json.loads(manifest)["payload_version"]
+                ),
+                **data,
+            )
+            validate_agent_start_gemini_selection(
+                order.selection, principal_id=order.principal_id
+            )
+            expires = datetime.fromisoformat(
+                order.expires_at_utc.replace("Z", "+00:00")
+            )
+            if (
+                type(order.ticket_id) is not str
+                or not 1 <= len(order.ticket_id) <= 512
+                or type(order.reservation_id) is not str
+                or re.fullmatch(r"[a-f0-9]{32}", order.reservation_id) is None
+                or expires.tzinfo is not UTC
+                or order.encode() != raw
+            ):
+                raise ValueError
+            return order
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError):
+            raise ValueError("worker_gemini_credential_order_invalid") from None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -326,8 +401,9 @@ def root_gemini_quota_service(
     selection: AgentStartGeminiSelection,
     *,
     read_legacy_key: Callable[[str], bytes],
-    prepare_staged: Callable[[int], None],
+    prepare_staged: Callable[[int], None] | None = None,
     qualification: bool = False,
+    require_credential_scope: Callable[[], None] | None = None,
 ) -> FleetService:
     """Reserve and charge the existing limiter under the native Registry lock."""
     validate_gemini_worker_parameters(selection)
@@ -424,6 +500,8 @@ def root_gemini_quota_service(
             selection.credential_binding_id,
         ):
             raise FleetSecretError("gemini_credential_unverified")
+        if require_credential_scope is not None:
+            require_credential_scope()
         try:
             key = read_legacy_key(selection.account_id)
             observed = require_gemini_worker_enrollment_locked(

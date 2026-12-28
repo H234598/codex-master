@@ -14,7 +14,7 @@ from the_hive.fleet_agent_launcher import (
     LauncherError,
     _AgentStartLocalPins,
     _check_v2_home,
-    _check_v2_program,
+    _check_v2_python_interpreter,
     _check_v2_staged_auth,
     _lease_v2_path,
     _prepare_agent_start_launch,
@@ -296,17 +296,13 @@ def launch_prepared_gemini(
             raise LauncherError("agent start Gemini preparation is invalid")
         with _lease_broker_claim(expected, responder, verify_responder, deadline_ns) as attested:
             _validate_v2_launch_inputs(expected, attested, pins)
-            reserved = {attested.fd}
-            with (
-                _lease_v2_path(
-                    agent_start_home_path_for_mcs(expected.mcs_pair), reserved, program=False
-                ) as home,
-                _lease_v2_path(expected.executable.path, reserved, program=True) as executable,
-            ):
+            with _lease_v2_path(
+                agent_start_home_path_for_mcs(expected.mcs_pair), {attested.fd}, program=False,
+            ) as home:
                 _check_v2_home(attested.fd, home, expected.home_directory, pins)
-                _check_v2_program(executable, expected.executable, pins.executable_mode)
-                if not os.path.samestat(os.fstat(executable), os.stat("/proc/self/exe")):
-                    raise LauncherError("agent start interpreter identity drifted")
+                # The verified release launcher stays in this interpreter.
+                # The separate executable pin is consumed by the project executor owner.
+                _check_v2_python_interpreter(os.stat("/proc/self/exe"), os.stat("/usr/bin/python3"))
 
         tls = ssl.create_default_context(
             cafile=f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"

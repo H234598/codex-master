@@ -331,6 +331,7 @@ def _managed_worker_project_owner(
         WORKER_CAPACITY_RELEASE,
         WORKER_CAPACITY_RELEASED,
         WORKER_CAPACITY_REQUEST,
+        WORKER_GEMINI_CREDENTIAL_FRAME,
         WORKER_HOME_CLEANUP_FRAME,
         WORKER_HOME_COMMIT_FRAME,
         WORKER_PLAN_PROJECT_FRAME,
@@ -356,6 +357,7 @@ def _managed_worker_project_owner(
             _WorkerProjectPlanOrder,
             bind_worker_project_once, cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
             prepare_teamlead_runner_once, prepare_worker_project_handoff_once, qualify_worker_credentials,
+            read_running_gemini_credential_once,
             return_worker_project_once,
         )
         from the_hive.fleet_root_system_bus import RootSystemBusError, _report_control2_failure
@@ -483,6 +485,12 @@ def _managed_worker_project_owner(
             require_broker = partial(_require_live, broker_pidfd)
             if operation == WORKER_CAPACITY_FRAME:
                 reply = serve_capacity(connection, order, broker_pidfd, credentials, deadline)
+            elif operation == WORKER_GEMINI_CREDENTIAL_FRAME:
+                reply = read_running_gemini_credential_once(
+                    order, require_broker=require_broker, deadline_ns=deadline,
+                )
+                send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
             elif operation == WORKER_AUTHORIZATION_FRAME:
                 with host_operator() as operator:
                     reply = read_operator_worker_assignment(order, deadline, **operator)
