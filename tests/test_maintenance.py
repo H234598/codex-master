@@ -3604,31 +3604,47 @@ def test_native_protection_preview_does_not_read_candidate_contents(
 
     source = tmp_path / "worktree"
     temporary = tmp_path / "producer"
+    common = tmp_path / "common"
+    admin = common / "worktrees" / "worktree"
     source.mkdir()
     temporary.mkdir()
+    admin.mkdir(parents=True)
+    git_file = source / ".git"
+    commondir_file = admin / "commondir"
+    git_file.write_text(f"gitdir: {admin}\n")
+    commondir_file.write_text("../..\n")
     info = source.stat()
     binding = WorktreeBinding(
         repository_id="repo:1:1",
         canonical_source_path=source,
-        git_common_directory=tmp_path / "common",
+        git_common_directory=common,
         device=info.st_dev,
         inode=info.st_ino,
         mount_id=1,
     )
     document = lifecycle_module._empty_document()
     document["native_references"].append({"reference_id": "native-opaque-pending", "created_at": 200})
-    document["worktrees"][lifecycle_module._binding_key(binding)] = lifecycle_module._empty_tree(binding)
+    tree = lifecycle_module._empty_tree(binding, {"attestation_id": "fixture"})
+    tree["use_history"].append({"event": "process_exit_observed", "observed_at": 100})
+    tree["temporary_producers"].append({"path": str(temporary), "ended_at": 100})
+    document["worktrees"][lifecycle_module._binding_key(binding)] = tree
     lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path, read_only=True))
     monkeypatch.setattr(lifecycle, "_owner_entry", lambda *, read_only: nullcontext())
     monkeypatch.setattr(lifecycle, "_read_locked", lambda: document)
-    monkeypatch.setattr(lifecycle, "source_maintenance_status", lambda _source: (
-        binding, WorktreeUseStatus(100, False, False),
-        iter(({"path": str(temporary), "ended_at": 100},)),
-    ))
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("The protected preview attempted to inspect candidate contents")
 
+    def reject_git_metadata(method):
+        def guarded(path, *args, **kwargs):
+            if Path(path) in (git_file, commondir_file):
+                pytest.fail(f"The protected preview accessed {path.name}")
+            return method(path, *args, **kwargs)
+        return guarded
+
+    monkeypatch.setattr(Path, "lstat", reject_git_metadata(Path.lstat))
+    monkeypatch.setattr(Path, "open", reject_git_metadata(Path.open))
+    monkeypatch.setattr(lifecycle_module, "_git_common_directory", forbidden)
     monkeypatch.setattr(maintenance, "_git_layout", forbidden)
     monkeypatch.setattr(maintenance, "_tree_manifest", forbidden)
     monkeypatch.setattr(maintenance, "_allocated_bytes", forbidden)

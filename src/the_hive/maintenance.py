@@ -2317,9 +2317,14 @@ def scan_candidates(
             if source_origins is not None and canonical != source:
                 # The preview enumerated a real directory at the exact source path.
                 raise WorktreeLifecycleError("worktree_binding_changed")
+            if source_origins is not None and native_protected and not reasons:
+                recorded = source_origins.protected_sources.get((canonical, info.st_dev, info.st_ino))
+                if recorded is not None:
+                    binding, use, rows = recorded
+                    temporary_producers = iter(rows)
             # A registration after snapshot capture can leave a protected miss
-            # in this preview. Any potentially bound source uses the fresh path.
-            if not (
+            # in this preview. A potentially eligible source uses the fresh path.
+            elif not native_protected and not (
                 source_origins is not None
                 and not reasons
                 and source_origins.excludes(canonical, info)
