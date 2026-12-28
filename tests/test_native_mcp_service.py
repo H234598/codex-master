@@ -287,6 +287,61 @@ class NativeMcpServiceTests(unittest.TestCase):
                 "allowed": allowed, "reason_code": reason, "raw_output": "not_returned",
             }), expected)
 
+    def test_worker_capacity_refreshes_once_before_holding_the_admission_lock(self):
+        import socket
+        from contextlib import contextmanager
+        from pathlib import Path
+        from time import monotonic_ns
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import dynamic_teamlead_model_evidence as evidence
+        from the_hive import native_worker_project_owner as owner
+        from the_hive.hive import hourly_probe
+
+        for initial, final, refresh_expected in (
+            ("probe_ready", "probe_ready", False),
+            ("probe_red", "probe_model_evidence_required", True),
+            ("probe_stale", "probe_red", True),
+        ):
+            with self.subTest(initial=initial, final=final):
+                trace = []
+
+                @contextmanager
+                def guard(*, worker_capacity):
+                    self.assertTrue(worker_capacity)
+                    trace.append("lock")
+                    yield {
+                        "allowed": final == "probe_ready",
+                        "reason_code": final,
+                        "raw_output": "not_returned",
+                    }
+
+                deadline = monotonic_ns() + 60 * 10**9
+                peer, child = socket.socketpair()
+                with peer, child:
+                    peer.shutdown(socket.SHUT_WR)
+                    descriptor = child.detach()
+                    with (
+                        patch.object(owner.os, "geteuid", return_value=1000),
+                        patch.object(owner.sys, "flags", SimpleNamespace(isolated=1)),
+                        patch.object(owner.sys, "argv", ["worker-capacity-test", str(descriptor), str(deadline)]),
+                        patch.object(hourly_probe, "read_probe_gate", return_value={"reason_code": initial}) as read_gate,
+                        patch.object(hourly_probe, "probe_capacity_guard", side_effect=guard),
+                        patch.object(evidence, "refresh_hourly_probe", side_effect=lambda *_: trace.append("refresh")) as refresh,
+                    ):
+                        self.assertEqual(owner.serve_capacity_child(), 0)
+                    self.assertEqual(peer.recv(100), (
+                        owner.WORKER_CAPACITY_UNAVAILABLE if final == "probe_red" else owner.WORKER_CAPACITY_READY
+                    ))
+                read_gate.assert_called_once_with(worker_capacity=True)
+                if refresh_expected:
+                    refresh.assert_called_once_with(Path.home(), deadline)
+                    self.assertEqual(trace, ["refresh", "lock"])
+                else:
+                    refresh.assert_not_called()
+                    self.assertEqual(trace, ["lock"])
+
     def test_worker_capacity_guard_stays_held_until_the_broker_acknowledges(self):
         bindings = {"GPT1": "hmac-sha256:" + "e" * 64, "Worker_Profile": "hmac-sha256:" + "f" * 64}
         for result in (None, bindings, {}):
