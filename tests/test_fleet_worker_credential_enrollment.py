@@ -202,6 +202,9 @@ def test_gemini_enrollment_anchors_existing_account_without_rewriting_pool(worke
         return key[0]
 
     authority.read_legacy_gemini_credential = read_key
+    authority.read_legacy_gemini_quota = lambda: {
+        "limits.json": None, "rate-limits.json": None, "usage.json": None,
+    }
 
     def enroll(request):
         owner.enroll_installed_gemini_worker_credentials(
@@ -249,10 +252,80 @@ def test_gemini_enrollment_anchors_existing_account_without_rewriting_pool(worke
     assert checks == []
 
 
+@pytest.mark.parametrize("condition", ("fresh", "resume", "conflict", "corrupt"))
+def test_root_quota_initializes_from_legacy_without_resetting_current_usage(worker_authority, condition):
+    from the_hive import fleet_gemini_worker_evidence as evidence
+
+    authority, path, _, _ = worker_authority
+    registry = authority.registry
+    account = FleetAccountV2(
+        "the-hive-1", "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+    )
+    with registry._lease_current_snapshot() as snapshot:
+        snapshot = replace(snapshot, accounts=(*snapshot.accounts, account))
+    expected_pool = _canonical_bytes(snapshot)
+    path.write_bytes(expected_pool)
+    now = datetime.now(UTC)
+    lease_deadline = (now + timedelta(minutes=3)).isoformat()
+    rate = {
+        "next_allowed_at_utc": now.isoformat(),
+        "cooldown_until_utc": lease_deadline,
+        "in_flight": {"reservation_id": "a" * 32, "expires_at_utc": lease_deadline},
+        "consecutive_429": 2,
+    }
+    usage = {"at_utc": now.isoformat(), "model": "gemini-3.1-flash-lite", "input_tokens": 15, "status": "completed"}
+    legacy = {
+        "limits.json": None,
+        "rate-limits.json": json.dumps({
+            "schema_version": 1, "accounts": {account.account_id: rate},
+        }).encode(),
+        "usage.json": json.dumps({
+            "schema_version": 1, "accounts": {account.account_id: [usage]},
+        }).encode(),
+    }
+    if condition == "corrupt":
+        legacy["usage.json"] = b"invalid"
+    reads = []
+
+    def read_old():
+        reads.append(True)
+        return legacy
+
+    def publish(source=read_old):
+        evidence.initialize_root_gemini_quota_locked(
+            registry, snapshot, read_legacy=source, prepare_staged=lambda _: None,
+        )
+
+    with registry._state.existing_pinned_locked(registry._lock_identity, exclusive=True):
+        if condition in {"conflict", "resume"}:
+            initial = evidence._quota_document(
+                {"other": {"reset_at_utc": None, "reason": "manual"}} if condition == "conflict" else {}, 1,
+            )
+            registry._state._replace_private_bytes_locked(evidence._LIMITS, initial)
+        if condition in {"corrupt", "conflict"}:
+            with pytest.raises(ValueError):
+                publish()
+            assert not (path.parent / evidence._USAGE).exists()
+            assert not (path.parent / evidence._RATE).exists()
+            return
+        publish()
+        stored = evidence._quota_documents_locked(registry)
+        assert json.loads(stored["rate-limits.json"])["accounts"][account.account_id] == rate | {"models": {}}
+        assert json.loads(stored["usage.json"])["accounts"][account.account_id][0]["input_tokens"] == 15
+        updated = evidence._quota_document({account.account_id: [usage | {"input_tokens": 35}]}, 1)
+        registry._state._replace_private_bytes_locked(evidence._USAGE, updated)
+        publish(lambda: pytest.fail("the active V2 counters must not be reimported"))
+        assert evidence._quota_documents_locked(registry)["usage.json"] == updated
+        assert reads == [True]
+    assert path.read_bytes() == expected_pool
+
+
 @pytest.mark.parametrize("condition", ("ready", "no_baseline", "quota_used", "stale", "rotated", "bad_quota"))
 def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker_authority, condition):
     from the_hive import fleet_gemini_worker_evidence as evidence
     from the_hive.fleet_home_broker_protocol import AgentStartGeminiSelection
+    from the_hive.fleet_service import FleetRateLimitError, FleetSecretError
     from the_hive.fleet_worker_credential_enrollment import publish_gemini_worker_enrollment_locked
 
     authority, path, _, _ = worker_authority
@@ -289,6 +362,9 @@ def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker
             rate = b"invalid rate data" if condition == "bad_quota" else b'{"schema_version":2,"accounts":{}}'
             registry._state._replace_private_bytes_locked(evidence._USAGE, usage)
             registry._state._replace_private_bytes_locked(evidence._RATE, rate)
+            registry._state._replace_private_bytes_locked(
+                evidence._LIMITS, b'{"schema_version":1,"accounts":{}}',
+            )
         if condition == "rotated":
             publish_gemini_worker_enrollment_locked(
                 registry, GeminiWorkerEnrollmentRequest(account.account_id, binding),
@@ -302,6 +378,43 @@ def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker
             account.account_id, model, binding, "low",
         )
         assert route.expires_at == observed + timedelta(minutes=15)
+        key_reads = []
+        current_key = key
+
+        def read_key(account_id):
+            key_reads.append(account_id)
+            return current_key
+
+        quota = evidence.root_gemini_quota_service(
+            registry, selection, read_legacy_key=read_key, prepare_staged=lambda _: None,
+        )
+        with pytest.raises(FleetRateLimitError, match="gemini_credential_unverified"):
+            quota.reserve_gemini_request(account.account_id, model="gemini-3-flash", pool_credential_binding_id=binding)
+        assert key_reads == []
+        reservation = quota.reserve_gemini_request(
+            account.account_id, model=model, pool_credential_binding_id=binding,
+        )
+        with registry._lease_current_snapshot() as current:
+            assert evidence.read_root_gemini_routes(registry, current) == ()
+        with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
+            quota.read_gemini_pool_secret(replace(reservation, reservation_id="0" * 32))
+        assert key_reads == []
+        assert quota.read_gemini_pool_secret(reservation) == key.decode("ascii")
+        current_key = b"unexpected-key"
+        with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
+            quota.read_gemini_pool_secret(reservation)
+        assert key_reads == [account.account_id, account.account_id]
+        quota.record_gemini_usage(
+            account.account_id, model=model, input_tokens=7, output_tokens=3, include_status=False,
+        )
+        quota.release_gemini_request(reservation, outcome="completed")
+        with registry._lease_current_snapshot():
+            ledgers = evidence._quota_documents_locked(registry)
+        rate = json.loads(ledgers["rate-limits.json"])["accounts"][account.account_id]
+        assert rate["in_flight"] is None
+        assert rate["models"][model]["in_flight"] is None
+        (usage,) = json.loads(ledgers["usage.json"])["accounts"][account.account_id]
+        assert (usage["input_tokens"], usage["output_tokens"], usage["model"]) == (7, 3, model)
     else:
         assert not routes
     assert key not in (path.parent / evidence._PROOFS).read_bytes()

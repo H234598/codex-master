@@ -99,6 +99,7 @@ from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
     _read_legacy_gemini_credential,
+    _read_legacy_gemini_quota,
     _regular_pool_base_bytes,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
@@ -1326,6 +1327,7 @@ class _InstalledWorkerProjectAuthority:
     teamlead_slots: tuple[ManagedTeamleadEnrollment, ...] = ()
     regular_scope: RegularV1Preparation | None = None
     read_legacy_gemini_credential: Callable[[str], bytes] | None = None
+    read_legacy_gemini_quota: Callable[[], dict[str, bytes | None]] | None = None
 
 
 @contextmanager
@@ -1433,6 +1435,12 @@ def _lease_installed_worker_project_authority(
             root._pid1_now(deadline_ns)
             return key
 
+        def read_gemini_quota() -> dict[str, bytes | None]:
+            root._pid1_now(deadline_ns)
+            quota = _read_legacy_gemini_quota(pid1_root, legacy, verify_legacy_source)
+            root._pid1_now(deadline_ns)
+            return quota
+
         yield _InstalledWorkerProjectAuthority(
             pid1_root,
             home_parent,
@@ -1446,6 +1454,7 @@ def _lease_installed_worker_project_authority(
             legacy.teamlead_slots,
             scope,
             read_legacy_gemini_credential=read_gemini_credential,
+            read_legacy_gemini_quota=read_gemini_quota,
         )
 
 
@@ -2404,6 +2413,7 @@ def enroll_installed_gemini_worker_credentials(
     deadline_ns: int,
 ) -> None:
     """Anchor a configured legacy Gemini key for an existing native Pool account."""
+    from the_hive.fleet_gemini_worker_evidence import initialize_root_gemini_quota_locked
 
     error = "root_worker_gemini_credential_enrollment_unverified"
     if (os.geteuid(), os.getegid()) != (0, 0) or type(
@@ -2415,7 +2425,8 @@ def enroll_installed_gemini_worker_credentials(
     ) as authority:
         read_base = authority.read_selected_pool_base
         read_key = authority.read_legacy_gemini_credential
-        if read_base is None or read_key is None:
+        read_quota = authority.read_legacy_gemini_quota
+        if read_base is None or read_key is None or read_quota is None:
             root._fail(error)
         registry = authority.registry
         with registry._state.existing_pinned_locked(
@@ -2444,6 +2455,10 @@ def enroll_installed_gemini_worker_credentials(
                 registry,
                 enrollment,
                 key,
+                prepare_staged=_label_worker_credential_enrollment,
+            )
+            initialize_root_gemini_quota_locked(
+                registry, base, read_legacy=read_quota,
                 prepare_staged=_label_worker_credential_enrollment,
             )
 

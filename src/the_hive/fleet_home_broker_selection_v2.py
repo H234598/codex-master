@@ -356,6 +356,60 @@ def _read_legacy_gemini_credential(
         raise _InstallStageError(error) from None
 
 
+def _read_legacy_gemini_quota(
+    root: int, pin: LegacyFleetSourcePin, read_source: Callable[[], FleetSnapshot],
+) -> dict[str, bytes | None]:
+    """Capture the existing quota documents while the legacy writers are fenced."""
+    from the_hive.fleet_service import MAX_LIMIT_BYTES, MAX_RATE_LIMIT_BYTES, MAX_USAGE_BYTES
+
+    error = "fleet_v2_gemini_quota_unverified"
+    documents = {
+        "limits.json": MAX_LIMIT_BYTES,
+        "rate-limits.json": MAX_RATE_LIMIT_BYTES,
+        "usage.json": MAX_USAGE_BYTES,
+    }
+    recovery = ("recovery.json", "limits.recovery.json", "rate-limits.recovery.json", "usage.recovery.json")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    snapshot = read_source()
+    try:
+        with _legacy_directory_view(root, pin.directory, pin, pin.directory_identity) as fleet:
+            def named(name: str) -> os.stat_result | None:
+                try:
+                    return os.stat(name, dir_fd=fleet, follow_symlinks=False)
+                except FileNotFoundError:
+                    return None
+
+            captured: dict[str, bytes | None] = {}
+            fingerprints = {}
+            if any(named(name) is not None for name in recovery):
+                raise _InstallStageError(error)
+            for name, limit in documents.items():
+                initial = named(name)
+                if initial is None:
+                    fingerprints[name] = captured[name] = None
+                    continue
+                _legacy_source_metadata(initial, pin, _identity(initial))
+                if initial.st_dev != pin.directory_identity[0] or not 0 < initial.st_size <= limit:
+                    raise _InstallStageError(error)
+                with _open_at(fleet, name, flags) as fd:
+                    fingerprint = _program_stat(initial)
+                    if _program_stat(os.fstat(fd)) != fingerprint:
+                        raise _InstallStageError(error)
+                    data = os.pread(fd, limit + 1, 0)
+                    if len(data) != initial.st_size or _program_stat(os.fstat(fd)) != fingerprint:
+                        raise _InstallStageError(error)
+                    captured[name], fingerprints[name] = data, fingerprint
+            if read_source() != snapshot or any(named(name) is not None for name in recovery):
+                raise _InstallStageError(error)
+            for name, fingerprint in fingerprints.items():
+                current = named(name)
+                if (None if current is None else _program_stat(current)) != fingerprint:
+                    raise _InstallStageError(error)
+            return captured
+    except (OSError, ValueError):
+        raise _InstallStageError(error) from None
+
+
 @contextmanager
 def _lease_deferred_legacy_homes(
     root: int,

@@ -88,6 +88,7 @@ from .ollama_runtime import OllamaReadinessStatus
 
 if TYPE_CHECKING:
     from .fleet_gemini_worker_stream import GeminiWorkerStreamClient
+    from .fleet_home_broker_protocol import AgentStartGeminiSelection
 
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_LIMIT_BYTES = 256 * 1024
@@ -677,6 +678,8 @@ class FleetService:
         shared_state_gid: int | None = None,
         ollama_resource_snapshot: Callable[[str], OllamaResourceSnapshotV1 | None]
         | None = None,
+        gemini_pool_credential_reader: Callable[[GeminiRequestReservation], str] | None = None,
+        gemini_pool_selection: AgentStartGeminiSelection | None = None,
     ) -> None:
         self._paths = paths
         self._io = private_io
@@ -684,6 +687,8 @@ class FleetService:
         if not isinstance(read_only, bool):
             raise ValueError("invalid_fleet_read_only")
         self._read_only = read_only
+        self._gemini_pool_credential_reader = gemini_pool_credential_reader
+        self._gemini_pool_selection = gemini_pool_selection
         if (
             isinstance(probe_max_age_seconds, bool)
             or not isinstance(probe_max_age_seconds, int)
@@ -2487,7 +2492,8 @@ class FleetService:
         gate_code: str | None = None,
         next_reset_at_utc: str | None = None,
         quota_observation: ProviderErrorQuotaObservation | None = None,
-    ) -> dict[str, object]:
+        include_status: bool = True,
+    ) -> dict[str, object] | None:
         if not isinstance(account_id, str) or not _ACCOUNT_ID_RE.fullmatch(account_id):
             raise ValueError("invalid_account")
         if not isinstance(model, str) or not 1 <= len(model) <= 200:
@@ -2587,7 +2593,7 @@ class FleetService:
             events.append(event)
             entries[account_id] = events[-2000:]
             self._write_usage(entries)
-        return self.gemini_usage_status(account_id)
+        return self.gemini_usage_status(account_id) if include_status else None
 
     def gemini_usage_status(
         self, account_id: str, *, model: str | None = None
@@ -3099,6 +3105,11 @@ class FleetService:
         if not isinstance(account_id, str) or not _ACCOUNT_ID_RE.fullmatch(account_id):
             raise FleetRateLimitError("rate_limiter_invalid_account", 60)
         model_key = self._normalize_gemini_model(model)
+        selected = self._gemini_pool_selection
+        if selected is not None and (
+            account_id, model_key, pool_credential_binding_id,
+        ) != (selected.account_id, selected.model, selected.credential_binding_id):
+            raise FleetRateLimitError("gemini_credential_unverified", 0)
         with self._io.lock():
             now = self._rate_now()
             if pool_credential_binding_id is not None:
@@ -3999,6 +4010,8 @@ class FleetService:
                 or not self._retry_after(self._rate_now(), reservation.expires_at_utc)
             ):
                 raise FleetSecretError("gemini_reservation_unavailable")
+            if self._gemini_pool_credential_reader is not None:
+                return self._gemini_pool_credential_reader(reservation)
             raw = self._read_configured_secret_locked(account)
             observed_binding = self._credential_binding_id_locked(
                 raw, allow_create_salt=False
@@ -4082,6 +4095,7 @@ class FleetService:
                     model=model,
                     input_tokens=tokens("promptTokenCount", "toolUsePromptTokenCount"),
                     output_tokens=tokens("candidatesTokenCount", "thoughtsTokenCount"),
+                    include_status=False,
                 )
                 outcome = "completed"
                 return response

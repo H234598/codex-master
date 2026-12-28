@@ -1,13 +1,16 @@
 """Root-owned, credential-bound Gemini admission evidence for the shared pool."""
 
 from collections.abc import Callable
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path, PurePosixPath
 
-from .dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
+from .dynamic_teamlead_a3_registry import (
+    RootFleetV2RegistryStore,
+    _decode_pool_snapshot,
+)
 from .fleet_home_broker_protocol import (
     AgentStartGeminiSelection,
     validate_gemini_worker_parameters,
@@ -19,9 +22,14 @@ from .fleet_service import (
     MAX_USAGE_BYTES,
     FleetPaths,
     FleetPrivateIO,
+    FleetSecretError,
     FleetService,
+    GeminiRequestReservation,
 )
-from .fleet_worker_credential_enrollment import _read_gemini_enrollments_locked
+from .fleet_worker_credential_enrollment import (
+    _read_gemini_enrollments_locked,
+    require_gemini_worker_enrollment_locked,
+)
 from .hive.state import HiveStateError
 from .worker_model_resolution import QualifiedGeminiWorkerRoute
 
@@ -29,6 +37,11 @@ _PROOFS = PurePosixPath("worker-gemini-model-proofs.json")
 _RATE = PurePosixPath("worker-gemini-rate-limits.json")
 _USAGE = PurePosixPath("worker-gemini-usage.json")
 _LIMITS = PurePosixPath("worker-gemini-limits.json")
+_QUOTA_DOCUMENTS = (
+    ("limits.json", _LIMITS, MAX_LIMIT_BYTES, 1),
+    ("rate-limits.json", _RATE, MAX_RATE_LIMIT_BYTES, 2),
+    ("usage.json", _USAGE, MAX_USAGE_BYTES, 1),
+)
 _MAX_PROOF_BYTES = 64 * 1024
 _PROOF_SECONDS = 900
 
@@ -151,21 +164,16 @@ def publish_gemini_worker_model_proof_locked(
     )
 
 
-def _readonly_quota_view(
-    registry: RootFleetV2RegistryStore,
+def _quota_read_view(
+    paths: FleetPaths,
     snapshot: FleetSnapshotV2,
     now: datetime,
-) -> FleetService | None:
-    rate = _read_optional(registry, _RATE, MAX_RATE_LIMIT_BYTES)
-    usage = _read_optional(registry, _USAGE, MAX_USAGE_BYTES)
-    if rate is None or usage is None:
-        return None
-    limits = _read_optional(registry, _LIMITS, MAX_LIMIT_BYTES)
-    paths = FleetPaths.from_state_root(registry._state._root)
+    counters: dict[str, bytes],
+) -> FleetService:
     documents = {
-        paths.rate_limits: rate.decode("utf-8"),
-        paths.usage: usage.decode("utf-8"),
-        paths.limits: limits.decode("utf-8") if limits is not None else None,
+        paths.rate_limits: counters["rate-limits.json"].decode("utf-8"),
+        paths.usage: counters["usage.json"].decode("utf-8"),
+        paths.limits: counters["limits.json"].decode("utf-8"),
         paths.registry: json.dumps(fleet_document(snapshot)),
     }
 
@@ -195,6 +203,230 @@ def _readonly_quota_view(
     )
 
 
+def _quota_documents_locked(registry: RootFleetV2RegistryStore) -> dict[str, bytes]:
+    return {
+        name: raw
+        for name, path, limit, _version in _QUOTA_DOCUMENTS
+        if (raw := _read_optional(registry, path, limit)) is not None
+    }
+
+
+def _quota_document(accounts: dict, version: int) -> bytes:
+    return (
+        json.dumps(
+            {"schema_version": version, "accounts": accounts},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
+
+
+def initialize_root_gemini_quota_locked(
+    registry: RootFleetV2RegistryStore,
+    snapshot: FleetSnapshotV2,
+    *,
+    read_legacy: Callable[[], dict[str, bytes | None]],
+    prepare_staged: Callable[[int], None],
+) -> None:
+    """Carry the existing Gemini counters into the native pool once."""
+    existing = _quota_documents_locked(registry)
+    if len(existing) == len(_QUOTA_DOCUMENTS):
+        return
+    source = read_legacy()
+    if set(source) != {name for name, _path, _limit, _version in _QUOTA_DOCUMENTS}:
+        raise ValueError("worker_gemini_quota_unverified")
+    docs = {
+        name: source[name] if source[name] is not None else _quota_document({}, version)
+        for name, _path, _limit, version in _QUOTA_DOCUMENTS
+    }
+    service = _quota_read_view(
+        FleetPaths.from_state_root(registry._state._root),
+        snapshot,
+        datetime.now(UTC),
+        docs,
+    )
+    gemini_ids = {
+        row.account_id
+        for row in snapshot.accounts
+        if row.provider is Provider.GEMINI_API
+    }
+    loaded = {
+        "limits.json": service._load_limits(),
+        "rate-limits.json": service._load_rate_limits(),
+        "usage.json": service._load_usage(),
+    }
+    baseline = {
+        name: _quota_document(
+            {
+                account_id: value
+                for account_id, value in loaded[name].items()
+                if account_id in gemini_ids
+            },
+            version,
+        )
+        for name, _path, _limit, version in _QUOTA_DOCUMENTS
+    }
+    if any(existing[name] != baseline[name] for name in existing) or any(
+        len(baseline[name]) > limit for name, _path, limit, _version in _QUOTA_DOCUMENTS
+    ):
+        raise ValueError("worker_gemini_quota_unverified")
+    for name, path, _limit, _version in _QUOTA_DOCUMENTS:
+        if name not in existing:
+            registry._state._replace_private_bytes_locked(
+                path,
+                baseline[name],
+                create_only=True,
+                prepare_staged=prepare_staged,
+            )
+
+
+def _fresh_gemini_proofs_locked(
+    registry: RootFleetV2RegistryStore,
+    now: datetime,
+) -> tuple[GeminiWorkerModelProof, ...]:
+    _, enrolled = _read_gemini_enrollments_locked(registry)
+    return tuple(
+        row
+        for row in _read_proofs_locked(registry)
+        if enrolled.get(row.selection.account_id) == row.selection.credential_binding_id
+        and row.observed_at <= now < row.observed_at + timedelta(seconds=_PROOF_SECONDS)
+    )
+
+
+def _project_proven_accounts(
+    snapshot: FleetSnapshotV2,
+    proofs: tuple[GeminiWorkerModelProof, ...],
+) -> FleetSnapshotV2:
+    latest = {
+        row.selection.account_id: row
+        for row in sorted(proofs, key=lambda row: row.observed_at)
+    }
+
+    def project(row):
+        proof = latest.get(row.account_id)
+        if row.provider is not Provider.GEMINI_API or proof is None:
+            return row
+        return replace(
+            row,
+            credential_binding_id=proof.selection.credential_binding_id,
+            last_probe_at_utc=proof.observed_at.isoformat(),
+        )
+
+    return replace(snapshot, accounts=tuple(project(row) for row in snapshot.accounts))
+
+
+def root_gemini_quota_service(
+    registry: RootFleetV2RegistryStore,
+    selection: AgentStartGeminiSelection,
+    *,
+    read_legacy_key: Callable[[str], bytes],
+    prepare_staged: Callable[[int], None],
+) -> FleetService:
+    """Reserve and charge the existing limiter under the native Registry lock."""
+    validate_gemini_worker_parameters(selection)
+    state = registry._state
+    paths = FleetPaths.from_state_root(state._root)
+    store = {
+        paths.root / name: (path, limit)
+        for name, path, limit, _version in _QUOTA_DOCUMENTS
+    }
+    recovery = {
+        paths.recovery.with_name(name): PurePosixPath(f"worker-gemini-{name}")
+        for name in (
+            "rate-limits.recovery.json",
+            "usage.recovery.json",
+            "limits.recovery.json",
+        )
+    }
+
+    def denied(*_args: object) -> None:
+        raise ValueError("worker_gemini_quota_unverified")
+
+    @contextmanager
+    def lock():
+        with state.existing_pinned_locked(registry._lock_identity, exclusive=True):
+            if any(
+                _read_optional(registry, path, limit) is None
+                for path, limit in store.values()
+            ):
+                denied()
+            if any(
+                _read_optional(registry, path, 8192) is not None
+                for path in recovery.values()
+            ):
+                denied()
+            yield
+
+    def read_text(path: Path, maximum: int, _error: str) -> str:
+        with state._borrow_existing_exclusive(registry._lock_identity):
+            if path == paths.registry:
+                snapshot = _decode_pool_snapshot(registry._read_bytes())
+                proofs = tuple(
+                    row
+                    for row in _fresh_gemini_proofs_locked(registry, datetime.now(UTC))
+                    if row.selection == selection
+                )
+                if not proofs:
+                    raise FleetSecretError("gemini_credential_unverified")
+                return json.dumps(
+                    fleet_document(_project_proven_accounts(snapshot, proofs))
+                )
+            relative, limit = store[path]
+            return state._read_private_bytes_locked(
+                relative, max_bytes=min(limit, maximum)
+            ).decode("utf-8")
+
+    def replace_text(path: Path, value: str) -> None:
+        relative, limit = store[path] if path in store else (recovery[path], 8192)
+        raw = value.encode("utf-8")
+        if len(raw) > limit:
+            denied()
+        with state._borrow_existing_exclusive(registry._lock_identity):
+            state._replace_private_bytes_locked(
+                relative, raw, prepare_staged=prepare_staged
+            )
+
+    def read_credential(reservation: GeminiRequestReservation) -> str:
+        if (
+            reservation.account_id,
+            reservation.model,
+            reservation.pool_credential_binding_id,
+        ) != (
+            selection.account_id,
+            selection.model,
+            selection.credential_binding_id,
+        ):
+            raise FleetSecretError("gemini_credential_unverified")
+        try:
+            key = read_legacy_key(selection.account_id)
+            observed = require_gemini_worker_enrollment_locked(
+                registry, selection.account_id, key
+            )
+        except (HiveStateError, OSError, ValueError):
+            raise FleetSecretError("gemini_credential_unverified") from None
+        if observed != selection.credential_binding_id:
+            raise FleetSecretError("gemini_credential_unverified")
+        return key.decode("ascii")
+
+    return FleetService(
+        paths,
+        FleetPrivateIO(
+            lambda _path: None,
+            read_text,
+            replace_text,
+            denied,
+            denied,
+            lock,
+            lambda: datetime.now(UTC),
+        ),
+        pool_root=paths.root,
+        probe_max_age_seconds=_PROOF_SECONDS,
+        gemini_pool_credential_reader=read_credential,
+        gemini_pool_selection=selection,
+    )
+
+
 def read_root_gemini_routes(
     registry: RootFleetV2RegistryStore,
     snapshot: FleetSnapshotV2,
@@ -202,38 +434,24 @@ def read_root_gemini_routes(
     """Read the Native owner's fresh proofs and quota ledger under the Registry lease."""
     now = datetime.now(UTC)
     try:
-        _, enrolled = _read_gemini_enrollments_locked(registry)
-        proofs = tuple(
-            row
-            for row in _read_proofs_locked(registry)
-            if enrolled.get(row.selection.account_id)
-            == row.selection.credential_binding_id
-            and row.observed_at
-            <= now
-            < row.observed_at + timedelta(seconds=_PROOF_SECONDS)
-        )
+        proofs = _fresh_gemini_proofs_locked(registry, now)
         if not proofs:
             return ()
-        last_probe = {
-            row.selection.account_id: row.observed_at.isoformat()
-            for row in sorted(proofs, key=lambda row: row.observed_at)
-        }
-        projection = replace(
-            snapshot,
-            accounts=tuple(
-                replace(
-                    row,
-                    credential_binding_id=enrolled[row.account_id],
-                    last_probe_at_utc=last_probe[row.account_id],
-                )
-                if row.provider is Provider.GEMINI_API and row.account_id in last_probe
-                else row
-                for row in snapshot.accounts
-            ),
-        )
-        quota = _readonly_quota_view(registry, projection, now)
-        if quota is None:
+        projection = _project_proven_accounts(snapshot, proofs)
+        if any(
+            _read_optional(
+                registry, PurePosixPath(f"worker-gemini-{name}.recovery.json"), 8192
+            )
+            is not None
+            for name in ("rate-limits", "usage", "limits")
+        ):
             return ()
+        counters = _quota_documents_locked(registry)
+        if len(counters) != len(_QUOTA_DOCUMENTS):
+            return ()
+        quota = _quota_read_view(
+            FleetPaths.from_state_root(registry._state._root), projection, now, counters
+        )
         return tuple(
             QualifiedGeminiWorkerRoute(
                 row.selection.account_id,

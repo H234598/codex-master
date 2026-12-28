@@ -129,6 +129,47 @@ def test_native_gemini_reader_uses_only_the_held_legacy_source(tmp_path, kind):
                     )
 
 
+@pytest.mark.parametrize("drift", (None, "symlink", "public", "quarantine", "replaced"))
+def test_legacy_gemini_quota_reads_only_stable_fenced_counter_files(tmp_path, drift):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, _, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    usage = legacy / "usage.json"
+    payload = b'{"schema_version":1,"accounts":{}}\n'
+    if drift == "symlink":
+        replacement = tmp_path / "outside.json"
+        replacement.write_bytes(payload)
+        usage.symlink_to(replacement)
+    else:
+        usage.write_bytes(payload)
+        usage.chmod(0o644 if drift == "public" else 0o600)
+    if drift == "quarantine":
+        (legacy / "usage.recovery.json").touch(mode=0o600)
+    with _directory(tmp_path) as root, selection._lease_legacy_source(root, pin) as (read_source, _):
+        reads = 0
+
+        def verify():
+            nonlocal reads
+            reads += 1
+            if drift == "replaced" and reads == 2:
+                replaced = legacy / "replacement.json"
+                replaced.write_bytes(payload)
+                replaced.chmod(0o600)
+                replaced.replace(usage)
+            return read_source()
+
+        if drift is None:
+            assert selection._read_legacy_gemini_quota(root, pin, verify) == {
+                "limits.json": None, "rate-limits.json": None, "usage.json": payload,
+            }
+            assert reads == 2
+        else:
+            with pytest.raises(selection._InstallStageError, match="fleet_v2_gemini_quota_unverified"):
+                selection._read_legacy_gemini_quota(root, pin, verify)
+    assert (legacy / "registry.json").read_bytes() == raw
+
+
 def test_legacy_source_reader_refuses_when_spawn_admission_is_held(tmp_path):
     from the_hive import fleet_home_broker_selection_v2 as selection
 
