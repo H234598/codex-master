@@ -173,7 +173,8 @@ def test_root_starter_reads_the_matching_home_binding(tmp_path, route):
                 )
 
 
-def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path):
+def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path, monkeypatch):
+    from contextlib import ExitStack
     import socket
 
     uid = os.geteuid()
@@ -185,21 +186,62 @@ def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path):
     gcr.mkdir(mode=0o700)
     keyring = runtime / "keyring"
     keyring.mkdir(mode=0o700)
-    canonical = gcr / "ssh"
-    alias = keyring / "ssh"
+    legacy = gcr / "ssh"
+    customary = keyring / "ssh"
+    hidden = keyring / ".ssh"
+    keys = {}
+    observations = []
+
+    def identities(path, owner):
+        assert owner == uid
+        observations.append(path)
+        return keys.get(path, frozenset())
+
+    monkeypatch.setattr(queen_launch, "_queen_ssh_agent_identities", identities)
     assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
-    with socket.socket(socket.AF_UNIX) as agent:
-        gcr_fd = os.open(gcr, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            agent.bind(f"/proc/self/fd/{gcr_fd}/ssh")
-        finally:
-            os.close(gcr_fd)
-        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(canonical)
-        alias.symlink_to("../gcr/ssh")
-        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(alias)
+    with ExitStack() as stack:
+        for path in (legacy, customary, hidden):
+            agent = stack.enter_context(socket.socket(socket.AF_UNIX))
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                agent.bind(f"/proc/self/fd/{directory}/{path.name}")
+            finally:
+                os.close(directory)
+
+        keys[legacy] = frozenset({b"one"})
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(legacy)
+        assert observations == [customary, hidden, legacy]
+        keys[hidden] = frozenset({b"one", b"two"})
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(hidden)
+        keys[customary] = frozenset({b"other"})
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+        keys[customary] = keys[hidden]
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(customary)
         assert queen_launch._queen_ssh_agent_socket(runtime, uid + 1) is None
         runtime.chmod(0o750)
         assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 2])
+@pytest.mark.parametrize("privileged", [False, True])
+def test_queen_ssh_agent_probe_uses_observed_fingerprints(tmp_path, monkeypatch, exit_code, privileged):
+    uid, gid = 1000, 1001
+    monkeypatch.setattr(queen_launch.os, "geteuid", lambda: 0 if privileged else uid)
+    monkeypatch.setattr(queen_launch.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_gid=gid))
+    socket = tmp_path / "ssh"
+    fingerprint = b"SHA256:" + b"A" * 43
+    run = Mock(return_value=subprocess.CompletedProcess(
+        ["ssh-add"], exit_code, stdout=b"256 " + fingerprint + b" some comment (ED25519)\n",
+    ))
+    monkeypatch.setattr(queen_launch.subprocess, "run", run)
+    assert queen_launch._queen_ssh_agent_identities(socket, uid) == (
+        frozenset() if exit_code else frozenset({fingerprint})
+    )
+    assert run.call_args.args[0] == ["/usr/bin/ssh-add", "-l", "-E", "sha256"]
+    assert run.call_args.kwargs["env"]["SSH_AUTH_SOCK"] == str(socket)
+    assert run.call_args.kwargs["user"] == (uid if privileged else None)
+    assert run.call_args.kwargs["group"] == (gid if privileged else None)
+    assert run.call_args.kwargs["extra_groups"] == (() if privileged else None)
 
 
 def test_queen_launch_pins_each_release_without_replacing_the_home_configuration(
