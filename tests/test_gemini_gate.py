@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from the_hive.fleet_headless import HeadlessProcessResult
 from the_hive.fleet_registry import (
     AuthKind,
     FleetAccount,
@@ -20,7 +21,12 @@ from the_hive.fleet_registry import (
     RunnerKind,
     SecretState,
 )
-from the_hive.fleet_runners import ProbeResult, ProviderErrorQuotaObservation, parse_gemini_jsonl
+from the_hive.fleet_runners import (
+    FleetRunnerError,
+    ProbeResult,
+    ProviderErrorQuotaObservation,
+    parse_gemini_pool_completion,
+)
 from the_hive.fleet_service import FleetRateLimitError, FleetSecretError
 
 
@@ -202,9 +208,9 @@ def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
         "assert 'GOOGLE_API_KEY' not in os.environ and 'OPENAI_API_KEY' not in os.environ\n"
         "assert os.environ['HOME'] == os.environ['GEMINI_CLI_HOME'] == os.getcwd()\n"
         "assert sys.stdin.read() == 'worker task'\n"
-        "print(json.dumps({'type':'init','session_id':'fixture','model':'gemini-3-flash'}))\n"
+        "print(json.dumps({'type':'init','session_id':'11111111-1111-4111-8111-111111111111','model':'gemini-3-flash'}))\n"
         "print(json.dumps({'type':'message','role':'assistant','content':'fixture complete'}))\n"
-        "print(json.dumps({'type':'result','stats':{'input_tokens':2,'output_tokens':2}}))\n",
+        "print(json.dumps({'type':'result','status':'success','stats':{'input_tokens':2,'output_tokens':2}}))\n",
         encoding="utf-8",
     )
     executable.chmod(0o700)
@@ -226,9 +232,33 @@ def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
     completed = service.start_gemini_pool_runner(
         reservation, executable=executable, home=home, launch=launch
     )
-    result = parse_gemini_jsonl(completed.stdout.splitlines())
+    observed = HeadlessProcessResult(
+        completed.returncode,
+        completed.stdout.encode(),
+        completed.stderr.encode(),
+        False,
+        False,
+        False,
+        False,
+    )
+    result = parse_gemini_pool_completion(observed, expected_model="gemini-3-flash")
     assert result.response == "fixture complete"
     assert result.model == reservation.model
+    with pytest.raises(FleetRunnerError, match="gemini_worker_model_mismatch"):
+        parse_gemini_pool_completion(observed, expected_model="gemini-3-pro")
+    for rejected in (
+        replace(observed, readers_alive=True),
+        replace(observed, stdout_truncated=True),
+        replace(observed, cancelled=True),
+        replace(observed, stdout=observed.stdout.replace(b'"success"', b'"error"')),
+        replace(
+            observed, stdout=observed.stdout + observed.stdout.splitlines()[1] + b"\n"
+        ),
+    ):
+        with pytest.raises(
+            FleetRunnerError, match="gemini_worker_completion_unverified"
+        ):
+            parse_gemini_pool_completion(rejected, expected_model="gemini-3-flash")
     assert len(environments) == 1
     assert not environments[0]
 
