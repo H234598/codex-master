@@ -106,9 +106,11 @@ def _readback_error() -> NoReturn:
     raise NativeCodexReadbackError("native_codex_readback_unconfirmed")
 
 
-def _authorized_frame(message: dict[str, object]) -> bytes:
+def _authorized_frame(
+    message: dict[str, object], *, max_frame_bytes: int = _MAX_FRAME_BYTES,
+) -> bytes:
     data = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
-    if len(data) > _MAX_FRAME_BYTES:
+    if len(data) > max_frame_bytes:
         _readback_error()
     return data
 
@@ -182,12 +184,15 @@ class _NativeReadbackExchange:
         deadline_ns: int | None,
         cancelled: Event,
         agent_pidfd: int | None = None,
+        *,
+        max_frame_bytes: int = _MAX_FRAME_BYTES,
     ) -> None:
         self._channel = channel
         self._credentials = credentials
         self._deadline_ns = deadline_ns
         self._cancelled = cancelled
         self._agent_pidfd = agent_pidfd
+        self._max_frame_bytes = max_frame_bytes
         self._buffer = bytearray()
 
     def _remaining(self) -> int:
@@ -224,7 +229,7 @@ class _NativeReadbackExchange:
         message: dict[str, object],
         authorize: Callable[[], AbstractContextManager[None]],
     ) -> None:
-        data = _authorized_frame(message)
+        data = _authorized_frame(message, max_frame_bytes=self._max_frame_bytes)
         self._wait(select.POLLOUT)
         with authorize():
             try:
@@ -272,10 +277,10 @@ class _NativeReadbackExchange:
                 line = bytes(self._buffer[:split])
                 del self._buffer[: split + 1]
                 return line
-            if len(self._buffer) >= _MAX_FRAME_BYTES:
+            if len(self._buffer) >= self._max_frame_bytes:
                 _readback_error()
             self._buffer.extend(
-                self.receive(min(16384, _MAX_FRAME_BYTES - len(self._buffer)))
+                self.receive(min(16384, self._max_frame_bytes - len(self._buffer)))
             )
 
     def message(self) -> dict[str, object]:

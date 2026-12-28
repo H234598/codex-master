@@ -12,7 +12,11 @@ import stat
 import sys
 from time import monotonic_ns
 
-from the_hive.fleet_agent_launch_v2 import V1_CA_BUNDLE_CREDENTIAL, launch_prepared_v1
+from the_hive.fleet_agent_launch_v2 import (
+    V1_CA_BUNDLE_CREDENTIAL,
+    launch_prepared_gemini,
+    launch_prepared_v1,
+)
 from the_hive.fleet_agent_launcher import (
     LauncherError,
     _AgentStartLocalPins,
@@ -517,11 +521,22 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
             _require_live_responder_pidfd(pidfd, responder.pid)
             return monotonic_ns() < deadline_ns
 
+        pins = _AgentStartLocalPins(
+            uid, gid, prepared.executable_mode, prepared.staged_auth_sha256
+        )
+        if prepared.gemini_selection is not None:
+            launch_prepared_gemini(
+                expected,
+                pins=pins,
+                responder=responder,
+                verify_responder=verify_responder,
+                deadline_ns=prepared.deadline_ns,
+                allow_writes=bool(prepared.worker_write_roots),
+            )
+            return 0
         launch_prepared_v1(
             expected,
-            pins=_AgentStartLocalPins(
-                uid, gid, prepared.executable_mode, prepared.staged_auth_sha256
-            ),
+            pins=pins,
             responder=responder,
             verify_responder=verify_responder,
             deadline_ns=prepared.deadline_ns,

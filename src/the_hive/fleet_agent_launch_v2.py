@@ -1,4 +1,4 @@
-"""Replace the prepared V2 launcher with an attested native app-server."""
+"""Start a native provider from an independently attested V2 launcher."""
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +6,7 @@ from contextlib import AbstractContextManager, contextmanager
 import os
 from secrets import token_hex
 import socket
+import ssl
 import struct
 from typing import NoReturn
 
@@ -13,9 +14,11 @@ from the_hive.fleet_agent_launcher import (
     LauncherError,
     _AgentStartLocalPins,
     _check_v2_home,
+    _check_v2_program,
     _check_v2_staged_auth,
     _lease_v2_path,
     _prepare_agent_start_launch,
+    _validate_v2_launch_inputs,
 )
 from the_hive.fleet_home_broker_client import (
     AgentStartExpectation,
@@ -262,3 +265,68 @@ def launch_prepared_v1(
     except Exception:
         raise LauncherError("agent start native execution unavailable") from None
     raise LauncherError("agent start native child returned")
+
+
+def launch_prepared_gemini(
+    expected: AgentStartExpectation,
+    *,
+    pins: _AgentStartLocalPins,
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+    allow_writes: bool,
+) -> None:
+    """Run the Gemini stream in the verified launcher interpreter."""
+    from the_hive.fleet_gemini_worker_stream import serve_gemini_worker_stream
+
+    selection = expected.gemini_selection
+    try:
+        _remaining_agent_start_ns(deadline_ns)
+        _validate_responder(responder)
+        if (
+            selection is None
+            or pins.staged_auth_sha256 is not None
+            or responder.uid != 0
+            or not callable(verify_responder)
+            or type(allow_writes) is not bool
+        ):
+            raise LauncherError("agent start Gemini preparation is invalid")
+        with _lease_broker_claim(expected, responder, verify_responder, deadline_ns) as attested:
+            _validate_v2_launch_inputs(expected, attested, pins)
+            reserved = {attested.fd}
+            with (
+                _lease_v2_path(
+                    agent_start_home_path_for_mcs(expected.mcs_pair), reserved, program=False
+                ) as home,
+                _lease_v2_path(expected.executable.path, reserved, program=True) as executable,
+            ):
+                _check_v2_home(attested.fd, home, expected.home_directory, pins)
+                _check_v2_program(executable, expected.executable, pins.executable_mode)
+                if not os.path.samestat(os.fstat(executable), os.stat("/proc/self/exe")):
+                    raise LauncherError("agent start interpreter identity drifted")
+
+        tls = ssl.create_default_context(
+            cafile=f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"
+        )
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        with _lease_root_stdio(responder, verify_responder, deadline_ns) as (
+            channel,
+            finish_verification,
+        ):
+            if channel.fileno() <= 2:
+                raise LauncherError("agent start stdio is unavailable")
+            # Enable credential capture before Root can transition to the worker protocol.
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            receive_v1_proxy_permission(channel, deadline_ns)
+            _restrict_tcp_connect_only(OPENAI_CANARY_LISTEN_ADDRESS[1])
+            with _lease_v2_path(
+                agent_start_home_path_for_mcs(expected.mcs_pair), set(), program=False
+            ) as home:
+                _check_v2_home(home, home, expected.home_directory, pins)
+            finish_verification()
+            serve_gemini_worker_stream(
+                channel, (responder.pid, responder.uid, responder.gid), selection,
+                mcs_pair=expected.mcs_pair, tls_context=tls, allow_writes=allow_writes,
+            )
+    except Exception:
+        raise LauncherError("agent start Gemini execution unavailable") from None
