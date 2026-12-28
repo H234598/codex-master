@@ -7,7 +7,8 @@ import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
-from pathlib import Path
+from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import pytest
 
@@ -32,6 +33,7 @@ from the_hive.fleet_runners import (
     parse_gemini_pool_completion,
 )
 from the_hive.fleet_service import FleetRateLimitError, FleetSecretError
+from the_hive.fleet_worker_executor_files import WorkerExecutorFiles
 
 
 NOW = datetime(2026, 8, 3, 12, tzinfo=timezone.utc)
@@ -296,12 +298,38 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     service, _, account_id, binding = _ready_pool_account(tmp_path)
-    declared = ({"name": "read_title", "parameters": {"type": "OBJECT"}},)
+    workspace = PurePosixPath("/workspace")
+    title = (workspace / "README.md").as_uri()
+    executor_replies = BytesIO(
+        b"".join(
+            json.dumps({"id": index, "result": result}).encode() + b"\n"
+            for index, result in enumerate(
+                (
+                    {"environmentInfo": {"cwd": workspace.as_uri()}},
+                    {"path": title},
+                    {"isFile": True, "size": 1},
+                    {"dataBase64": "QQ=="},
+                ),
+                1,
+            )
+        )
+    )
+    executor_requests = []
+    files = WorkerExecutorFiles(
+        SimpleNamespace(sendall=executor_requests.append),
+        executor_replies,
+        workspace,
+        allow_writes=False,
+    )
     clock = [NOW]
     monkeypatch.setattr(service, "_io", replace(service._io, utc_now=lambda: clock[0]))
     calls = []
     model_part = {
-        "functionCall": {"name": "read_title", "id": "tool-1", "args": {}},
+        "functionCall": {
+            "name": "read_project_file",
+            "id": "tool-1",
+            "args": {"path": "README.md"},
+        },
         "thoughtSignature": "fixture-signature",
     }
     replies = iter(
@@ -332,10 +360,6 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
 
     monkeypatch.setattr("the_hive.fleet_service.open_gemini_worker_relay", open_relay)
 
-    def read_title(name, arguments):
-        assert (name, arguments) == ("read_title", {})
-        return {"title": "Example heading"}
-
     def wait_for_capacity(seconds):
         assert seconds == 60
         clock[0] += timedelta(seconds=seconds)
@@ -345,8 +369,7 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
         account_id=account_id,
         model="gemini-3-flash",
         credential_binding_id=binding,
-        declarations=declared,
-        execute=read_title,
+        files=files,
         tls_context=tls_context,
         wait_for_capacity=wait_for_capacity,
         timeout_seconds=20,
@@ -360,15 +383,18 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
             "parts": [
                 {
                     "functionResponse": {
-                        "name": "read_title",
+                        "name": "read_project_file",
                         "id": "tool-1",
-                        "response": {"title": "Example heading"},
+                        "response": {"text": "A"},
                     }
                 }
             ],
         },
     ]
     assert calls[1]["tools"] == calls[0]["tools"]
+    assert [json.loads(frame)["method"] for frame in executor_requests] == [
+        "initialize", "initialized", "fs/canonicalize", "fs/getMetadata", "fs/readFile",
+    ]
     usage = service.gemini_usage_status(account_id, model="gemini-3-flash")
     assert (usage["rpd_observed"], usage["input_tokens_24h"]) == (2, 10)
     rates = service._load_rate_limits()[account_id]

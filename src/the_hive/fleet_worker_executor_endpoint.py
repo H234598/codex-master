@@ -212,8 +212,9 @@ def lease_worker_executor_listener(runtime: int, mcs_pair: str, group: int) -> I
         yield listener
 
 
-def serve_worker_executor_stdio(mcs_pair: str) -> int:
-    """Keep App Server stdio inside its own authenticated Worker endpoint."""
+@contextmanager
+def lease_worker_executor_connection(mcs_pair: str) -> Iterator[socket.socket]:
+    """Connect a Worker only to its own independently attested executor."""
     endpoint = worker_executor_socket(mcs_pair)
     label = f"system_u:system_r:the_hive_agent_t:s0:{mcs_pair}".encode("ascii")
     if os.geteuid() <= 0 or Path("/proc/self/attr/current").read_bytes().rstrip(b"\0\n") != label:
@@ -221,6 +222,12 @@ def serve_worker_executor_stdio(mcs_pair: str) -> int:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         connection.connect(str(endpoint))
         _require_worker_order_broker(connection)
+        yield connection
+
+
+def serve_worker_executor_stdio(mcs_pair: str) -> int:
+    """Keep App Server stdio inside its own authenticated Worker endpoint."""
+    with lease_worker_executor_connection(mcs_pair) as connection:
 
         def forward_input() -> None:
             try:

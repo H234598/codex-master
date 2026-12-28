@@ -58,6 +58,7 @@ from .fleet_runners import (
     validate_gemini_probe_model,
 )
 from .fleet_gemini_worker import open_gemini_worker_relay, run_gemini_worker_turn
+from .fleet_worker_executor_files import WorkerExecutorFiles
 from .selection import (
     FairnessLedger,
     ModelRole,
@@ -4083,8 +4084,7 @@ class FleetService:
         account_id: str,
         model: str,
         credential_binding_id: str,
-        declarations: tuple[dict[str, object], ...],
-        execute: Callable[[str, Mapping[str, object]], dict[str, object]],
+        files: WorkerExecutorFiles,
         tls_context: SSLContext,
         wait_for_capacity: Callable[[int], None],
         timeout_seconds: float,
@@ -4147,9 +4147,9 @@ class FleetService:
 
         return run_gemini_worker_turn(
             prompt,
-            declarations=declarations,
+            declarations=files.declarations(),
             generate=generate,
-            execute=execute,
+            execute=files.execute,
         )
 
     def _read_configured_secret_locked(
