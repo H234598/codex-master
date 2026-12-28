@@ -491,7 +491,10 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                         "command": "/usr/libexec/the-hive-agent-launcher",
                         "args": ["worker-order-mcp"],
                         "tool_timeout_sec": 910,
-                        "tools": {"submit_worker_order": {"approval_mode": "approve"}},
+                        "tools": {
+                            "submit_worker_order": {"approval_mode": "approve"},
+                            "read_worker_answer": {"approval_mode": "approve"},
+                        },
                     },
                 }
             if drift == "review":
