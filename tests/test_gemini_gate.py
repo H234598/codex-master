@@ -2,8 +2,6 @@ from __future__ import annotations
 
 import json
 import ssl
-import subprocess
-import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
@@ -12,7 +10,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from the_hive.fleet_headless import HeadlessProcessResult
 from the_hive.fleet_gemini_worker import run_gemini_worker_turn
 from the_hive.fleet_registry import (
     AuthKind,
@@ -30,7 +27,6 @@ from the_hive.fleet_runners import (
     FleetRunnerError,
     ProbeResult,
     ProviderErrorQuotaObservation,
-    parse_gemini_pool_completion,
 )
 from the_hive.fleet_service import FleetRateLimitError, FleetSecretError
 from the_hive.fleet_worker_executor_files import WorkerExecutorFiles
@@ -192,10 +188,7 @@ def _ready_pool_account(tmp_path: Path):
     return service, paths, account_id, binding
 
 
-def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_pool_secret_requires_matching_live_reservation(tmp_path: Path) -> None:
     service, paths, account_id, binding = _ready_pool_account(tmp_path)
     reservation = service.reserve_gemini_request(
         account_id, model="gemini-3-flash", pool_credential_binding_id=binding
@@ -205,80 +198,9 @@ def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
     with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
         service.read_gemini_pool_secret(replace(reservation, model="gemini-3-pro"))
 
-    monkeypatch.setenv("GOOGLE_API_KEY", "wrong-google-key")
-    monkeypatch.setenv("OPENAI_API_KEY", "wrong-openai-key")
-    monkeypatch.setenv("GEMINI_API_KEY", "ambient-gemini-key")
-    home = tmp_path / "pool-worker-home"
-    home.mkdir()
-    executable = tmp_path / "gemini-fixture"
-    executable.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        "assert sys.argv[1:] == ['--output-format','stream-json','--model','gemini-3-flash','--prompt','']\n"
-        "assert os.environ['GEMINI_API_KEY'] == 'fixture-api-key'\n"
-        "assert 'GOOGLE_API_KEY' not in os.environ and 'OPENAI_API_KEY' not in os.environ\n"
-        "assert os.environ['HOME'] == os.environ['GEMINI_CLI_HOME'] == os.getcwd()\n"
-        "assert sys.stdin.read() == 'worker task'\n"
-        "print(json.dumps({'type':'init','session_id':'11111111-1111-4111-8111-111111111111','model':'gemini-3-flash'}))\n"
-        "print(json.dumps({'type':'message','role':'assistant','content':'fixture complete'}))\n"
-        "print(json.dumps({'type':'result','status':'success','stats':{'input_tokens':2,'output_tokens':2}}))\n",
-        encoding="utf-8",
-    )
-    executable.chmod(0o700)
-    environments = []
-
-    def launch(argv, env):
-        environments.append(env)
-        return subprocess.run(
-            argv,
-            env=dict(env),
-            cwd=home,
-            input="worker task",
-            capture_output=True,
-            text=True,
-            timeout=5,
-            check=True,
-        )
-
-    completed = service.start_gemini_pool_runner(
-        reservation, executable=executable, home=home, launch=launch
-    )
-    observed = HeadlessProcessResult(
-        completed.returncode,
-        completed.stdout.encode(),
-        completed.stderr.encode(),
-        False,
-        False,
-        False,
-        False,
-    )
-    result = parse_gemini_pool_completion(observed, expected_model="gemini-3-flash")
-    assert result.response == "fixture complete"
-    assert result.model == reservation.model
-    with pytest.raises(FleetRunnerError, match="gemini_worker_model_mismatch"):
-        parse_gemini_pool_completion(observed, expected_model="gemini-3-pro")
-    for rejected in (
-        replace(observed, readers_alive=True),
-        replace(observed, stdout_truncated=True),
-        replace(observed, cancelled=True),
-        replace(observed, stdout=observed.stdout.replace(b'"success"', b'"error"')),
-        replace(
-            observed, stdout=observed.stdout + observed.stdout.splitlines()[1] + b"\n"
-        ),
-    ):
-        with pytest.raises(
-            FleetRunnerError, match="gemini_worker_completion_unverified"
-        ):
-            parse_gemini_pool_completion(rejected, expected_model="gemini-3-flash")
-    assert len(environments) == 1
-    assert not environments[0]
-
     (paths.secrets / f"{account_id}.secret").write_bytes(b"different-fixture-key")
     with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
-        service.start_gemini_pool_runner(
-            reservation, executable=executable, home=home, launch=launch
-        )
-    assert len(environments) == 1
+        service.read_gemini_pool_secret(reservation)
     service.release_gemini_request(reservation, outcome="provider_error")
     with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
         service.read_gemini_pool_secret(reservation)

@@ -515,61 +515,6 @@ def test_g_binding_evidence_never_creates_salt_or_mutates_registry(
     assert service.load().generation == 2
 
 
-def test_native_gemini_qualification_binds_existing_keys_in_place(
-    tmp_path: Path,
-) -> None:
-    first = _account(secret_state=SecretState.CONFIGURED)
-    second = replace(first, account_id="second")
-    snapshot = FleetSnapshot(1, 2, (first, second), ())
-    service, paths = _service(tmp_path, snapshot)
-    persisted_snapshot = service.registry_snapshot()
-    stored = paths.registry.read_bytes()
-    salt = paths.secrets / ".credential-binding-salt"
-    key_paths = tuple(
-        paths.secrets / f"{row.account_id}.secret" for row in snapshot.accounts
-    )
-    for path in key_paths:
-        path.write_bytes(b"synthetic-key-one")
-        path.chmod(0o600)
-    returned = []
-
-    def observe(source, bindings):
-        assert source == persisted_snapshot
-        returned.append(bindings)
-        return bindings
-
-    with pytest.raises(
-        fleet_service_module.FleetSecretError, match="credential_binding_unknown"
-    ):
-        service.qualify_native_gemini_credentials(
-            ("shared", "second"), expected_generation=2, callback=observe
-        )
-    assert not salt.exists()
-    assert not returned
-
-    key_paths[1].write_bytes(b"synthetic-key-two")
-    evidence = service.qualify_native_gemini_credentials(
-        ("shared", "second"), expected_generation=2, callback=observe
-    )
-    assert type(evidence) is MappingProxyType
-    assert set(evidence) == {"shared", "second"}
-    assert len(set(evidence.values())) == 2
-    assert salt.stat().st_mode & 0o777 == 0o600
-    before = salt.read_bytes()
-    assert (
-        service.qualify_native_gemini_credentials(
-            ("shared", "second"), expected_generation=2, callback=observe
-        )
-        == evidence
-    )
-    assert salt.read_bytes() == before
-    assert paths.registry.read_bytes() == stored
-    assert [path.read_bytes() for path in key_paths] == [
-        b"synthetic-key-one",
-        b"synthetic-key-two",
-    ]
-
-
 def test_g_binding_evidence_returns_immutable_redacted_hmac_mapping(
     tmp_path: Path,
 ) -> None:

@@ -15,7 +15,6 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from unicodedata import category
-from uuid import UUID
 
 from .dynamic_teamlead import (
     DynamicTeamleadPlan,
@@ -38,10 +37,8 @@ from .fleet_headless import (
     HeadlessJob,
     HeadlessJobError,
     HeadlessJobRegistry,
-    HeadlessProcessResult,
     run_bounded_process,
 )
-from .worker_spawn_ledger import WORKER_ANSWER_MAX_BYTES
 
 
 MAX_GEMINI_LINE_BYTES = 1024 * 1024
@@ -519,34 +516,6 @@ def _plan_env(secret_env_name: str | None) -> frozenset[str]:
     )
 
 
-def _gemini_runner_plan(command: str, home: Path, model: str) -> RunnerPlan:
-    return RunnerPlan(
-        "headless_job",
-        (command, "--output-format", "stream-json", "--model", model, "--prompt", ""),
-        MappingProxyType(
-            {
-                "HOME": str(home),
-                "GEMINI_CLI_HOME": str(home),
-                "GEMINI_CLI_TRUST_WORKSPACE": "true",
-            }
-        ),
-        _plan_env("GEMINI_API_KEY"),
-        "GEMINI_API_KEY",
-    )
-
-
-def build_gemini_pool_runner_plan(
-    executable: Path, *, home: Path, model: str
-) -> RunnerPlan:
-    """Build the existing Gemini command for a pool-selected, literal model."""
-
-    if not isinstance(home, Path) or not home.is_absolute() or model is None:
-        _fail("invalid_agent")
-    return _gemini_runner_plan(
-        _safe_executable(executable), home, validate_gemini_probe_model(model)
-    )
-
-
 def build_runner_plan(agent: AgentDescriptor, executable: Path) -> RunnerPlan:
     command = _safe_executable(executable)
     if not isinstance(agent, AgentDescriptor):
@@ -611,7 +580,27 @@ def build_runner_plan(agent: AgentDescriptor, executable: Path) -> RunnerPlan:
             if agent.model in {"auto", "auto-gemini-3", "flash-lite"}
             else agent.model
         )
-        return _gemini_runner_plan(command, agent.home, model)
+        return RunnerPlan(
+            "headless_job",
+            (
+                command,
+                "--output-format",
+                "stream-json",
+                "--model",
+                model,
+                "--prompt",
+                "",
+            ),
+            MappingProxyType(
+                {
+                    "HOME": str(agent.home),
+                    "GEMINI_CLI_HOME": str(agent.home),
+                    "GEMINI_CLI_TRUST_WORKSPACE": "true",
+                }
+            ),
+            _plan_env("GEMINI_API_KEY"),
+            "GEMINI_API_KEY",
+        )
     _fail("invalid_agent")
 
 
@@ -826,8 +815,6 @@ def _response_part(value: object) -> str | None:
 
 def _scan_gemini_jsonl(
     lines: Iterable[str],
-    *,
-    expected_worker_model: str | None = None,
 ) -> tuple[
     GeminiStreamResult | None,
     FleetRunnerError | None,
@@ -869,17 +856,6 @@ def _scan_gemini_jsonl(
         if raw is None:
             return None, FleetRunnerError("invalid_gemini_jsonl"), None, False
         event_type = raw.get("type")
-        if expected_worker_model is not None and (
-            complete
-            or ((event_count == 1) != (event_type == "init"))
-            or (event_type == "result" and raw.get("status") != "success")
-        ):
-            return (
-                None,
-                FleetRunnerError("gemini_worker_completion_unverified"),
-                None,
-                False,
-            )
         if event_type == "init":
             candidate_session_id = raw.get("session_id")
             candidate_model = raw.get("model")
@@ -887,13 +863,6 @@ def _scan_gemini_jsonl(
                 session_id = candidate_session_id
             if isinstance(candidate_model, str):
                 model = candidate_model
-            if expected_worker_model is not None and model != expected_worker_model:
-                return (
-                    None,
-                    FleetRunnerError("gemini_worker_model_mismatch"),
-                    None,
-                    False,
-                )
             last_event_class = "gemini_probe_stdout_event_init"
         elif event_type == "message":
             role = raw.get("role")
@@ -976,46 +945,6 @@ def parse_gemini_jsonl(lines: Iterable[str]) -> GeminiStreamResult:
     parsed, error, _event_class, _error_seen = _scan_gemini_jsonl(lines)
     if error is not None:
         raise error
-    return parsed
-
-
-def parse_gemini_pool_completion(
-    result: HeadlessProcessResult, *, expected_model: str
-) -> GeminiStreamResult:
-    """Validate terminal runner output before the worker owner records the answer."""
-
-    if (
-        type(result) is not HeadlessProcessResult
-        or type(expected_model) is not str
-        or result.returncode != 0
-        or result.timed_out
-        or result.cancelled
-        or result.readers_alive
-        or result.stdout_truncated
-    ):
-        _fail("gemini_worker_completion_unverified")
-    try:
-        lines = result.stdout.decode("utf-8").splitlines()
-    except UnicodeDecodeError:
-        raise FleetRunnerError("invalid_gemini_jsonl") from None
-    parsed, error, _, _ = _scan_gemini_jsonl(
-        lines, expected_worker_model=validate_gemini_probe_model(expected_model)
-    )
-    if error is not None:
-        raise error
-    if (
-        parsed is None
-        or parsed.error is not None
-        or not parsed.response.strip()
-        or len(parsed.response.encode("utf-8")) > WORKER_ANSWER_MAX_BYTES
-        or parsed.session_id is None
-    ):
-        _fail("gemini_worker_completion_unverified")
-    try:
-        if str(UUID(parsed.session_id)) != parsed.session_id:
-            _fail("gemini_worker_completion_unverified")
-    except ValueError:
-        raise FleetRunnerError("gemini_worker_completion_unverified") from None
     return parsed
 
 
