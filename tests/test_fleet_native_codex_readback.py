@@ -242,6 +242,42 @@ def test_teamlead_turn_readback_preserves_only_notifications_after_completion(ke
     assert buffered == b""
 
 
+@pytest.mark.parametrize(("status", "duplicate", "expected"), [
+    ("completed", False, ["Final answer"]),
+    ("completed", True, []),
+    ("failed", False, []),
+    ("interrupted", False, []),
+])
+def test_worker_answer_is_captured_only_from_its_completed_turn(kernel_credentials, status, duplicate, expected):
+    from the_hive.fleet_native_codex_readback import wait_managed_worker_turn
+
+    def message(text, *, turn="assigned", phase="final_answer"):
+        return {"method": "item/completed", "params": {
+            "threadId": "worker", "turnId": turn,
+            "item": {"type": "agentMessage", "phase": phase, "text": text},
+        }}
+
+    notifications = [
+        message("Foreign answer", turn="other"),
+        message("Interim commentary", phase="commentary"),
+        message("Final answer"),
+    ]
+    if duplicate:
+        notifications.append(message("Conflicting final answer"))
+    notifications.append({"method": "turn/completed", "params": {
+        "threadId": "worker", "turn": {"id": "assigned", "status": status},
+    }})
+    channel, peer = socket.socketpair()
+    captured = []
+    with channel, peer:
+        assert wait_managed_worker_turn(
+            channel, kernel_credentials, "worker",
+            NativeCodexReviewTurn("assigned", tuple(notifications), b""),
+            cancelled=Event(), on_completed_answer=captured.append,
+        ) == ((), b"")
+    assert captured == expected
+
+
 def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(kernel_credentials):
     from contextlib import nullcontext
     from the_hive.fleet_native_codex_readback import NativeCodexManagedThread, submit_managed_teamlead_order

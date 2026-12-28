@@ -115,7 +115,9 @@ from the_hive.dynamic_teamlead_a3_runner import (
 from the_hive.dynamic_teamlead_a3_registry import (
     PreparedRootReviewAssignment,
     FleetV2RegistryOperations,
+    RootFleetV2RegistryError,
     RootFleetV2RegistryStore,
+    WorkerTerminalAnswer,
     _decode_pool_snapshot,
 )
 from the_hive.dynamic_teamlead_a3_runtime_provider import (
@@ -328,6 +330,7 @@ from the_hive.fleet_worker_order_ingress import (
     WORKER_ORDER_SOCKET,
     WORKER_ORDER_SOCKET_CONTEXT,
     read_worker_order_request,
+    send_worker_answer,
     send_worker_order_result,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
@@ -4156,6 +4159,7 @@ class _RootManagedAgentSession(_NonTransferable):
     review_input: str | None = dataclass_field(default=None, repr=False)
     collect_review: Callable[[Event], None] | None = None
     collect_worker: Callable[[Event], None] | None = None
+    worker_answer: WorkerTerminalAnswer | None = dataclass_field(default=None, repr=False)
     submit_worker_task: Callable[[], None] | None = None
     stop_failed_worker: Callable[[Pid1PostStart], None] | None = None
     confirm_worker_exit: Callable[[], None] | None = None
@@ -4235,6 +4239,7 @@ class _AcceptedWorkerOrder:
     pidfd: int
     owner: _RootManagedPoolSessions
     deadline_ns: int | None = None
+    read_answer: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -4316,7 +4321,7 @@ class _RootManagedPoolSessions:
                     limit=WORKER_ORDER_PACKET_MAX_BYTES,
                 )
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
-                order, request_deadline = read_worker_order_request(
+                order, request_deadline, read_answer = read_worker_order_request(
                     payload, now_ns=monotonic_ns(), maximum_deadline_ns=deadline_ns,
                 )
                 if WORKER_ORDER_REQUEST_ID.fullmatch(order.request_id) is None:
@@ -4324,7 +4329,7 @@ class _RootManagedPoolSessions:
             except (OSError, ValueError) as exc:
                 raise RootSystemBusError("root_worker_requester_unverified") from exc
             yield _AcceptedWorkerOrder(
-                order, teamlead_id, peer, pidfd, self, request_deadline,
+                order, teamlead_id, peer, pidfd, self, request_deadline, read_answer,
             )
 
     def _identify_worker_order_teamlead(self, peer: GatewaySocketPeer, pidfd: int) -> str:
@@ -5323,6 +5328,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
 
         def finish_after_start(
             worker: FleetDynamicWorkerPrincipalV2, use: UseLease, finish: Callable[[], WorkerUseCompletion],
+            session: _RootManagedAgentSession,
         ) -> WorkerUseCompletion:
             recorded.wait()
             if not running:
@@ -5332,6 +5338,11 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 _fail("root_agent_managed_cleanup_unconfirmed")
             _record_completed_worker(coordinator, reserved, completion)
             self._registry.retire_completed_worker(worker, completion)
+            if session.worker_answer is not None:
+                try:
+                    self._registry.publish_completed_worker_answer(worker, completion, session.worker_answer)
+                except RootFleetV2RegistryError as error:
+                    _report_control2_failure(error)
             return completion
 
         def execute_project(
@@ -5383,7 +5394,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     session.collect_worker = collect_after_recording
                 confirmation = self.adopt_worker_session(
                     coordinator.allocator, account.lease, account.receipt, session, activity,
-                    use=use, finish=partial(finish_after_start, worker, use, finish),
+                    use=use, finish=partial(finish_after_start, worker, use, finish, session),
                 )
                 if confirmation is not None:
                     submit_task = session.submit_worker_task
@@ -7447,6 +7458,7 @@ class HomeBrokerControlService(dbus.service.Object):
     def lease_worker_order_ingress(
         self, runtime_fd: int, broker_group: int, sessions: _RootManagedPoolSessions,
         dispatch: Callable[[_AcceptedWorkerOrder, int, ExitStack], dict[str, str]],
+        *, read_answer: Callable[[_AcceptedWorkerOrder, int], str | None] | None = None,
     ) -> Iterator[None]:
         """Serve orders alongside the regular control loop using the existing broker process."""
         from the_hive.native_mcp_service import _root_service_listener
@@ -7480,6 +7492,13 @@ class HomeBrokerControlService(dbus.service.Object):
                         reply_deadline = request.deadline_ns
                         if reply_deadline is None:
                             raise RootSystemBusError("root_worker_requester_unverified")
+                        if request.read_answer:
+                            if read_answer is None:
+                                _fail("root_worker_requester_unverified")
+                            answer = read_answer(request, reply_deadline)
+                            sessions.require_teamlead_origin(request.runtime_teamlead_id, request.peer, request.pidfd)
+                            send_worker_answer(connection, request.pidfd, answer, deadline_ns=reply_deadline)
+                            return
                         start_deadline = reply_deadline - reply_reserve_ns
                         if start_deadline <= monotonic_ns():
                             send_worker_order_result(
@@ -10152,6 +10171,12 @@ def _serve_installed_regular_v1(
             closing(_RootManagedPoolSessions(service._host)) as sessions,
             ExitStack() as ingress,
         ):
+            def read_worker_answer(request: _AcceptedWorkerOrder, expires: int) -> str | None:
+                approval = sessions.read_worker_assignment(request, deadline_ns=expires)
+                return registry.read_completed_worker_answer(
+                    request.order, teamlead_id=approval.teamlead.principal_id,
+                )
+
             def dispatch_worker(
                 request: _AcceptedWorkerOrder,
                 expires: int,
@@ -10273,8 +10298,14 @@ def _serve_installed_regular_v1(
                     def collect_worker(cancelled: Event) -> None:
                         if accepted is None:
                             _fail("root_worker_project_start_unverified")
+                        turn_id = accepted.turn_id
+
+                        def capture_answer(text: str) -> None:
+                            session.worker_answer = WorkerTerminalAnswer(session.thread.thread_id, turn_id, text)
+
                         wait_managed_worker_turn(
                             session.stream, credentials, session.thread.thread_id, accepted, cancelled=cancelled,
+                            on_completed_answer=capture_answer,
                         )
 
                     session.submit_worker_task = submit_task
@@ -10302,7 +10333,9 @@ def _serve_installed_regular_v1(
                 return outcome
 
             if _WORKER_OPENAI_RELAY_PATHS <= pins.keys():
-                ingress.enter_context(service.lease_worker_order_ingress(runtime_fd, broker_group, sessions, dispatch_worker))
+                ingress.enter_context(service.lease_worker_order_ingress(
+                    runtime_fd, broker_group, sessions, dispatch_worker, read_answer=read_worker_answer,
+                ))
             service.run_regular_v1_pool_starts(
                 helper, registry, read_usage, reserve,
                 sessions=sessions,

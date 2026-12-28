@@ -1035,6 +1035,8 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
         _readback_error()
     task = (
         "Übernimm dieses zugewiesene WorkPackage. "
+        "Die Bestätigung meldet den Start. Frage das Ergebnis bei Bedarf nach Abschluss "
+        "mit mcp__the_hive_worker_order.read_worker_answer und denselben Feldern ab. "
         "Rufe das direkte Werkzeug mcp__the_hive_worker_order.submit_worker_order mit diesen Feldern auf: "
     )
     task += order.encode().decode("utf-8")
@@ -1044,11 +1046,17 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
     )
 
 
-def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled, agent_pidfd=None):
+def wait_managed_worker_turn(
+    channel, credentials, thread_id, accepted, *, cancelled, agent_pidfd=None,
+    on_completed_answer: Callable[[str], None] | None = None,
+):
     """Wait for this turn's terminal event while the broker still owns the channel."""
     with _lease_exchange(channel, credentials, None, cancelled, agent_pidfd=agent_pidfd) as exchange:
         exchange._buffer.extend(accepted.buffered)
         pending = iter(accepted.notifications)
+        final = None
+        last_unclassified = None
+        ambiguous = False
         while True:
             event = next(pending, None)
             if event is None:
@@ -1066,7 +1074,28 @@ def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cance
                     _readback_error()
                 if turn.get("status") not in {"completed", "failed", "interrupted"}:
                     _readback_error()
+                answer = final if final is not None else last_unclassified
+                if (
+                    on_completed_answer is not None
+                    and turn["status"] == "completed"
+                    and not ambiguous
+                    and answer is not None
+                ):
+                    on_completed_answer(answer)
                 return tuple(pending), bytes(exchange._buffer)
+            if on_completed_answer is None or method != "item/completed" or params.get("turnId") != accepted.turn_id:
+                continue
+            item = params.get("item")
+            if type(item) is not dict or item.get("type") != "agentMessage":
+                continue
+            phase, answer = item.get("phase"), item.get("text")
+            if type(answer) is not str or not answer.strip():
+                continue
+            if phase == "final_answer":
+                ambiguous |= final is not None
+                final = answer
+            elif phase is None:
+                last_unclassified = answer
 
 
 def read_managed_review_result(

@@ -3218,7 +3218,8 @@ def test_native_worker_disk_denial_requires_confirmed_rollback(monkeypatch, roll
         assert len(requester_checks) == 3
 
 
-def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answer_query", [False, True])
+def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_path, monkeypatch, answer_query):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -3269,6 +3270,7 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
         rollback_done.set()
 
     def dispatch(request, deadline, rollback):
+        assert not answer_query and not request.read_answer
         assert request.owner is sessions and request.order == order
         assert request.runtime_teamlead_id == principal
         assert deadline == client_deadline - 10 * 10**9
@@ -3276,6 +3278,14 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
         dispatched.append(request.pidfd)
         rollback.callback(finish_rollback)
         return {"status": "not_started", "reason": "dynamic_worker_not_started"}
+
+    def read_answer(request, deadline):
+        assert answer_query and request.read_answer
+        assert request.owner is sessions and request.order == order
+        assert accepted_at < deadline <= accepted_at + 120 * 10**9
+        verify_origin(principal, request.peer, request.pidfd)
+        dispatched.append(request.pidfd)
+        return "Worker answer"
 
     def reply(connection, pidfd, status, *, deadline_ns):
         assert deadline_ns == client_deadline
@@ -3295,9 +3305,17 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
     monkeypatch.setattr(sessions, "require_teamlead_origin", verify_origin)
     context = root.GLib.MainContext.default()
     try:
-        with root.HomeBrokerControlService.lease_worker_order_ingress(broker, parent, group, sessions, dispatch):
+        with root.HomeBrokerControlService.lease_worker_order_ingress(
+            broker, parent, group, sessions, dispatch, read_answer=read_answer,
+        ):
             with ThreadPoolExecutor(max_workers=1) as client:
-                pending = client.submit(ingress.submit_worker_order, order, deadline_ns=client_deadline)
+                if answer_query:
+                    pending = client.submit(ingress._call_worker_order, {
+                        "name": ingress.WORKER_ANSWER_MCP_TOOL,
+                        "arguments": json.loads(order.encode()),
+                    })
+                else:
+                    pending = client.submit(ingress.submit_worker_order, order, deadline_ns=client_deadline)
                 pending.add_done_callback(lambda _: done.set())
                 wait_deadline = monotonic_ns() + 2_000_000_000
                 try:
@@ -3305,11 +3323,16 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
                         context.iteration(False)
                         done.wait(0.005)
                     assert done.is_set()
-                    assert pending.result(timeout=1) == "not_started"
+                    response = pending.result(timeout=1)
+                    if answer_query:
+                        assert response["structuredContent"] == {"status": "completed", "answer": "Worker answer"}
+                        assert response["isError"] is False
+                    else:
+                        assert response == "not_started"
                     assert not rollback_done.is_set()
                 finally:
                     permit_rollback_finish.set()
-        assert rollback_done.is_set()
+        assert rollback_done.is_set() is not answer_query
         assert len(dispatched) == 1
         with pytest.raises(OSError, match="Bad file descriptor"):
             real_fstat(dispatched[0])
