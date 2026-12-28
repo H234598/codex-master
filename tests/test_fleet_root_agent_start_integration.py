@@ -1722,10 +1722,19 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
 @pytest.mark.parametrize(
     "drift", [None, "boot", "request", "profile", "boot_approval",
               "worker", "worker_profile_drift", "worker_receipt_drift",
-              "worker_without_view", "worker_without_relay", "teamlead_with_worker_view"],
+              "worker_without_view", "worker_without_relay", "teamlead_with_worker_view",
+              "worker_shorter_start", "worker_wrong_relay_deadline",
+              "worker_shorter_relay_deadline", "teamlead_with_worker_deadline"],
 )
 def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drift, tmp_path, request):
     deadline = monotonic_ns() + 10_000_000_000
+    separate_deadlines = drift in {
+        "worker_shorter_start", "worker_wrong_relay_deadline",
+        "worker_shorter_relay_deadline", "teamlead_with_worker_deadline",
+    }
+    start_deadline = deadline - 1_000_000_000 if separate_deadlines else deadline
+    relay_deadline = start_deadline if drift == "worker_wrong_relay_deadline" else deadline
+    expected_relay_deadline = start_deadline - 1 if drift == "worker_shorter_relay_deadline" else deadline
     boot = "00000000-0000-0000-0000-000000000001"
     worker = drift is not None and drift.startswith("worker")
     principal = ("dw-" if worker else "tl-") + "1" * 32
@@ -1744,7 +1753,7 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
         )
     release_sha = sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest()
     relay = system_bus.OpenAICanaryRelayBinding(
-        "a" * 32, boot, release_sha, 17, deadline, managed=True,
+        "a" * 32, boot, release_sha, 17, relay_deadline, managed=True,
     )
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
     attempt._managed = True
@@ -1770,7 +1779,7 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
             row.lease_binding_reference,
         )
     attempt._activation_binding = object() if drift == "boot_approval" else None
-    attempt._deadline_ns = deadline
+    attempt._deadline_ns = start_deadline
     attempt._enforcement = object()
     attempt._stdio_cancelled = Event()
     attempt._stdio = system_bus._RootV1StdioHandoff(
@@ -1778,16 +1787,21 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
         None if drift == "worker_without_relay" else relay, 0o755, "e" * 64,
         worker_project=worker_project,
         worker_permissions=permissions,
+        worker_relay_deadline_ns=expected_relay_deadline if separate_deadlines else None,
     )
     pending = SimpleNamespace(logical_principal_id=principal, release=SPEC)
     sentinel = object()
     monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: "" if drift == "boot" else boot)
-    monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", lambda *_a, **_kw: sentinel)
+    def open_stdio(*_args, deadline_ns, **_kwargs):
+        assert deadline_ns == start_deadline
+        return sentinel
+
+    monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", open_stdio)
     monkeypatch.setattr(
         system_bus._RootAgentStartAttempt, "_lease_launcher_stdio",
         lambda _self, _binding, _stdio, _relay, listener: listener,
     )
-    if drift in {None, "worker"}:
+    if drift in {None, "worker", "worker_shorter_start"}:
         assert attempt._lease_stdio(pending) is sentinel
         assert checked == [True]
     else:
@@ -3383,12 +3397,28 @@ def test_pid1_worker_family_end_requires_a_stable_inactive_unit_without_processe
     assert enumerations == ([True] if outcome in {"empty", "remaining_child", "cleared_invocation"} else [])
 
 
+def test_worker_start_deadline_uses_the_earlier_account_lease(monkeypatch):
+    observed = datetime(2026, 12, 28, tzinfo=UTC)
+    monkeypatch.setattr(system_bus, "datetime", SimpleNamespace(now=lambda _zone: observed))
+    monkeypatch.setattr(system_bus, "monotonic_ns", lambda: 10_000_000_000)
+    order_deadline = 40_000_000_000
+    assert system_bus._worker_account_start_deadline(
+        order_deadline, observed + timedelta(seconds=5),
+    ) == 15_000_000_000
+    assert system_bus._worker_account_start_deadline(
+        order_deadline, observed + timedelta(seconds=60),
+    ) == order_deadline
+    with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_lease_expired"):
+        system_bus._worker_account_start_deadline(order_deadline, observed)
+
+
 @pytest.mark.parametrize(
     "role",
     (
         "teamlead", "scoped_teamlead", "scoped_teamlead_without_overlay",
         "worker", "worker_stale_auth", "worker_queen_proof",
         "worker_wrong_peer", "worker_without_overlay", "worker_grant_changed",
+        "worker_lease_expired", "worker_lease_elapsed_during_relay",
     ),
 )
 def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeypatch, tmp_path, role):
@@ -3471,6 +3501,9 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             ),
         )
     deadline = monotonic_ns() + 2_000_000_000
+    worker_start_deadline = deadline - 500_000_000 if is_worker else None
+    if role == "worker_lease_expired":
+        worker_start_deadline = monotonic_ns() - 1
     events = []
     relay_binding = system_bus.OpenAICanaryRelayBinding(
         proof.request_id, boot, sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest(),
@@ -3543,8 +3576,10 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             self._require_current = kwargs["managed_check"]
             assert _source is source
             assert kwargs["managed"] and kwargs["managed_request"] == proof.request_id
+            assert kwargs["deadline_ns"] == (worker_start_deadline or deadline)
             assert kwargs["stdio"].openai_relay == relay_binding
             assert kwargs["stdio"].worker_project == worker_project
+            assert kwargs["stdio"].worker_relay_deadline_ns == (deadline if is_worker else None)
 
         def run(self):
             assert events[-1] == "relay open"
@@ -3572,6 +3607,8 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             # Simulate the reserved Worker row disappearing after the first
             # check, while the actual start is still pending.
             harness.registry.snapshot = replace(harness.registry.snapshot, runtime_principals=())
+        if role == "worker_lease_elapsed_during_relay":
+            monkeypatch.setattr(system_bus, "monotonic_ns", lambda: worker_start_deadline)
         try:
             yield relay_binding
         finally:
@@ -3611,6 +3648,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             listener=object(), staged=staging, relay_assets=assets, runtime_directory=directory,
             broker_group=36, native_executable_mode=0o755, worker_project=worker_project,
             worker_permissions=worker_permissions, prepared_worker_use=prepared_use,
+            worker_start_deadline_ns=worker_start_deadline,
         )
 
     prepared_use = (
@@ -3624,7 +3662,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
 
     def bind_worker(self, use, running, *, binding, executor_listener, deadline_ns):
         assert self is proof and use is prepared_use and running is session
-        assert binding is source._binding and deadline_ns == deadline
+        assert binding is source._binding and deadline_ns == worker_start_deadline
         assert executor_listener is expected_executor_listener
         events.append("worktree bound")
         return bound_use
@@ -3635,6 +3673,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         "worker_queen_proof": "root_worker_project_start_unverified",
         "worker_wrong_peer": "root_worker_project_start_unverified",
         "worker_without_overlay": "pid1_worker_openai_overlay_unverified",
+        "worker_lease_expired": "root_worker_start_deadline_expired",
         "scoped_teamlead_without_overlay": "pid1_worker_openai_overlay_unverified",
     }
     if role in denial_reasons:
@@ -3642,8 +3681,12 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             run_start()
         assert not events
         return
-    if role == "worker_grant_changed":
-        with pytest.raises(system_bus.RootSystemBusError, match="root_worker_project_start_unverified"):
+    interrupted_start = {
+        "worker_grant_changed": "root_worker_project_start_unverified",
+        "worker_lease_elapsed_during_relay": "root_worker_start_deadline_expired",
+    }
+    if role in interrupted_start:
+        with pytest.raises(system_bus.RootSystemBusError, match=interrupted_start[role]):
             run_start()
         assert "runner started" not in events
         assert events[-4:] == ["jobs closed", "observe closed", "relay stopped", "relay closed"]
