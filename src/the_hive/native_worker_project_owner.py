@@ -339,17 +339,26 @@ def publish_operator_worker_order(
 
 def serve_capacity_child() -> int:
     """Keep the existing probe publication lock held through one broker effect."""
-    from the_hive.hive.hourly_probe import probe_capacity_guard
+    from the_hive.dynamic_teamlead_model_evidence import refresh_hourly_probe
+    from the_hive.hive.hourly_probe import probe_capacity_guard, read_probe_gate
 
-    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 2:
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 3:
         raise WorkerProjectHandoffError("worker_capacity_owner_unverified")
-    with socket.socket(fileno=int(sys.argv[1])) as channel, probe_capacity_guard(worker_capacity=True) as gate:
-        if not _worker_capacity_ready(gate):
-            channel.sendall(WORKER_CAPACITY_UNAVAILABLE)
-            return 0
-        channel.sendall(WORKER_CAPACITY_READY)
-        if channel.recv(1):
-            raise WorkerProjectHandoffError("worker_capacity_release_invalid")
+    descriptor, deadline_ns = map(int, sys.argv[1:])
+    if deadline_ns <= monotonic_ns():
+        raise WorkerProjectHandoffError("worker_capacity_owner_unverified")
+    with socket.socket(fileno=descriptor) as channel:
+        if read_probe_gate(worker_capacity=True)["reason_code"] in {"probe_red", "probe_stale"}:
+            # The service publishes under the same lock as the capacity guard.
+            # Refresh before acquiring that lock, then read the result under it.
+            refresh_hourly_probe(Path.home(), deadline_ns)
+        with probe_capacity_guard(worker_capacity=True) as gate:
+            if not _worker_capacity_ready(gate):
+                channel.sendall(WORKER_CAPACITY_UNAVAILABLE)
+                return 0
+            channel.sendall(WORKER_CAPACITY_READY)
+            if channel.recv(1):
+                raise WorkerProjectHandoffError("worker_capacity_release_invalid")
     return 0
 
 
@@ -369,7 +378,10 @@ def hold_operator_worker_capacity(
         supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         worker = run_worker_host_mount_operation(partial(
             subprocess.Popen,
-            [sys.executable, "-I", "-B", "-c", _CAPACITY_CHILD, str(image / "src"), str(child.fileno())],
+            [
+                sys.executable, "-I", "-B", "-c", _CAPACITY_CHILD, str(image / "src"),
+                str(child.fileno()), str(deadline_ns),
+            ],
             user=uid, group=gid, extra_groups=(), pass_fds=(child.fileno(),), cwd="/",
             env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

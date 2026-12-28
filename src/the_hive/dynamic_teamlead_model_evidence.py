@@ -178,6 +178,12 @@ def _start_user_unit(unit: str, home: Path, deadline_ns: int) -> None:
     )
 
 
+def refresh_hourly_probe(home: Path, deadline_ns: int) -> None:
+    """Refresh the existing service observation within a start request's budget."""
+    with suppress(subprocess.CalledProcessError):
+        _start_user_unit(_HOURLY_PROBE, home, deadline_ns - 15 * 10**9)
+
+
 def _check_usage_evidence(
     home: Path,
     deadline_ns: int,
@@ -271,8 +277,7 @@ def prepare_start_model_evidence(
         # A release transition can leave an older failed sample. Recheck once
         # for this request before deciding whether it may use model evidence.
         # A failed check can still publish the current blocking reason.
-        with suppress(subprocess.CalledProcessError):
-            _start_user_unit(_HOURLY_PROBE, home, deadline_ns - 15 * 10**9)
+        refresh_hourly_probe(home, deadline_ns)
         gate = read_probe_gate()
     if (
         gate["allowed"] is not True
