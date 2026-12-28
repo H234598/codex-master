@@ -363,6 +363,23 @@ def _pending_teamlead_registry_swap(
     return old_inode, replacement
 
 
+def _require_teamlead_worker_route_available(root: int, route: dict) -> None:
+    asset = _read_pool_state_asset(
+        root, _WORKER_CREDENTIAL_ENROLLMENT_PATH.name, max_bytes=_WORKER_CREDENTIAL_ENROLLMENT_MAX_BYTES,
+    )
+    if asset is None:
+        return
+    try:
+        enrollments = decode_worker_credential_enrollments(asset.member.data)
+    except (ValueError, RecursionError):
+        raise stage._InstallStageError(_TEAMLEAD_POOL_ERROR) from None
+    if worker_credential_route_conflicts(
+        enrollments, account_id=route["account_id"], profile_id=route["profile_id"],
+        usage_account_id=route["usage_account_id"], backend_account_sha256=route["backend_account_sha256"],
+    ):
+        raise stage._InstallStageError(_TEAMLEAD_POOL_ERROR)
+
+
 def _publish_prepared_teamlead_enrollment(
     root: int, journal: int, prepared: "_PlannedTeamleadPoolEnrollment", *,
     verify: Callable[[], None],
@@ -401,18 +418,7 @@ def _publish_prepared_teamlead_enrollment(
         "usage_account_id": evidence["usage_account_id"],
         "plan_sha256": sha256(host._encoded(evidence)).hexdigest(),
     }
-    worker_asset = _read_pool_state_asset(
-        root, _WORKER_CREDENTIAL_ENROLLMENT_PATH.name, max_bytes=_WORKER_CREDENTIAL_ENROLLMENT_MAX_BYTES,
-    )
-    try:
-        worker_enrollments = () if worker_asset is None else decode_worker_credential_enrollments(worker_asset.member.data)
-    except (ValueError, RecursionError):
-        raise stage._InstallStageError(error) from None
-    if worker_credential_route_conflicts(
-        worker_enrollments, account_id=route["account_id"], profile_id=route["profile_id"],
-        usage_account_id=route["usage_account_id"], backend_account_sha256=route["backend_account_sha256"],
-    ):
-        raise stage._InstallStageError(error)
+    _require_teamlead_worker_route_available(root, route)
 
     registry = _registry_asset(root)
     pin = stage._read_host_asset_pin(root, registry, _OWNER)
