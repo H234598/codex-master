@@ -126,6 +126,49 @@ def test_worker_return_checks_tracking_changes_against_the_original_config(
         assert store.finalize(binding, allow_tracking_append=True).code == expected
 
 
+@pytest.mark.parametrize("change", ("unrelated_tracking", "own_tracking", "other_config"))
+def test_native_worker_scope_checks_shared_git_metadata_before_binding(tmp_path: Path, change: str) -> None:
+    repository, worktree = _repository(tmp_path)
+    _git(worktree, "branch", "-m", "hive/worker")
+    state = tmp_path / "state"
+    worker = HeadlessWriteScopeStore(state, allow_unrelated_tracking_appends=True)
+    original = worker.create("a", repository, worktree, base_ref=None)
+
+    def append_tracking(branch: str) -> None:
+        _git(repository, "config", "--local", f"branch.{branch}.remote", "origin")
+        _git(repository, "config", "--local", f"branch.{branch}.merge", f"refs/heads/{branch}")
+
+    if change == "other_config":
+        _git(repository, "config", "--local", "core.ignorecase", "true")
+    else:
+        append_tracking("hive/worker" if change == "own_tracking" else "hive/independent")
+    options = {
+        "assignment_id": "assignment-1",
+        "provider_generation": 4,
+        "expected_attestation_id": original.attestation_id,
+    }
+
+    strict = HeadlessWriteScopeStore(state)
+    with pytest.raises(HeadlessWriteScopeFailure, match="headless_attestation_invalid"):
+        strict.bind("a", repository, ["README.md"], **options)
+    if change != "unrelated_tracking":
+        with pytest.raises(HeadlessWriteScopeFailure, match="headless_attestation_invalid"):
+            worker.bind("a", repository, ["README.md"], **options)
+        assert worker.available_worktree("a") == original
+        return
+
+    binding = worker.bind("a", repository, ["README.md"], **options)
+    append_tracking("hive/another")
+    with worker.producer_guard(binding):
+        pass
+    worker.revalidate(binding, repository, provider_generation=4)
+    worker.revalidate_running(binding, repository, provider_generation=4)
+    append_tracking("hive/worker")
+    with pytest.raises(HeadlessWriteScopeFailure, match="headless_attestation_invalid"):
+        with worker.producer_guard(binding):
+            pytest.fail("the bound branch configuration changed")
+
+
 def test_missing_attestation_keeps_headless_write_fail_closed(tmp_path: Path) -> None:
     repository, _worktree = _repository(tmp_path)
     store = HeadlessWriteScopeStore(tmp_path / "state")
