@@ -2281,6 +2281,7 @@ def scan_candidates(
     source_origins: WorktreeSourceOriginSnapshot | None = None,
 ) -> tuple[MaintenanceCandidate, ...]:
     """Preview only attested, inactive worktrees with measured age and size."""
+    native_protected = source_origins is not None and source_origins.native_references_active
     result = []
     for policy in projects:
         source = policy.source_root
@@ -2316,9 +2317,14 @@ def scan_candidates(
             if source_origins is not None and canonical != source:
                 # The preview enumerated a real directory at the exact source path.
                 raise WorktreeLifecycleError("worktree_binding_changed")
+            if source_origins is not None and native_protected and not reasons:
+                recorded = source_origins.protected_sources.get((canonical, info.st_dev, info.st_ino))
+                if recorded is not None:
+                    binding, use, rows = recorded
+                    temporary_producers = iter(rows)
             # A registration after snapshot capture can leave a protected miss
-            # in this preview. Any potentially bound source uses the fresh path.
-            if not (
+            # in this preview. A potentially eligible source uses the fresh path.
+            elif not native_protected and not (
                 source_origins is not None
                 and not reasons
                 and source_origins.excludes(canonical, info)
@@ -2349,6 +2355,8 @@ def scan_candidates(
                     reasons.append("maintenance_claim_active")
                 if ended_at is not None and ended_at > now:
                     reasons.append("runtime_end_time_in_future")
+                if native_protected:
+                    reasons.append("native_reference_active")
                 if not reasons and ended_at is not None:
                     age = now - ended_at
                     if age >= policy.inactive_seconds:
@@ -2408,6 +2416,19 @@ def scan_candidates(
                         continue
                     age = now - ended_at
                     if age < policy.temporary_age_seconds:
+                        continue
+                    if native_protected:
+                        result.append(
+                            MaintenanceCandidate(
+                                source=temp_path,
+                                reasons=("native_reference_active",),
+                                eligible=False,
+                                archive_root=archive_root,
+                                binding=binding,
+                                last_use_ended_at=ended_at,
+                                temporary=True,
+                            )
+                        )
                         continue
                     try:
                         entries = _tree_manifest(temp_path)

@@ -15,6 +15,7 @@ import secrets
 import stat
 import subprocess
 import time
+from types import MappingProxyType
 from typing import cast, TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -265,6 +266,11 @@ class WorktreeSourceOriginSnapshot:
 
     paths: frozenset[Path]
     directory_identities: frozenset[tuple[int, int]]
+    native_references_active: bool = False
+    protected_sources: Mapping[
+        tuple[Path, int, int],
+        tuple[WorktreeBinding, WorktreeUseStatus, tuple[Mapping[str, object], ...]] | None,
+    ] = field(default_factory=lambda: MappingProxyType({}))
 
     def excludes(self, source: Path, info: os.stat_result) -> bool:
         # A recorded ancestor can affect the nearest-Git-root lookup. An inode
@@ -3379,13 +3385,27 @@ class WorktreeLifecycleStore:
             document = self._read_locked()
         paths = set()
         directory_identities = set()
+        native_references_active = bool(document["native_references"])
+        protected = {}
         for row in document["worktrees"].values():
             # Rows without an origin also participate in fresh binding lookup.
             binding = _binding_from_payload(row["binding"])
             paths.add(binding.canonical_source_path)
             directory_identities.add((binding.device, binding.inode))
+            if native_references_active and row.get("origin") is not None:
+                # This evidence can only report a protected candidate. Paths
+                # still need the fresh binding checks before any claim.
+                key = (binding.canonical_source_path, binding.device, binding.inode)
+                protected[key] = None if key in protected else (
+                    binding,
+                    self._use_status_from_document(document, binding),
+                    self._temporary_producer_rows(document, binding),
+                )
         return WorktreeSourceOriginSnapshot(
-            frozenset(paths), frozenset(directory_identities)
+            frozenset(paths),
+            frozenset(directory_identities),
+            native_references_active=native_references_active,
+            protected_sources=MappingProxyType(protected),
         )
 
     def binding_for_source(self, source: Path) -> WorktreeBinding | None:

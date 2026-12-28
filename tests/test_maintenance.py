@@ -3597,6 +3597,73 @@ def test_preview_is_read_only_and_protects_missing_lifecycle_age(
     assert "lifecycle_or_source_unavailable" in preview[0].reasons
 
 
+def test_native_protection_preview_does_not_read_candidate_contents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import the_hive.maintenance as maintenance
+
+    source = tmp_path / "worktree"
+    temporary = tmp_path / "producer"
+    common = tmp_path / "common"
+    admin = common / "worktrees" / "worktree"
+    source.mkdir()
+    temporary.mkdir()
+    admin.mkdir(parents=True)
+    git_file = source / ".git"
+    commondir_file = admin / "commondir"
+    git_file.write_text(f"gitdir: {admin}\n")
+    commondir_file.write_text("../..\n")
+    info = source.stat()
+    binding = WorktreeBinding(
+        repository_id="repo:1:1",
+        canonical_source_path=source,
+        git_common_directory=common,
+        device=info.st_dev,
+        inode=info.st_ino,
+        mount_id=1,
+    )
+    document = lifecycle_module._empty_document()
+    document["native_references"].append({"reference_id": "native-opaque-pending", "created_at": 200})
+    tree = lifecycle_module._empty_tree(binding, {"attestation_id": "fixture"})
+    tree["use_history"].append({"event": "process_exit_observed", "observed_at": 100})
+    tree["temporary_producers"].append({"path": str(temporary), "ended_at": 100})
+    document["worktrees"][lifecycle_module._binding_key(binding)] = tree
+    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path, read_only=True))
+    monkeypatch.setattr(lifecycle, "_owner_entry", lambda *, read_only: nullcontext())
+    monkeypatch.setattr(lifecycle, "_read_locked", lambda: document)
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("The protected preview attempted to inspect candidate contents")
+
+    def reject_git_metadata(method):
+        def guarded(path, *args, **kwargs):
+            if Path(path) in (git_file, commondir_file):
+                pytest.fail(f"The protected preview accessed {path.name}")
+            return method(path, *args, **kwargs)
+        return guarded
+
+    monkeypatch.setattr(Path, "lstat", reject_git_metadata(Path.lstat))
+    monkeypatch.setattr(Path, "open", reject_git_metadata(Path.open))
+    monkeypatch.setattr(lifecycle_module, "_git_common_directory", forbidden)
+    monkeypatch.setattr(maintenance, "_git_layout", forbidden)
+    monkeypatch.setattr(maintenance, "_tree_manifest", forbidden)
+    monkeypatch.setattr(maintenance, "_allocated_bytes", forbidden)
+    worktree, producer = scan_candidates(
+        (ProjectPolicy(source, (tmp_path,), tmp_path / "archive"),),
+        lifecycle,
+        now=100 + 8 * 86400,
+        source_origins=lifecycle.source_origin_snapshot(),
+    )
+    assert (worktree.source, producer.source) == (source, temporary)
+    assert producer.temporary
+    for candidate in (worktree, producer):
+        assert candidate.binding == binding
+        assert candidate.last_use_ended_at == 100
+        assert candidate.reasons == ("native_reference_active",)
+        assert not candidate.eligible
+        assert candidate.source_manifest_sha256 is None
+
+
 def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrations(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
