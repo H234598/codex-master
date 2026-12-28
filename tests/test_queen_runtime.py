@@ -173,7 +173,8 @@ def test_root_starter_reads_the_matching_home_binding(tmp_path, route):
                 )
 
 
-def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path):
+def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path, monkeypatch):
+    from contextlib import ExitStack
     import socket
 
     uid = os.geteuid()
@@ -185,21 +186,72 @@ def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path):
     gcr.mkdir(mode=0o700)
     keyring = runtime / "keyring"
     keyring.mkdir(mode=0o700)
-    canonical = gcr / "ssh"
-    alias = keyring / "ssh"
+    legacy = gcr / "ssh"
+    customary = keyring / "ssh"
+    hidden = keyring / ".ssh"
+    keys = {}
+    observations = []
+
+    def identities(path, owner):
+        assert owner == uid
+        observations.append(path)
+        return keys.get(path)
+
+    monkeypatch.setattr(queen_launch, "_queen_ssh_agent_identities", identities)
     assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
-    with socket.socket(socket.AF_UNIX) as agent:
-        gcr_fd = os.open(gcr, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            agent.bind(f"/proc/self/fd/{gcr_fd}/ssh")
-        finally:
-            os.close(gcr_fd)
-        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(canonical)
-        alias.symlink_to("../gcr/ssh")
-        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(alias)
+    with ExitStack() as stack:
+        for path in (legacy, customary, hidden):
+            agent = stack.enter_context(socket.socket(socket.AF_UNIX))
+            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                agent.bind(f"/proc/self/fd/{directory}/{path.name}")
+            finally:
+                os.close(directory)
+
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+        keys[hidden] = frozenset()
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(hidden)
+        keys[legacy] = frozenset({b"one"})
+        observations.clear()
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(legacy)
+        assert observations == [customary, hidden, legacy]
+        keys[hidden] = frozenset({b"one", b"two"})
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(hidden)
+        keys[customary] = frozenset({b"other"})
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+        keys[customary] = keys[hidden]
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(customary)
         assert queen_launch._queen_ssh_agent_socket(runtime, uid + 1) is None
         runtime.chmod(0o750)
         assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+
+
+@pytest.mark.parametrize("exit_code, output_kind", [(0, "keys"), (0, "malformed"), (0, "empty"), (1, "empty"), (2, "empty")])
+@pytest.mark.parametrize("privileged", [False, True])
+def test_queen_ssh_agent_probe_preserves_public_keys_and_certificates(
+    tmp_path, monkeypatch, exit_code, output_kind, privileged
+):
+    uid, gid = 1000, 1001
+    monkeypatch.setattr(queen_launch.os, "geteuid", lambda: 0 if privileged else uid)
+    monkeypatch.setattr(queen_launch.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_gid=gid))
+    socket = tmp_path / "ssh"
+    key = b"ssh-ed25519 a2V5"
+    certificate = b"ssh-ed25519-cert-v01@openssh.com Y2VydA=="
+    key_output = key + b" one comment\n" + certificate + b" other comment\n" + key + b" duplicate\n"
+    output = {"keys": key_output, "malformed": key_output + b"invalid\n", "empty": b""}[output_kind]
+    run = Mock(return_value=subprocess.CompletedProcess(["ssh-add"], exit_code, stdout=output))
+    monkeypatch.setattr(queen_launch.subprocess, "run", run)
+    expected = None
+    if output_kind == "keys":
+        expected = frozenset({key, certificate})
+    elif exit_code == 1:
+        expected = frozenset()
+    assert queen_launch._queen_ssh_agent_identities(socket, uid) == expected
+    assert run.call_args.args[0] == ["/usr/bin/ssh-add", "-L"]
+    assert run.call_args.kwargs["env"]["SSH_AUTH_SOCK"] == str(socket)
+    assert run.call_args.kwargs["user"] == (uid if privileged else None)
+    assert run.call_args.kwargs["group"] == (gid if privileged else None)
+    assert run.call_args.kwargs["extra_groups"] == (() if privileged else None)
 
 
 def test_queen_launch_pins_each_release_without_replacing_the_home_configuration(

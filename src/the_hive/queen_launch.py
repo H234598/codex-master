@@ -393,22 +393,75 @@ def _queen_home_owner(
     return account
 
 
+def _queen_ssh_agent_identities(socket: Path, uid: int) -> frozenset[bytes] | None:
+    account = None
+    if os.geteuid() != uid:
+        try:
+            account = pwd.getpwuid(uid)
+        except KeyError:
+            return None
+    try:
+        result = subprocess.run(
+            ["/usr/bin/ssh-add", "-L"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={"SSH_AUTH_SOCK": str(socket), "LC_ALL": "C"},
+            timeout=1,
+            check=False,
+            user=uid if account is not None else None,
+            group=account.pw_gid if account is not None else None,
+            extra_groups=() if account is not None else None,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 1:
+        return frozenset()
+    if result.returncode:
+        return None
+    # A key and its certificate can share a fingerprint. Keep the public blobs.
+    identities = set()
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=2)
+        if (
+            len(fields) < 2
+            or re.fullmatch(rb"[A-Za-z0-9._+@-]+", fields[0]) is None
+            or re.fullmatch(rb"[A-Za-z0-9+/]+={0,2}", fields[1]) is None
+        ):
+            return None
+        identities.add(b" ".join(fields[:2]))
+    return frozenset(identities) if identities else None
+
+
 def _queen_ssh_agent_socket(runtime: Path, uid: int) -> str | None:
-    """Pass only the target account's desktop agent across the root launch."""
+    """Pass an owned, reachable agent which covers the current desktop key set."""
     try:
         directory = runtime.lstat()
     except OSError:
         return None
     if uid <= 0 or directory.st_uid != uid or directory.st_mode != (stat.S_IFDIR | 0o700):
         return None
-    for candidate in (runtime / "keyring/ssh", runtime / "gcr/ssh"):
+    usable = []
+    for candidate in (runtime / "keyring/ssh", runtime / "keyring/.ssh", runtime / "gcr/ssh"):
         try:
             target = candidate.resolve(strict=True)
             info = target.stat(follow_symlinks=False)
         except (OSError, RuntimeError):
             continue
         if target.is_relative_to(runtime) and info.st_uid == uid and stat.S_ISSOCK(info.st_mode):
-            return str(candidate)
+            identities = _queen_ssh_agent_identities(candidate, uid)
+            if identities is not None:
+                usable.append((candidate, info, identities))
+    # A default must not discard keys exposed by another usable desktop
+    # agent. A caller with a required fingerprint can select per SSH use.
+    all_keys = frozenset().union(*(identities for _, _, identities in usable))
+    for candidate, observed, identities in usable:
+        if identities == all_keys:
+            try:
+                if os.path.samestat(candidate.stat(), observed):
+                    return str(candidate)
+            except OSError:
+                continue
     return None
 
 
