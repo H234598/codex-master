@@ -373,6 +373,7 @@ class GeminiRequestReservation:
     model: str | None
     reservation_id: str
     expires_at_utc: str
+    pool_credential_binding_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -3198,7 +3199,11 @@ class FleetService:
                 models[model_key] = model_entry
             self._write_rate_limits(entries)
         return GeminiRequestReservation(
-            account_id, model_key, reservation_id, self._rate_text(expires)
+            account_id,
+            model_key,
+            reservation_id,
+            self._rate_text(expires),
+            pool_credential_binding_id,
         )
 
     def gemini_rate_status(
@@ -3946,24 +3951,79 @@ class FleetService:
             )
             if account is None:
                 raise FleetSecretError("invalid_account")
-            if account.secret_state is SecretState.MISSING:
-                raise FleetSecretError("secret_missing")
-            if account.secret_state is not SecretState.CONFIGURED:
-                raise FleetSecretError("secret_unavailable")
-            raw = self._io.read_bytes(
-                self._paths.secrets / f"{account.account_id}.secret",
-                MAX_SECRET_BYTES,
-                "secret_read_failed",
+            return self._decode_configured_secret(
+                self._read_configured_secret_locked(account)
             )
-            if raw is None:
-                raise FleetSecretError("secret_missing")
-            try:
-                secret = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                raise FleetSecretError("secret_read_failed") from None
-            if not 1 <= len(raw) <= MAX_SECRET_BYTES:
-                raise FleetSecretError("secret_read_failed")
-            return secret
+
+    def read_gemini_pool_secret(self, reservation: GeminiRequestReservation) -> str:
+        """Project the current credential for a live, exactly bound pool reservation."""
+
+        binding = reservation.pool_credential_binding_id
+        if not binding or reservation.model is None:
+            raise FleetSecretError("gemini_credential_unverified")
+        with self._io.lock():
+            current = self._load_registry()
+            account = next(
+                (
+                    row
+                    for row in current.accounts
+                    if row.account_id == reservation.account_id
+                ),
+                None,
+            )
+            if (
+                not isinstance(account, FleetAccountV2)
+                or not account.enabled
+                or account.provider is not Provider.GEMINI_API
+                or account.credential_binding_id != binding
+            ):
+                raise FleetSecretError("gemini_credential_unverified")
+            inflight = {
+                "reservation_id": reservation.reservation_id,
+                "expires_at_utc": reservation.expires_at_utc,
+            }
+            entry = self._load_rate_limits().get(account.account_id, {})
+            models = entry.get("models")
+            model = models.get(reservation.model) if isinstance(models, dict) else None
+            if (
+                entry.get("in_flight") != inflight
+                or not isinstance(model, dict)
+                or model.get("in_flight") != inflight
+                or not self._retry_after(self._rate_now(), reservation.expires_at_utc)
+            ):
+                raise FleetSecretError("gemini_reservation_unavailable")
+            raw = self._read_configured_secret_locked(account)
+            observed_binding = self._credential_binding_id_locked(
+                raw, allow_create_salt=False
+            )
+            if not hmac.compare_digest(binding, observed_binding):
+                raise FleetSecretError("gemini_credential_unverified")
+            return self._decode_configured_secret(raw)
+
+    def _read_configured_secret_locked(
+        self, account: FleetAccount | FleetAccountV2
+    ) -> bytes:
+        if account.secret_state is SecretState.MISSING:
+            raise FleetSecretError("secret_missing")
+        if account.secret_state is not SecretState.CONFIGURED:
+            raise FleetSecretError("secret_unavailable")
+        raw = self._io.read_bytes(
+            self._paths.secrets / f"{account.account_id}.secret",
+            MAX_SECRET_BYTES,
+            "secret_read_failed",
+        )
+        if raw is None:
+            raise FleetSecretError("secret_missing")
+        if not 1 <= len(raw) <= MAX_SECRET_BYTES:
+            raise FleetSecretError("secret_read_failed")
+        return raw
+
+    @staticmethod
+    def _decode_configured_secret(raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise FleetSecretError("secret_read_failed") from None
 
     def delete_account(
         self,

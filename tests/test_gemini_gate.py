@@ -19,7 +19,7 @@ from the_hive.fleet_registry import (
     SecretState,
 )
 from the_hive.fleet_runners import ProbeResult, ProviderErrorQuotaObservation
-from the_hive.fleet_service import FleetRateLimitError
+from the_hive.fleet_service import FleetRateLimitError, FleetSecretError
 
 
 NOW = datetime(2026, 8, 3, 12, tzinfo=timezone.utc)
@@ -143,6 +143,54 @@ def test_series_free_gemini_quota_checks_the_exact_route(
     )
     assert ticket.model == model
     service.release_gemini_request(ticket, outcome="completed")
+
+
+def test_pool_secret_requires_the_live_reservation_and_matching_sidecar(
+    tmp_path: Path,
+) -> None:
+    service, paths = _service(tmp_path, (), ())
+    account_id = "the-hive-4"
+    account = FleetAccountV2(
+        account_id,
+        "Gemini test account",
+        Provider.GEMINI_API,
+        AuthKind.API_KEY,
+        SecretState.MISSING,
+        LimitState.UNKNOWN,
+        True,
+        None,
+        None,
+        None,
+    )
+    service.commit_snapshot(
+        FleetSnapshotV2(2, 3, (account,), (), ()), expected_generation=2
+    )
+    service.set_secret(account_id, "fixture-api-key", expected_generation=3)
+    configured = service.registry_snapshot().accounts[0]
+    binding = configured.credential_binding_id
+    assert binding
+    ready = replace(
+        configured,
+        limit_state=LimitState.READY,
+        last_probe_at_utc=NOW.isoformat().replace("+00:00", "Z"),
+    )
+    service.commit_snapshot(
+        FleetSnapshotV2(2, 5, (ready,), (), ()), expected_generation=4
+    )
+    reservation = service.reserve_gemini_request(
+        account_id, model="gemini-3-flash", pool_credential_binding_id=binding
+    )
+    assert binding not in repr(reservation)
+    assert service.read_gemini_pool_secret(reservation) == "fixture-api-key"
+    with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
+        service.read_gemini_pool_secret(replace(reservation, model="gemini-3-pro"))
+
+    (paths.secrets / f"{account_id}.secret").write_bytes(b"different-fixture-key")
+    with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
+        service.read_gemini_pool_secret(reservation)
+    service.release_gemini_request(reservation, outcome="provider_error")
+    with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
+        service.read_gemini_pool_secret(reservation)
 
 
 def test_known_model_rpm_gate_rotates_to_ready_gemini_account_before_openai(
