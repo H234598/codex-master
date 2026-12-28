@@ -516,6 +516,34 @@ def _plan_env(secret_env_name: str | None) -> frozenset[str]:
     )
 
 
+def _gemini_runner_plan(command: str, home: Path, model: str) -> RunnerPlan:
+    return RunnerPlan(
+        "headless_job",
+        (command, "--output-format", "stream-json", "--model", model, "--prompt", ""),
+        MappingProxyType(
+            {
+                "HOME": str(home),
+                "GEMINI_CLI_HOME": str(home),
+                "GEMINI_CLI_TRUST_WORKSPACE": "true",
+            }
+        ),
+        _plan_env("GEMINI_API_KEY"),
+        "GEMINI_API_KEY",
+    )
+
+
+def build_gemini_pool_runner_plan(
+    executable: Path, *, home: Path, model: str
+) -> RunnerPlan:
+    """Build the existing Gemini command for a pool-selected, literal model."""
+
+    if not isinstance(home, Path) or not home.is_absolute() or model is None:
+        _fail("invalid_agent")
+    return _gemini_runner_plan(
+        _safe_executable(executable), home, validate_gemini_probe_model(model)
+    )
+
+
 def build_runner_plan(agent: AgentDescriptor, executable: Path) -> RunnerPlan:
     command = _safe_executable(executable)
     if not isinstance(agent, AgentDescriptor):
@@ -580,27 +608,7 @@ def build_runner_plan(agent: AgentDescriptor, executable: Path) -> RunnerPlan:
             if agent.model in {"auto", "auto-gemini-3", "flash-lite"}
             else agent.model
         )
-        return RunnerPlan(
-            "headless_job",
-            (
-                command,
-                "--output-format",
-                "stream-json",
-                "--model",
-                model,
-                "--prompt",
-                "",
-            ),
-            MappingProxyType(
-                {
-                    "HOME": str(agent.home),
-                    "GEMINI_CLI_HOME": str(agent.home),
-                    "GEMINI_CLI_TRUST_WORKSPACE": "true",
-                }
-            ),
-            _plan_env("GEMINI_API_KEY"),
-            "GEMINI_API_KEY",
-        )
+        return _gemini_runner_plan(command, agent.home, model)
     _fail("invalid_agent")
 
 

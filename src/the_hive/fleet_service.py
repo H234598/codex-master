@@ -46,6 +46,7 @@ from .fleet_runners import (
     ProbeProcessPhase,
     ProviderErrorQuotaObservation,
     ProbeResult,
+    build_gemini_pool_runner_plan,
     normalize_gemini_probe_diagnostic_code,
     normalize_gemini_probe_output_shape,
     normalize_gemini_probe_stdout_event_class,
@@ -3999,6 +4000,32 @@ class FleetService:
             if not hmac.compare_digest(binding, observed_binding):
                 raise FleetSecretError("gemini_credential_unverified")
             return self._decode_configured_secret(raw)
+
+    def start_gemini_pool_runner(
+        self,
+        reservation: GeminiRequestReservation,
+        *,
+        executable: Path,
+        home: Path,
+        launch: Callable[[tuple[str, ...], Mapping[str, str]], _T],
+    ) -> _T:
+        """Supply the exact command and credential to the worker owner's launcher."""
+
+        model = reservation.model
+        if model is None:
+            raise FleetSecretError("gemini_reservation_unavailable")
+        plan = build_gemini_pool_runner_plan(executable, home=home, model=model)
+        env = {
+            name: os.environ[name]
+            for name in ("PATH", "LANG", "LC_ALL", "TZ", "TERM")
+            if name in os.environ
+        }
+        env.update(plan.env)
+        env["GEMINI_API_KEY"] = self.read_gemini_pool_secret(reservation)
+        try:
+            return launch(plan.argv, MappingProxyType(env))
+        finally:
+            env.clear()
 
     def _read_configured_secret_locked(
         self, account: FleetAccount | FleetAccountV2
