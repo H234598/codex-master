@@ -997,7 +997,7 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
 
 
 @pytest.mark.parametrize("drift", (None, "pidfd", "main_pid", "invocation", "label"))
-@pytest.mark.parametrize("executor", (False, True))
+@pytest.mark.parametrize("executor", (False, True, "gemini"))
 def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp_path, drift, executor):
     from the_hive import fleet_agent_launcher
     from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
@@ -1014,15 +1014,27 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
     expected = WorkerRuntimeUse(ref, post, (2, 3))
     assert WorkerRuntimeUse.decode(expected.encode()) == expected
     identity = SimpleNamespace(agent_id=ref.principal_id, mcs_pair=mcs)
-    home = SimpleNamespace(identity=identity, release="released", executable="pinned program")
+    gemini = executor == "gemini"
+    executor_pin = root.AgentStartExecutablePin("/usr/libexec/the-hive-native-codex", "b" * 64)
+    home = SimpleNamespace(
+        identity=identity, release="released", executable="pinned program",
+        auth=boot._StagedGeminiWorkerHome(
+            ref.principal_id, root.DirectoryIdentity(2, 3, 0o40700), mcs,
+            boot.AgentStartGeminiSelection("gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low"),
+        ) if gemini else None,
+    )
     monkeypatch.setattr(boot._WorkerProjectHomeOrder, "decode", lambda raw: home)
     binary = tmp_path / "exe"
     binary.write_bytes(b"fixture")
     binary.chmod(0o755)
+    tool_binary = tmp_path / "executor" if gemini else binary
+    if gemini:
+        tool_binary.write_bytes(b"fixture executor")
+        tool_binary.chmod(0o755)
     checked = []
 
     def check_program(program, pin, mode):
-        assert os.path.samestat(os.fstat(program), binary.stat())
+        assert os.path.samestat(os.fstat(program), (tool_binary if pin == executor_pin else binary).stat())
         checked.append((pin, mode))
 
     monkeypatch.setattr(fleet_agent_launcher, "_check_v2_program", check_program)
@@ -1039,6 +1051,9 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
     def lease(callback, *args):
         if getattr(callback, "args", ())[:1] == ("exe",):
             with binary.open("rb") as program:
+                yield program.fileno()
+        elif callback is root._openat2 and args[1] == executor_pin.path.removeprefix("/"):
+            with tool_binary.open("rb") as program:
                 yield program.fileno()
         else:
             yield 37 if args else 36
@@ -1061,7 +1076,15 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
     @contextmanager
     def installed_authority(*args, **kwargs):
         with proc_pid(None, None) as runtime_fd:
-            yield SimpleNamespace(registry=registry, home_parent=42, runtime_fd=runtime_fd)
+            scope = boot.RegularV1Preparation(
+                "fixture", "fixture", "fixture", "v1", "fixture",
+                {"executable_path": executor_pin.path, "executable_mode": 0o755,
+                 "identity": {"executable_fingerprint": executor_pin.fingerprint}},
+            )
+            yield SimpleNamespace(
+                registry=registry, home_parent=42, runtime_fd=runtime_fd,
+                pid1_root=42, regular_scope=scope,
+            )
 
     monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", installed_authority)
     monkeypatch.setattr(boot, "read_worker_project_start", lambda *a, **k: ("worker", "receipt", "ticket"))
@@ -1080,7 +1103,7 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
 
     def bind_executor(observed, worker_fd, group_fd, workspace_fd, proof):
         assert (proof.permissions, proof.mcs_pair) == ("receipt", mcs)
-        assert os.path.samestat(os.fstat(proof.executable_fd), binary.stat())
+        assert os.path.samestat(os.fstat(proof.executable_fd), tool_binary.stat())
         assert os.path.samestat(os.fstat(proof.runtime_fd), tmp_path.stat())
         return bind(observed, worker_fd, group_fd, workspace_fd)
 
@@ -1095,7 +1118,9 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, tmp
     if drift is None:
         assert execute() == b"bound use"
         assert forwarded == [(expected, 31, 35, 37)]
-        assert checked == ([("pinned program", 0o755)] if executor else [])
+        assert checked == (
+            ([("pinned program", 0o755)] if executor else []) + ([(executor_pin, 0o755)] if gemini else [])
+        )
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_runtime_unverified"):
             execute()
@@ -1152,9 +1177,20 @@ def test_executor_admission_checks_the_held_worker_group_before_release(tmp_path
         os.close(descriptor)
 
 
-def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ("codex", "gemini", "gemini_with_auth", "gemini_wrong_grant"))
+def test_native_worker_home_publishes_only_the_bound_provider_configuration(tmp_path, monkeypatch, kind):
     boot = fleet_v1_boot_owner
     ticket = replace(_build_harness().ticket, phase=SpawnPhase.PROJECTED)
+    selected = boot.AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    )
+    if kind.startswith("gemini") and kind != "gemini_wrong_grant":
+        harness = _build_harness()
+        harness.port.coordinate(harness.ticket, harness.carrier)
+        ticket = replace(
+            harness.ledger.read(harness.ticket.request_id), phase=SpawnPhase.PROJECTED,
+            account_binding_digest=boot.gemini_worker_account_digest(selected),
+        )
     mcs_pair = "c1,c9"
     label = b"system_u:object_r:the_hive_agent_home_t:s0:c1,c9\0"
     destination = tmp_path / Path(boot.root.agent_start_home_path_for_mcs(mcs_pair)).name
@@ -1173,7 +1209,8 @@ def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, mo
     monkeypatch.setattr(boot, "_require_worker_home_parent", lambda fd: None)
     monkeypatch.setattr(boot, "LocalFleetHomeV2Filesystem", FixtureFilesystem)
     monkeypatch.setattr(boot, "_STATE_DIRECTORY_BACKING_ID", test_uid)
-    monkeypatch.setattr(boot, "_check_v2_staged_auth_file", lambda *args, **kwargs: None)
+    staged_checks = []
+    monkeypatch.setattr(boot, "_check_v2_staged_auth_file", lambda *args, **kwargs: staged_checks.append(args))
     monkeypatch.setattr(boot, "_worker_home_owner", lambda *args: b"owner")
     set_xattr, get_xattr = os.setxattr, os.getxattr
 
@@ -1188,6 +1225,11 @@ def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, mo
     monkeypatch.setattr(boot.os, "getxattr", get_test_xattr)
 
     def stage_auth(fd, home):
+        if kind.startswith("gemini"):
+            if kind == "gemini_with_auth":
+                with os.fdopen(os.open("auth.json", os.O_CREAT | os.O_WRONLY, 0o400, dir_fd=fd), "w") as unexpected:
+                    unexpected.write("fixture")
+            return boot._StagedGeminiWorkerHome("dw-" + "7" * 32, home, mcs_pair, selected)
         return boot._StagedV1CanaryAuth(
             boot.ProfileCredentialBinding("GPT1", "hmac-sha256:" + "a" * 64),
             home, mcs_pair, "b" * 64, "c" * 64,
@@ -1200,12 +1242,27 @@ def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, mo
 
     parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        boot._publish_worker_home(
-            parent, ticket, mcs_pair, stage_auth=stage_auth,
-            lease_publication=before_publication, require_current=lambda: None,
-        )
+        def publish():
+            return boot._publish_worker_home(
+                parent, ticket, mcs_pair, stage_auth=stage_auth,
+                lease_publication=before_publication, require_current=lambda: None,
+            )
+
+        if kind in {"gemini_with_auth", "gemini_wrong_grant"}:
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                publish()
+            assert list(tmp_path.iterdir()) == []
+            assert staged_checks == []
+            return
+        receipt = publish()
     finally:
         os.close(parent)
+    if kind == "gemini":
+        assert receipt.auth.selection == selected
+        assert set(p.name for p in destination.iterdir()) == {"AGENTS.md", boot.WORKER_EXECUTOR_CONFIG}
+        assert staged_checks == []
+    else:
+        assert len(staged_checks) == 1
     instructions = destination / "AGENTS.md"
     assert instructions.read_bytes() == boot.load_common_policy().common_bytes
     metadata = instructions.stat()
@@ -1329,6 +1386,89 @@ def test_expired_start_budget_reports_lost_home_slot_authority_first(gateway_liv
         namespace["require_slot"](ticket, projection)
 
 
+def test_native_gemini_home_commit_requires_the_projected_account_and_does_not_open_codex_credentials(monkeypatch):
+    from test_fleet_control_release_v2 import SPEC
+
+    boot = fleet_v1_boot_owner
+    selected = boot.AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    )
+    account = FleetAccountV2(
+        selected.account_id, "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+    )
+    harness = _build_harness()
+    original = harness.home_port.commit
+
+    def verify_gemini_home(current, projection, reservation):
+        ticket = replace(current, account_binding_digest=boot.gemini_worker_account_digest(selected))
+        ledger = _encode_state(replace(harness.backend.read(), tickets=(ticket,)))
+        snapshot = replace(harness.registry.snapshot, accounts=(account,))
+        identity = boot.root.BrokerIdentity(
+            harness.port.principal_id, 3, "c1,c9", "slot", 7, "a" * 64, "b" * 64, ticket.fence_epoch.value,
+        )
+        order = boot._WorkerHomeCommitOrder(
+            SPEC, snapshot.generation, identity, ticket.request_id, ticket.ledger_revision.value,
+            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), None,
+            lease_expires_at_utc=reservation._binding_input().lease.expires_at_utc.astimezone(UTC).isoformat(),
+            gemini_selection=selected,
+        )
+        assert boot._WorkerHomeCommitOrder.decode(order.encode()) == order
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+            boot._WorkerHomeCommitOrder.decode(replace(order, profile_id="GPT1").encode())
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+            boot._WorkerHomeCommitOrder.decode(replace(order, lease_expires_at_utc=None).encode())
+        registry = SimpleNamespace(
+            _lease_current_snapshot=lambda: nullcontext(snapshot),
+            _state=SimpleNamespace(_read_private_bytes_locked=lambda *_a, **_kw: ledger),
+        )
+        stamp = boot._FilesystemIdentity(2, 3, 0o40700, 65534, 65534, 1, 0, 0)
+        boot_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        published = []
+        enrolled = {account.account_id: selected.credential_binding_id}
+
+        def publish(parent, grant, pair, *, stage_auth, lease_publication, require_current):
+            assert (parent, grant.ticket_id, pair) == (2, ticket.ticket_id, identity.mcs_pair)
+            require_current()
+            with lease_publication():
+                staged = stage_auth(3, boot.root.DirectoryIdentity(2, 3, 0o40700))
+            published.append(staged)
+            return boot._CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot_id, stamp, staged)
+
+        with monkeypatch.context() as native:
+            authority = boot._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", None, (1000, 1000))
+            native.setattr(boot, "_lease_installed_worker_project_authority", lambda *_a, **_kw: nullcontext(authority))
+            native.setattr(boot, "_lease_worker_credentials", lambda *_a: pytest.fail("Codex credentials opened"))
+            native.setattr(boot, "_read_gemini_enrollments_locked", lambda _: (b"fixture", enrolled))
+            native.setattr(boot, "worker_service_unit_snapshot", lambda _: ("", "", "not-found"))
+            native.setattr(boot, "_publish_worker_home", publish)
+            native.setattr(boot.root, "_pid1_now", lambda _: 99)
+            native.setattr(boot, "_require_worker_home_parent", lambda _: None)
+            native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_a: True)
+            arguments = {
+                "operator_home": Path("/home/operator"), "operator_uid": 1000, "operator_gid": 1000,
+                "require_broker": lambda: None, "deadline_ns": 100,
+            }
+            wrong = replace(order, gemini_selection=replace(selected, reasoning="high"))
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                boot.commit_worker_home_once(wrong.encode(), **arguments)
+            assert published == []
+            raw = boot.commit_worker_home_once(order.encode(), **arguments)
+            committed = boot._CommittedWorkerHome.decode(raw)
+            assert committed.auth == published[0]
+            assert committed.auth.selection == selected
+            assert committed.auth.principal_id == identity.agent_id
+            enrolled.clear()
+            assert boot.commit_worker_home_once(order.encode(), **arguments) == boot._worker_home_rejection(
+                order.encode(), "Worker credential changed",
+            )
+            assert len(published) == 1
+        return original(current, projection, reservation)
+
+    object.__setattr__(harness.home_port, "commit", verify_gemini_home)
+    harness.port.coordinate(harness.ticket, harness.carrier)
+
+
 @pytest.mark.parametrize(("renewed", "profile_id"), ((False, "GPT2"), (True, "GPT1"), (True, "Worker_Profile")))
 def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch, renewed, profile_id):
     from test_fleet_control_release_v2 import SPEC
@@ -1399,6 +1539,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 yield SimpleNamespace(
                     profile=replace(registered, credential_binding_id=effective_profile.binding_id),
                     registered_profile=registered,
+                    gemini_selection=None,
                 ), current.lease_binding_reference
             finally:
                 held = False

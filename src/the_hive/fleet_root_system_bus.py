@@ -4792,10 +4792,11 @@ class _RootManagedPoolSessions:
 @dataclass(frozen=True, slots=True, repr=False)
 class _WorkerPoolReservation:
     account_id: str
-    profile: ProfileBinding
-    registered_profile: ProfileBinding
+    profile: ProfileBinding | None
+    registered_profile: ProfileBinding | None
     claim: object
     reservation: AccountReservation
+    gemini_selection: AgentStartGeminiSelection | None = None
 
 
 def _record_completed_worker(

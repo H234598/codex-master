@@ -78,11 +78,18 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_host_asset_pin,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
-from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
+from the_hive.fleet_home_broker_protocol import (
+    AgentStartGeminiSelection,
+    ManagedTeamleadEnrollment,
+    ManagedTeamleadSlot,
+    validate_agent_start_gemini_selection,
+)
 from the_hive.fleet_worker_executor_endpoint import WORKER_EXECUTOR_CONFIG, worker_executor_config
 from the_hive.fleet_worker_credential_enrollment import (
     GeminiWorkerEnrollmentRequest,
     WorkerCredentialEnrollment,
+    _read_gemini_enrollments_locked,
+    gemini_worker_account_digest,
     publish_gemini_worker_enrollment_locked,
     publish_worker_credential_enrollment_locked,
     read_worker_credential_enrollments_locked,
@@ -786,12 +793,53 @@ def _replace_regular_preparation(
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _StagedGeminiWorkerHome:
+    principal_id: str
+    home: root.DirectoryIdentity
+    mcs_pair: str
+    selection: AgentStartGeminiSelection
+
+    def __post_init__(self) -> None:
+        validate_agent_start_gemini_selection(self.selection, principal_id=self.principal_id)
+        root.agent_unit_name_for_mcs(self.mcs_pair)
+
+
+_WorkerHomeBinding = _StagedV1CanaryAuth | _StagedGeminiWorkerHome
+
+
+def _decode_worker_home_binding(fields: dict) -> _WorkerHomeBinding:
+    home = root.DirectoryIdentity(**fields["home"])
+    if "selection" in fields:
+        return _StagedGeminiWorkerHome(
+            fields["principal_id"], home, fields["mcs_pair"],
+            AgentStartGeminiSelection(**fields["selection"]),
+        )
+    auth = _StagedV1CanaryAuth(
+        ProfileCredentialBinding(**fields["profile"]), home, fields["mcs_pair"],
+        fields["auth_sha256"], fields["account_sha256"],
+    )
+    if any(root._UNIT_FILE_SHA256.fullmatch(item) is None for item in (auth.auth_sha256, auth.account_sha256)):
+        raise ValueError("root_worker_home_scope_unverified")
+    return auth
+
+
+def _check_worker_home_binding(
+    home_fd: int, auth: _WorkerHomeBinding, owner: tuple[int, int],
+) -> None:
+    if type(auth) is _StagedGeminiWorkerHome:
+        if not LocalFleetHomeV2Filesystem()._lstat_absent(home_fd, "auth.json"):
+            root._fail("root_worker_home_scope_unverified")
+    else:
+        _check_v2_staged_auth_file(home_fd, auth.auth_sha256, auth.mcs_pair, owner=owner)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _CommittedWorkerHome:
     ticket_id: str
     fence_epoch: FenceEpoch
     boot_id: str
     identity: _FilesystemIdentity
-    auth: _StagedV1CanaryAuth
+    auth: _WorkerHomeBinding
 
     def encode(self) -> bytes:
         return json.dumps(asdict(self), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -801,13 +849,9 @@ class _CommittedWorkerHome:
         try:
             data = json.loads(raw.decode("utf-8"))
             identity = _FilesystemIdentity(**data["identity"])
-            auth = data["auth"]
             result = cls(
                 data["ticket_id"], FenceEpoch(**data["fence_epoch"]), data["boot_id"], identity,
-                _StagedV1CanaryAuth(
-                    ProfileCredentialBinding(**auth["profile"]), root.DirectoryIdentity(**auth["home"]),
-                    auth["mcs_pair"], auth["auth_sha256"], auth["account_sha256"],
-                ),
+                _decode_worker_home_binding(data["auth"]),
             )
             if (
                 result.encode() != raw
@@ -819,8 +863,6 @@ class _CommittedWorkerHome:
                 or identity.mode != (stat.S_IFDIR | 0o700)
                 or (identity.uid, identity.gid) != (_STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID)
                 or result.auth.home != root.DirectoryIdentity(identity.device, identity.inode, identity.mode)
-                or any(root._UNIT_FILE_SHA256.fullmatch(item) is None
-                       for item in (result.auth.auth_sha256, result.auth.account_sha256))
             ):
                 raise ValueError
             return result
@@ -863,10 +905,11 @@ class _WorkerHomeCommitOrder:
     request_id: str
     ledger_revision: int
     lease_reference: str
-    profile_id: str
+    profile_id: str | None
     usage_account_id: str | None = None
     renewed_binding_id: str | None = None
     lease_expires_at_utc: str | None = None
+    gemini_selection: AgentStartGeminiSelection | None = None
 
     def encode(self) -> bytes:
         document = {
@@ -883,6 +926,8 @@ class _WorkerHomeCommitOrder:
             document["renewed_binding_id"] = self.renewed_binding_id
         if self.lease_expires_at_utc is not None:
             document["lease_expires_at_utc"] = self.lease_expires_at_utc
+        if self.gemini_selection is not None:
+            document["gemini_selection"] = asdict(self.gemini_selection)
         return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -891,8 +936,18 @@ class _WorkerHomeCommitOrder:
             fields = json.loads(raw.decode("utf-8"))
             manifest = fields.pop("release").encode("utf-8")
             fields["identity"] = root.BrokerIdentity(**fields["identity"])
+            if "gemini_selection" in fields:
+                fields["gemini_selection"] = AgentStartGeminiSelection(**fields["gemini_selection"])
             order = cls(decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]), **fields)
-            _valid_profile_id(order.profile_id)
+            if order.gemini_selection is None:
+                _valid_profile_id(order.profile_id)
+            else:
+                validate_agent_start_gemini_selection(order.gemini_selection, principal_id=order.identity.agent_id)
+                if (
+                    order.profile_id is not None or order.usage_account_id is not None
+                    or order.renewed_binding_id is not None or order.lease_expires_at_utc is None
+                ):
+                    raise ValueError
             if order.usage_account_id is not None:
                 _valid_profile_id(order.usage_account_id)
             if order.renewed_binding_id is not None:
@@ -948,9 +1003,9 @@ class _WorkerHomeCleanupOrder:
             raise root.RootSystemBusError("root_worker_home_scope_unverified") from exc
 
 
-def _read_worker_home_commit(
+def _read_worker_home_grant(
     snapshot: FleetSnapshotV2, ledger_bytes: bytes, order: _WorkerHomeCommitOrder,
-) -> tuple[WorkerSpawnTicketV2, str, ProfileCredentialBinding]:
+) -> WorkerSpawnTicketV2:
     state = _decode_worker_ledger(ledger_bytes)
     ticket = next((item for item in state.tickets if item.request_id == order.request_id), None)
     if (
@@ -964,6 +1019,13 @@ def _read_worker_home_commit(
         or any(row.principal_id == order.identity.agent_id for row in snapshot.runtime_principals)
     ):
         root._fail("root_worker_home_scope_unverified")
+    return ticket
+
+
+def _read_worker_home_commit(
+    snapshot: FleetSnapshotV2, ledger_bytes: bytes, order: _WorkerHomeCommitOrder,
+) -> tuple[WorkerSpawnTicketV2, str, ProfileCredentialBinding]:
+    ticket = _read_worker_home_grant(snapshot, ledger_bytes, order)
     matches = [
         row for row in snapshot.accounts
         if root._RootWorkerUsageProvider._digest("account", row.account_id) == ticket.account_binding_digest
@@ -972,6 +1034,26 @@ def _read_worker_home_commit(
         root._fail("root_worker_home_scope_unverified")
     account = matches[0]
     return ticket, account.account_id, ProfileCredentialBinding(order.profile_id, account.credential_binding_id)
+
+
+def _read_gemini_worker_home_commit(
+    registry: root.RootFleetV2RegistryStore,
+    snapshot: FleetSnapshotV2,
+    ledger_bytes: bytes,
+    order: _WorkerHomeCommitOrder,
+) -> WorkerSpawnTicketV2:
+    ticket = _read_worker_home_grant(snapshot, ledger_bytes, order)
+    selected = order.gemini_selection
+    if selected is None or ticket.account_binding_digest != gemini_worker_account_digest(selected):
+        root._fail("root_worker_home_scope_unverified")
+    account = next((row for row in snapshot.accounts if row.account_id == selected.account_id), None)
+    if (
+        account is None or not account.enabled or account.provider is not Provider.GEMINI_API
+        or account.auth_kind is not AuthKind.API_KEY or account.secret_state is not SecretState.CONFIGURED
+        or _read_gemini_enrollments_locked(registry)[1].get(selected.account_id) != selected.credential_binding_id
+    ):
+        raise _WorkerHomeNotPublished("Worker credential changed")
+    return ticket
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -984,7 +1066,7 @@ class _WorkerProjectHomeOrder:
     ticket_id: str
     fence_epoch: FenceEpoch
     boot_id: str
-    auth: _StagedV1CanaryAuth
+    auth: _WorkerHomeBinding
 
     def encode(self) -> bytes:
         return json.dumps({
@@ -1005,15 +1087,11 @@ class _WorkerProjectHomeOrder:
             fields = json.loads(raw.decode("utf-8"))
             manifest = fields["release"].encode("utf-8")
             release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
-            auth = fields["auth"]
             order = cls(
                 release, fields["snapshot_generation"], root.BrokerIdentity(**fields["identity"]),
                 fields["preparation_ref"], root._validate_executable_pin(root.AgentStartExecutablePin(**fields["executable"])),
                 fields["ticket_id"], FenceEpoch(fields["fence_epoch"]), fields["boot_id"],
-                _StagedV1CanaryAuth(
-                    ProfileCredentialBinding(**auth["profile"]), root.DirectoryIdentity(**auth["home"]),
-                    auth["mcs_pair"], auth["auth_sha256"], auth["account_sha256"],
-                ),
+                _decode_worker_home_binding(fields["auth"]),
             )
             if (
                 order.encode() != raw
@@ -1027,7 +1105,10 @@ class _WorkerProjectHomeOrder:
                 or order.identity.executable_fingerprint != order.executable.fingerprint
                 or order.identity.mcs_pair != order.auth.mcs_pair
                 or order.auth.home.mode != (stat.S_IFDIR | 0o700)
-                or any(root._UNIT_FILE_SHA256.fullmatch(item) is None for item in (order.auth.auth_sha256, order.auth.account_sha256))
+                or (
+                    type(order.auth) is _StagedGeminiWorkerHome
+                    and order.auth.principal_id != order.identity.agent_id
+                )
             ):
                 raise ValueError
             return order
@@ -1037,6 +1118,15 @@ class _WorkerProjectHomeOrder:
 
 def _encode_worker_project_home(binding: PendingStartBinding, home: object) -> bytes:
     if type(home) is not _CommittedWorkerHome or binding.home != home.auth.home:
+        root._fail("root_worker_home_scope_unverified")
+    if type(home.auth) is _StagedGeminiWorkerHome:
+        if (
+            binding.gemini_selection != home.auth.selection
+            or binding.codex_selection is not None
+            or binding.logical_principal_id != home.auth.principal_id
+        ):
+            root._fail("root_worker_home_scope_unverified")
+    elif binding.gemini_selection is not None:
         root._fail("root_worker_home_scope_unverified")
     return _WorkerProjectHomeOrder(
         binding.release, binding.snapshot_generation, binding.identity, binding.preparation_ref,
@@ -1059,6 +1149,13 @@ def _reopen_worker_project_home(
         or ticket.lease_binding_reference != worker.lease_binding_reference
     ):
         root._fail("root_worker_home_scope_unverified")
+    gemini = order.auth.selection if type(order.auth) is _StagedGeminiWorkerHome else None
+    if gemini is not None and (
+        order.auth.principal_id != worker.principal_id
+        or (gemini.model, gemini.reasoning) != (worker.model, worker.reasoning)
+        or ticket.account_binding_digest != gemini_worker_account_digest(gemini)
+    ):
+        root._fail("root_worker_home_scope_unverified")
     _require_worker_home_parent(parent_fd)
     mcs_pair = order.identity.mcs_pair
     name = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
@@ -1074,12 +1171,21 @@ def _reopen_worker_project_home(
             != _worker_home_owner(ticket, order.boot_id, order.auth)
         ):
             root._fail("root_worker_home_scope_unverified")
-        _check_v2_staged_auth_file(home_fd, order.auth.auth_sha256, mcs_pair, owner=(inspected.uid, inspected.gid))
+        _check_worker_home_binding(home_fd, order.auth, (inspected.uid, inspected.gid))
     binding = PendingStartBinding(
         order.release, generation, worker.principal_id, order.identity, order.auth.home, order.preparation_ref,
-        inspected.uid, inspected.gid, order.executable, root.AgentStartCodexSelection(worker.model, worker.reasoning),
+        inspected.uid, inspected.gid, order.executable,
+        root.AgentStartCodexSelection(worker.model, worker.reasoning) if gemini is None else None,
+        gemini_selection=gemini,
     )
     return binding, _CommittedWorkerHome(order.ticket_id, order.fence_epoch, order.boot_id, inspected, order.auth)
+
+
+def _worker_selection_matches(binding: PendingStartBinding, worker: FleetDynamicWorkerPrincipalV2) -> bool:
+    gemini = binding.gemini_selection
+    if gemini is None:
+        return binding.codex_selection == root.AgentStartCodexSelection(worker.model, worker.reasoning)
+    return binding.codex_selection is None and (gemini.model, gemini.reasoning) == (worker.model, worker.reasoning)
 
 
 def _require_worker_home_parent(parent_fd: int) -> None:
@@ -1135,7 +1241,7 @@ def _publish_installed_worker_slot_overlay(
         )
         if (
             binding.snapshot_generation != snapshot.generation
-            or binding.codex_selection != root.AgentStartCodexSelection(worker.model, worker.reasoning)
+            or not _worker_selection_matches(binding, worker)
             or home.ticket_id != worker.ticket_id
             or home.fence_epoch.value != worker.ticket_fence_epoch
         ):
@@ -1466,15 +1572,31 @@ def bind_worker_project_once(
             else:
                 from the_hive.fleet_agent_launcher import _check_v2_program
 
-                with process._lease(partial(os.open, "exe", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)) as program:
+                with (
+                    process._lease(partial(os.open, "exe", os.O_RDONLY | os.O_CLOEXEC, dir_fd=proc_fd)) as program,
+                    ExitStack() as executor_lease,
+                ):
                     executable = os.fstat(program)
                     mode = stat.S_IMODE(executable.st_mode)
                     if mode not in (0o555, 0o755):
                         root._fail("root_worker_runtime_unverified")
                     _check_v2_program(program, order.executable, mode)
+                    executor_program = program
+                    if type(order.auth) is _StagedGeminiWorkerHome:
+                        scope = authority.regular_scope
+                        if type(scope) is not RegularV1Preparation:
+                            root._fail("root_worker_executor_scope_unverified")
+                        executor_pin = root._validate_executable_pin(root.AgentStartExecutablePin(
+                            scope.inputs["executable_path"], scope.inputs["identity"]["executable_fingerprint"],
+                        ))
+                        executor_program = executor_lease.enter_context(process._lease(
+                            root._openat2, authority.pid1_root, executor_pin.path.removeprefix("/"),
+                            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        ))
+                        _check_v2_program(executor_program, executor_pin, scope.inputs["executable_mode"])
                     result = bind_executor(
                         observed, worker_fd, group_fd, workspace_fd, WorkerExecutorBinding(
-                            permissions, mcs_pair, program, authority.runtime_fd,
+                            permissions, mcs_pair, executor_program, authority.runtime_fd,
                         ),
                     )
                     if not os.path.samestat(executable, os.stat("exe", dir_fd=proc_fd)):
@@ -2461,12 +2583,15 @@ def commit_worker_home_once(
     lease_expiry = datetime.fromisoformat(order.lease_expires_at_utc) if order.lease_expires_at_utc else None
     with (
         _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority,
-        _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid) as (usage, credentials),
+        ExitStack() as credentials_lease,
     ):
+        if order.gemini_selection is None:
+            usage, credentials = credentials_lease.enter_context(
+                _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid)
+            )
         registry = authority.registry
         with registry._lease_current_snapshot() as snapshot:
             ledger_bytes = registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
-            ticket, account_ref, profile = _read_worker_home_commit(snapshot, ledger_bytes, order)
             unit = root.agent_unit_name_for_mcs(mcs_pair)
             parent_fd = authority.home_parent
 
@@ -2484,7 +2609,9 @@ def commit_worker_home_once(
 
             require_current()
 
-            def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
+            def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _WorkerHomeBinding:
+                if order.gemini_selection is not None:
+                    return _StagedGeminiWorkerHome(order.identity.agent_id, home, mcs_pair, order.gemini_selection)
                 try:
                     return credentials._materialize_worker_auth(qualification, profile, home_fd, home, mcs_pair=mcs_pair)
                 except CredentialAuthorityError as error:
@@ -2493,7 +2620,13 @@ def commit_worker_home_once(
                     raise
 
             try:
-                profile, qualification = _worker_home_credential(authority, order, usage, operator_uid, account_ref, profile)
+                if order.gemini_selection is None:
+                    ticket, account_ref, profile = _read_worker_home_commit(snapshot, ledger_bytes, order)
+                    profile, qualification = _worker_home_credential(
+                        authority, order, usage, operator_uid, account_ref, profile,
+                    )
+                else:
+                    ticket = _read_gemini_worker_home_commit(registry, snapshot, ledger_bytes, order)
                 committed = _publish_worker_home(
                     parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
                     lease_publication=nullcontext, require_current=require_live_publication,
@@ -2664,16 +2797,29 @@ def remote_worker_home_port(
                 raise _WorkerHomeNotPublished("Worker Home request was not sent") from error
             if reference != ticket.lease_binding_reference:
                 root._fail("root_worker_home_scope_unverified")
-            profile = ProfileCredentialBinding(selected.profile.profile_id, selected.profile.credential_binding_id)
+            gemini = selected.gemini_selection
+            profile = None
+            if gemini is None:
+                profile = ProfileCredentialBinding(selected.profile.profile_id, selected.profile.credential_binding_id)
+            elif (
+                selected.profile is not None or selected.registered_profile is not None
+                or gemini.account_id != selected.account_id
+                or gemini_worker_account_digest(gemini) != ticket.account_binding_digest
+            ):
+                root._fail("root_worker_home_scope_unverified")
             with provider._registry._lease_current_snapshot() as snapshot:
                 generation = snapshot.generation
             order = _WorkerHomeCommitOrder(
                 release, generation, projection, ticket.request_id, ticket.ledger_revision.value,
-                _lease_binding_reference_to_document(reference), profile.profile_id, selected.profile.usage_account_id,
+                _lease_binding_reference_to_document(reference),
+                profile.profile_id if profile is not None else None,
+                selected.profile.usage_account_id if profile is not None else None,
                 renewed_binding_id=(
-                    profile.binding_id if profile.binding_id != selected.registered_profile.credential_binding_id else None
+                    profile.binding_id if profile is not None
+                    and profile.binding_id != selected.registered_profile.credential_binding_id else None
                 ),
                 lease_expires_at_utc=account.lease.expires_at_utc.astimezone(UTC).isoformat(),
+                gemini_selection=gemini,
             )
             encoded = order.encode()
             with ExitStack() as transport:
@@ -2701,7 +2847,15 @@ def remote_worker_home_port(
                 or committed.fence_epoch != ticket.fence_epoch
                 or committed.boot_id != root._control2_boot_id()
                 or committed.auth.mcs_pair != projection.mcs_pair
-                or committed.auth.profile != profile
+            ):
+                root._fail("root_worker_home_scope_unverified")
+            if gemini is None:
+                if type(committed.auth) is not _StagedV1CanaryAuth or committed.auth.profile != profile:
+                    root._fail("root_worker_home_scope_unverified")
+            elif (
+                type(committed.auth) is not _StagedGeminiWorkerHome
+                or committed.auth.principal_id != projection.agent_id
+                or committed.auth.selection != gemini
             ):
                 root._fail("root_worker_home_scope_unverified")
             try:
@@ -2824,7 +2978,7 @@ def _commit_worker_home(
 
 def _publish_worker_home(
     parent_fd: int, ticket: WorkerSpawnTicketV2, mcs_pair: str,
-    *, stage_auth: Callable[[int, root.DirectoryIdentity], _StagedV1CanaryAuth],
+    *, stage_auth: Callable[[int, root.DirectoryIdentity], _WorkerHomeBinding],
     lease_publication: Callable[[], AbstractContextManager[None]],
     require_current: Callable[[], None],
 ) -> _CommittedWorkerHome:
@@ -2833,7 +2987,9 @@ def _publish_worker_home(
     if type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.PROJECTED:
         root._fail("root_worker_home_scope_unverified")
 
-    def seal_worker(home_fd: int, boot: str, auth: _StagedV1CanaryAuth) -> None:
+    def seal_worker(home_fd: int, boot: str, auth: _WorkerHomeBinding) -> None:
+        if type(auth) is _StagedGeminiWorkerHome and ticket.account_binding_digest != gemini_worker_account_digest(auth.selection):
+            root._fail("root_worker_home_scope_unverified")
         uid = gid = _STATE_DIRECTORY_BACKING_ID
         filesystem = LocalFleetHomeV2Filesystem()
         with filesystem.lease_written_file_at(
@@ -2853,11 +3009,11 @@ def _publish_worker_home(
 
 def _publish_managed_home(
     parent_fd: int, mcs_pair: str,
-    *, stage_auth: Callable[[int, root.DirectoryIdentity], _StagedV1CanaryAuth],
-    seal_home: Callable[[int, str, _StagedV1CanaryAuth], None],
+    *, stage_auth: Callable[[int, root.DirectoryIdentity], _WorkerHomeBinding],
+    seal_home: Callable[[int, str, _WorkerHomeBinding], None],
     lease_publication: Callable[[], AbstractContextManager[None]],
     require_current: Callable[[], None],
-) -> tuple[str, _FilesystemIdentity, _StagedV1CanaryAuth]:
+) -> tuple[str, _FilesystemIdentity, _WorkerHomeBinding]:
     """Stage an isolated Home, then publish it under its role owner's current lease."""
     target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
     require_current()
@@ -2877,14 +3033,14 @@ def _publish_managed_home(
         os.setxattr(home_fd, "security.selinux", label + b"\0")
         auth = stage_auth(home_fd, home)
         if (
-            type(auth) is not _StagedV1CanaryAuth
+            type(auth) not in (_StagedV1CanaryAuth, _StagedGeminiWorkerHome)
             or auth.home != home
             or auth.mcs_pair != mcs_pair
             or not filesystem._same_object(filesystem.identity_at(parent_fd, stage), original)
             or os.getxattr(home_fd, "security.selinux").rstrip(b"\0") != label
         ):
             root._fail("root_worker_home_scope_unverified")
-        _check_v2_staged_auth_file(home_fd, auth.auth_sha256, mcs_pair, owner=(uid, gid))
+        _check_worker_home_binding(home_fd, auth, (uid, gid))
         with filesystem.lease_written_file_at(
             home_fd, "AGENTS.md", load_common_policy().common_bytes, 0o600, uid, gid,
         ) as instructions:
@@ -2907,11 +3063,13 @@ def _publish_managed_home(
 
 
 def _worker_home_owner(
-    ticket: WorkerSpawnTicketV2, boot_id: str, auth: _StagedV1CanaryAuth | None = None,
+    ticket: WorkerSpawnTicketV2, boot_id: str, auth: _WorkerHomeBinding | None = None,
 ) -> bytes:
     fields = [ticket.ticket_id, ticket.fence_epoch.value, boot_id,
               _lease_binding_reference_to_document(ticket.lease_binding_reference)]
-    if auth is not None:
+    if type(auth) is _StagedGeminiWorkerHome:
+        fields.extend(("the-hive-worker-home/v3-gemini", asdict(auth)))
+    elif auth is not None:
         fields.extend(("the-hive-worker-home/v2", asdict(auth)))
     return sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
 
@@ -2957,10 +3115,10 @@ def _discard_worker_home(
     expected = committed.identity
     grave = f".hive-worker-home-retire-{mcs_pair}-{expected.device:x}-{expected.inode:x}"
     filesystem = LocalFleetHomeV2Filesystem()
-    owners = (
-        _worker_home_owner(ticket, committed.boot_id, committed.auth),
-        _worker_home_owner(ticket, committed.boot_id),
-    )
+    gemini = type(committed.auth) is _StagedGeminiWorkerHome
+    owners = {_worker_home_owner(ticket, committed.boot_id, committed.auth)}
+    if not gemini:
+        owners.add(_worker_home_owner(ticket, committed.boot_id))
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
     def require_owned(home_fd: int) -> None:
@@ -2986,10 +3144,13 @@ def _discard_worker_home(
         with _open_at(parent_fd, target, flags) as home_fd:
             require_owned(home_fd)
             names = set(os.listdir(home_fd))
-            if not grave_absent or "auth.json" not in names or names - {"auth.json", "AGENTS.md", WORKER_EXECUTOR_CONFIG}:
+            if (
+                not grave_absent or ("auth.json" in names) == gemini
+                or names - {"auth.json", "AGENTS.md", WORKER_EXECUTOR_CONFIG}
+            ):
                 root._fail("root_worker_home_scope_unverified")
             owner = (expected.uid, expected.gid)
-            _check_v2_staged_auth_file(home_fd, committed.auth.auth_sha256, mcs_pair, owner=owner)
+            _check_worker_home_binding(home_fd, committed.auth, owner)
             if "AGENTS.md" in names:
                 _check_unstarted_worker_instructions(home_fd, owner, mcs_pair)
             if WORKER_EXECUTOR_CONFIG in names:
@@ -3027,7 +3188,7 @@ def _publish_worker_project_views(
         )
         if (
             binding.snapshot_generation != snapshot.generation
-            or binding.codex_selection != root.AgentStartCodexSelection(worker.model, worker.reasoning)
+            or not _worker_selection_matches(binding, worker)
         ):
             root._fail("root_worker_project_start_unverified")
         mcs_pair = binding.identity.mcs_pair

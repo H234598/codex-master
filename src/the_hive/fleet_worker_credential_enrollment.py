@@ -12,6 +12,7 @@ from secrets import token_bytes
 from the_hive.codex_usage_credential_authority import _binding_id
 from the_hive.dynamic_teamlead import _valid_profile_id
 from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
+from the_hive.fleet_home_broker_protocol import AgentStartGeminiSelection
 from the_hive.fleet_registry import GEMINI_CREDENTIAL_BINDING_DOMAIN, _ACCOUNT_ID_RE
 from the_hive.hive.state import HiveStateError
 
@@ -20,6 +21,16 @@ _PATH = PurePosixPath("worker-credential-enrollments.json")
 _MAX_BYTES = 64 * 1024
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _GEMINI_PATH = PurePosixPath("worker-gemini-credential-enrollments.json")
+
+
+def gemini_worker_account_digest(selection: AgentStartGeminiSelection) -> str:
+    """Bind the account lease to the exact Gemini credential, model and reasoning."""
+    payload = json.dumps(
+        ["hive-gemini-worker", selection.account_id, selection.credential_binding_id,
+         selection.model, selection.reasoning],
+        separators=(",", ":"), ensure_ascii=True,
+    ).encode("ascii")
+    return "sha256:" + sha256(payload).hexdigest()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
