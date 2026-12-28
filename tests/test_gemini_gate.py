@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import ssl
 import subprocess
 import sys
 from dataclasses import replace
@@ -314,18 +315,22 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
             ),
         )
     )
+    tls_context = ssl.create_default_context()
 
-    def open_relay(request, *, timeout):
+    def open_relay(request, *, timeout, tls_context):
         assert request.full_url == (
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash:generateContent"
         )
         assert request.get_header("X-goog-api-key") == "fixture-api-key"
         assert timeout == 20
+        assert tls_context.check_hostname
         calls.append(json.loads(request.data))
         response = BytesIO(json.dumps(next(replies)).encode())
         response.status = 200
         response.geturl = lambda: request.full_url
         return response
+
+    monkeypatch.setattr("the_hive.fleet_service.open_gemini_worker_relay", open_relay)
 
     def read_title(name, arguments):
         assert (name, arguments) == ("read_title", {})
@@ -342,7 +347,7 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
         credential_binding_id=binding,
         declarations=declared,
         execute=read_title,
-        opener=open_relay,
+        tls_context=tls_context,
         wait_for_capacity=wait_for_capacity,
         timeout_seconds=20,
     )

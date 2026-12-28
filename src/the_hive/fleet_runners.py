@@ -1587,28 +1587,25 @@ def generate_gemini_worker_content(
     if len(body) > MAX_PROVIDER_RESPONSE_BYTES:
         _fail("gemini_worker_request_too_large")
     request = _gemini_generate_content_request(model, secret, body)
-    response = None
     try:
-        response = opener(request, timeout=timeout_seconds)
-        if response.status != 200:
-            _fail(
-                "account_limited" if response.status == 429 else "provider_unavailable"
-            )
-        raw = _provider_json_body(response, request.full_url)
+        with opener(request, timeout=timeout_seconds) as response:
+            if response.status != 200:
+                _fail(_gemini_worker_http_error(response.status))
+            raw = _provider_json_body(response, request.full_url)
     except HTTPError as exc:
-        code = {401: "auth_invalid", 403: "auth_invalid", 429: "account_limited"}.get(
-            exc.code, "provider_unavailable"
-        )
         exc.close()
-        raise FleetRunnerError(code) from None
+        raise FleetRunnerError(_gemini_worker_http_error(exc.code)) from None
     except (OSError, URLError, TimeoutError, _RedirectRejected):
         raise FleetRunnerError("provider_unavailable") from None
-    finally:
-        if response is not None:
-            response.close()
     if not isinstance(raw, dict):
         _fail("provider_response_invalid")
     return raw
+
+
+def _gemini_worker_http_error(status: int) -> str:
+    return {401: "auth_invalid", 403: "auth_invalid", 429: "account_limited"}.get(
+        status, "provider_unavailable"
+    )
 
 
 def _gemini_generate_content_request(model: str, secret: str, body: bytes) -> Request:

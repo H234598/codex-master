@@ -1,14 +1,66 @@
 """Stateless Gemini turns with tools supplied by the Worker project owner."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from http.client import HTTPException, HTTPResponse, HTTPSConnection
 import re
+import ssl
+from urllib.parse import urlsplit
+from urllib.request import Request
 
-from .fleet_runners import FleetRunnerError
+from .fleet_openai_canary_proxy import OPENAI_CANARY_LISTEN_ADDRESS
+from .fleet_runners import (
+    GEMINI_MODELS_URL,
+    FleetRunnerError,
+    validate_gemini_probe_model,
+)
 from .worker_spawn_ledger import WORKER_ANSWER_MAX_BYTES
 
 _FUNCTION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}")
 _MAX_REQUESTS = 8
 _MAX_CALLS_PER_RESPONSE = 8
+
+
+@contextmanager
+def open_gemini_worker_relay(
+    request: Request, *, timeout: float, tls_context: ssl.SSLContext
+) -> Iterator[HTTPResponse]:
+    """Tunnel the fixed Gemini request through the Worker slot's local relay."""
+
+    url = urlsplit(request.full_url)
+    endpoint = urlsplit(GEMINI_MODELS_URL)
+    model_prefix = endpoint.path + "/"
+    model_suffix = ":generateContent"
+    if (
+        (url.scheme, url.netloc) != (endpoint.scheme, endpoint.netloc)
+        or url.query
+        or url.fragment
+        or not url.path.startswith(model_prefix)
+        or not url.path.endswith(model_suffix)
+        or request.get_method() != "POST"
+        or not tls_context.check_hostname
+        or tls_context.verify_mode != ssl.CERT_REQUIRED
+        or tls_context.minimum_version < ssl.TLSVersion.TLSv1_2
+    ):
+        raise FleetRunnerError("gemini_worker_transport_unavailable")
+    validate_gemini_probe_model(url.path[len(model_prefix) : -len(model_suffix)])
+    proxy_host, proxy_port = OPENAI_CANARY_LISTEN_ADDRESS
+    connection = HTTPSConnection(
+        proxy_host, proxy_port, timeout=timeout, context=tls_context
+    )
+    connection.set_tunnel(endpoint.hostname, 443)
+    try:
+        connection.request(
+            "POST", url.path, body=request.data, headers=dict(request.header_items())
+        )
+        with connection.getresponse() as response:
+            # HTTPConnection does not follow redirects or populate geturl().
+            response.url = request.full_url
+            yield response
+    except (OSError, HTTPException):
+        raise FleetRunnerError("gemini_worker_transport_unavailable") from None
+    finally:
+        connection.close()
 
 
 def _model_response(

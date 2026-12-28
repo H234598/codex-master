@@ -13,7 +13,9 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path, PurePosixPath
+from ssl import SSLContext
 from types import MappingProxyType
 from typing import ContextManager, Mapping, TypeVar, cast
 
@@ -55,7 +57,7 @@ from .fleet_runners import (
     normalize_gemini_probe_process_phase,
     validate_gemini_probe_model,
 )
-from .fleet_gemini_worker import run_gemini_worker_turn
+from .fleet_gemini_worker import open_gemini_worker_relay, run_gemini_worker_turn
 from .selection import (
     FairnessLedger,
     ModelRole,
@@ -4083,7 +4085,7 @@ class FleetService:
         credential_binding_id: str,
         declarations: tuple[dict[str, object], ...],
         execute: Callable[[str, Mapping[str, object]], dict[str, object]],
-        opener: Callable[..., object],
+        tls_context: SSLContext,
         wait_for_capacity: Callable[[int], None],
         timeout_seconds: float,
     ) -> str:
@@ -4091,6 +4093,7 @@ class FleetService:
 
         if not credential_binding_id:
             raise FleetSecretError("gemini_credential_unverified")
+        opener = partial(open_gemini_worker_relay, tls_context=tls_context)
 
         def reserve() -> GeminiRequestReservation:
             return self.reserve_gemini_request(
