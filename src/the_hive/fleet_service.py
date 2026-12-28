@@ -47,6 +47,7 @@ from .fleet_runners import (
     ProviderErrorQuotaObservation,
     ProbeResult,
     build_gemini_pool_runner_plan,
+    generate_gemini_worker_content,
     normalize_gemini_probe_diagnostic_code,
     normalize_gemini_probe_output_shape,
     normalize_gemini_probe_stdout_event_class,
@@ -54,6 +55,7 @@ from .fleet_runners import (
     normalize_gemini_probe_process_phase,
     validate_gemini_probe_model,
 )
+from .fleet_gemini_worker import run_gemini_worker_turn
 from .selection import (
     FairnessLedger,
     ModelRole,
@@ -4071,6 +4073,81 @@ class FleetService:
             return launch(plan.argv, MappingProxyType(env))
         finally:
             env.clear()
+
+    def run_gemini_pool_turn(
+        self,
+        prompt: str,
+        *,
+        account_id: str,
+        model: str,
+        credential_binding_id: str,
+        declarations: tuple[dict[str, object], ...],
+        execute: Callable[[str, Mapping[str, object]], dict[str, object]],
+        opener: Callable[..., object],
+        wait_for_capacity: Callable[[int], None],
+        timeout_seconds: float,
+    ) -> str:
+        """Drive a Gemini Worker using the owner's relay and scoped tool executor."""
+
+        if not credential_binding_id:
+            raise FleetSecretError("gemini_credential_unverified")
+
+        def reserve() -> GeminiRequestReservation:
+            return self.reserve_gemini_request(
+                account_id,
+                model=model,
+                pool_credential_binding_id=credential_binding_id,
+            )
+
+        def generate(payload: dict[str, object]) -> dict[str, object]:
+            try:
+                reservation = reserve()
+            except FleetRateLimitError as error:
+                if error.retry_after_seconds <= 0:
+                    raise
+                wait_for_capacity(error.retry_after_seconds)
+                reservation = reserve()
+            outcome = "provider_error"
+            try:
+                try:
+                    response = generate_gemini_worker_content(
+                        payload,
+                        model=model,
+                        secret=self.read_gemini_pool_secret(reservation),
+                        opener=opener,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except FleetRunnerError as error:
+                    if error.code == "account_limited":
+                        outcome = "rate_limited"
+                    raise
+                usage = response.get("usageMetadata")
+                tokens = (
+                    [usage.get("promptTokenCount"), usage.get("candidatesTokenCount")]
+                    if isinstance(usage, dict)
+                    else [None, None]
+                )
+                prompt_tokens, answer_tokens = (
+                    count if type(count) is int and count >= 0 else None
+                    for count in tokens
+                )
+                self.record_gemini_usage(
+                    account_id,
+                    model=model,
+                    input_tokens=prompt_tokens,
+                    output_tokens=answer_tokens,
+                )
+                outcome = "completed"
+                return response
+            finally:
+                self.release_gemini_request(reservation, outcome=outcome)
+
+        return run_gemini_worker_turn(
+            prompt,
+            declarations=declarations,
+            generate=generate,
+            execute=execute,
+        )
 
     def _read_configured_secret_locked(
         self, account: FleetAccount | FleetAccountV2

@@ -1559,6 +1559,71 @@ def _gemini_generate_content_response_valid(raw: object) -> bool:
     return isinstance(raw.get("promptFeedback"), Mapping)
 
 
+def generate_gemini_worker_content(
+    payload: dict[str, object],
+    *,
+    model: str,
+    secret: str,
+    opener: Callable[..., object],
+    timeout_seconds: float,
+) -> dict[str, object]:
+    """Send one reserved request through the already qualified provider relay."""
+
+    model = validate_gemini_probe_model(model)
+    if not callable(opener) or not 0 < timeout_seconds <= MAX_HEADLESS_TIMEOUT_SECONDS:
+        _fail("gemini_worker_transport_unavailable")
+    if (
+        type(secret) is not str
+        or not secret
+        or not all(32 < ord(char) < 127 for char in secret)
+    ):
+        _fail("secret_invalid")
+    try:
+        body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError, RecursionError):
+        raise FleetRunnerError("gemini_worker_request_invalid") from None
+    if len(body) > MAX_PROVIDER_RESPONSE_BYTES:
+        _fail("gemini_worker_request_too_large")
+    request = _gemini_generate_content_request(model, secret, body)
+    response = None
+    try:
+        response = opener(request, timeout=timeout_seconds)
+        if response.status != 200:
+            _fail(
+                "account_limited" if response.status == 429 else "provider_unavailable"
+            )
+        raw = _provider_json_body(response, request.full_url)
+    except HTTPError as exc:
+        code = {401: "auth_invalid", 403: "auth_invalid", 429: "account_limited"}.get(
+            exc.code, "provider_unavailable"
+        )
+        exc.close()
+        raise FleetRunnerError(code) from None
+    except (OSError, URLError, TimeoutError, _RedirectRejected):
+        raise FleetRunnerError("provider_unavailable") from None
+    finally:
+        if response is not None:
+            response.close()
+    if not isinstance(raw, dict):
+        _fail("provider_response_invalid")
+    return raw
+
+
+def _gemini_generate_content_request(model: str, secret: str, body: bytes) -> Request:
+    return Request(
+        f"{GEMINI_MODELS_URL}/{quote(model, safe='')}:generateContent",
+        data=body,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "x-goog-api-key": secret,
+        },
+        method="POST",
+    )
+
+
 def probe_gemini_rest(
     secret: str,
     *,
@@ -1722,17 +1787,8 @@ def probe_gemini_rest(
             endpoint_role="generate_content",
         )
 
-    content_url = f"{GEMINI_MODELS_URL}/{quote(model, safe='')}:generateContent"
-    request = Request(
-        content_url,
-        data=body,
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "x-goog-api-key": secret,
-        },
-        method="POST",
-    )
+    request = _gemini_generate_content_request(model, secret, body)
+    content_url = request.full_url
     selected_opener = opener
     if selected_opener is None:
         selected_opener = build_opener(ProxyHandler({}), _RejectRedirectHandler()).open

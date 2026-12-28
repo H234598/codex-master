@@ -1,14 +1,17 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 
 from the_hive.fleet_headless import HeadlessProcessResult
+from the_hive.fleet_gemini_worker import run_gemini_worker_turn
 from the_hive.fleet_registry import (
     AuthKind,
     FleetAccount,
@@ -153,10 +156,7 @@ def test_series_free_gemini_quota_checks_the_exact_route(
     service.release_gemini_request(ticket, outcome="completed")
 
 
-def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _ready_pool_account(tmp_path: Path):
     service, paths = _service(tmp_path, (), ())
     account_id = "the-hive-4"
     account = FleetAccountV2(
@@ -186,6 +186,14 @@ def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
     service.commit_snapshot(
         FleetSnapshotV2(2, 5, (ready,), (), ()), expected_generation=4
     )
+    return service, paths, account_id, binding
+
+
+def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, paths, account_id, binding = _ready_pool_account(tmp_path)
     reservation = service.reserve_gemini_request(
         account_id, model="gemini-3-flash", pool_credential_binding_id=binding
     )
@@ -271,6 +279,114 @@ def test_pool_runner_requires_the_live_reservation_and_matching_sidecar(
     service.release_gemini_request(reservation, outcome="provider_error")
     with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
         service.read_gemini_pool_secret(reservation)
+
+
+def _reply(parts):
+    return {
+        "candidates": [
+            {"finishReason": "STOP", "content": {"role": "model", "parts": parts}}
+        ],
+        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+    }
+
+
+def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service, _, account_id, binding = _ready_pool_account(tmp_path)
+    declared = ({"name": "read_title", "parameters": {"type": "OBJECT"}},)
+    clock = [NOW]
+    monkeypatch.setattr(service, "_io", replace(service._io, utc_now=lambda: clock[0]))
+    calls = []
+    model_part = {
+        "functionCall": {"name": "read_title", "id": "tool-1", "args": {}},
+        "thoughtSignature": "fixture-signature",
+    }
+    replies = iter(
+        (
+            _reply([model_part]),
+            _reply(
+                [
+                    {"thought": True, "text": "internal fixture"},
+                    {"text": "Example heading"},
+                ]
+            ),
+        )
+    )
+
+    def open_relay(request, *, timeout):
+        assert request.full_url == (
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3-flash:generateContent"
+        )
+        assert request.get_header("X-goog-api-key") == "fixture-api-key"
+        assert timeout == 20
+        calls.append(json.loads(request.data))
+        response = BytesIO(json.dumps(next(replies)).encode())
+        response.status = 200
+        response.geturl = lambda: request.full_url
+        return response
+
+    def read_title(name, arguments):
+        assert (name, arguments) == ("read_title", {})
+        return {"title": "Example heading"}
+
+    def wait_for_capacity(seconds):
+        assert seconds == 60
+        clock[0] += timedelta(seconds=seconds)
+
+    answer = service.run_gemini_pool_turn(
+        "Read the title.",
+        account_id=account_id,
+        model="gemini-3-flash",
+        credential_binding_id=binding,
+        declarations=declared,
+        execute=read_title,
+        opener=open_relay,
+        wait_for_capacity=wait_for_capacity,
+        timeout_seconds=20,
+    )
+    assert answer == "Example heading"
+    assert len(calls) == 2
+    assert calls[1]["contents"][1:] == [
+        {"role": "model", "parts": [model_part]},
+        {
+            "role": "user",
+            "parts": [
+                {
+                    "functionResponse": {
+                        "name": "read_title",
+                        "id": "tool-1",
+                        "response": {"title": "Example heading"},
+                    }
+                }
+            ],
+        },
+    ]
+    assert calls[1]["tools"] == calls[0]["tools"]
+    usage = service.gemini_usage_status(account_id, model="gemini-3-flash")
+    assert (usage["rpd_observed"], usage["input_tokens_24h"]) == (2, 10)
+    rates = service._load_rate_limits()[account_id]
+    assert rates["in_flight"] is None
+    assert rates["models"]["gemini-3-flash"]["in_flight"] is None
+
+
+def test_http_worker_checks_the_whole_model_tool_batch_before_execution() -> None:
+    def no_execution(*_args):
+        pytest.fail("the invalid batch must be refused before any tool runs")
+
+    with pytest.raises(FleetRunnerError, match="gemini_worker_tool_call_denied"):
+        run_gemini_worker_turn(
+            "Read the title.",
+            declarations=({"name": "read_title"},),
+            generate=lambda _payload: _reply(
+                [
+                    {"functionCall": {"name": "read_title", "args": {}}},
+                    {"functionCall": {"name": "unknown_tool", "args": {}}},
+                ]
+            ),
+            execute=no_execution,
+        )
 
 
 def test_known_model_rpm_gate_rotates_to_ready_gemini_account_before_openai(
