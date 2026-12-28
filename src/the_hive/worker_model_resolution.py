@@ -1,15 +1,31 @@
 """Use the central Hive resolver with the exact tuples the Worker pool can run."""
 
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timedelta
 from hashlib import sha256
 import json
 
 from the_hive.agent_resolver import (
-    AgentClassPolicy, ModelPolicy, ResolutionDecision, ResolutionRequest, SelectionOption,
-    build_selection_offer, delegable_nonleadership_classes, policies_from_catalogs, resolve_agent_selection,
+    AgentClassPolicy,
+    ModelPolicy,
+    ResolutionDecision,
+    ResolutionRequest,
+    SelectionOption,
+    build_selection_offer,
+    delegable_nonleadership_classes,
+    policies_from_catalogs,
+    resolve_agent_selection,
 )
 from the_hive.dynamic_teamlead import ProfileBinding, rank_worker_account_profiles
-from the_hive.fleet_registry import FleetSnapshotV2
+from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+from the_hive.fleet_registry import (
+    AuthKind,
+    FleetSnapshotV2,
+    LimitState,
+    Provider,
+    SecretState,
+)
+from the_hive.fleet_runners import FleetRunnerError, validate_gemini_probe_model
 from the_hive.fleet_worker_assignment_handoff import WorkerSelectionPolicy
 from the_hive.hive.config import load_agent_class_catalog_snapshot_bytes
 from the_hive.hive.dispatch import WorkPackage
@@ -23,39 +39,163 @@ class WorkerPoolUnavailable(ValueError):
     """The current Worker pool cannot offer an assignment."""
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class QualifiedGeminiWorkerRoute:
+    """A model and credential qualified by the Gemini Fleet owner."""
+
+    account_id: str
+    credential_binding_id: str
+    model: str
+    reasoning: str
+    registry_generation: int
+    observed_at: datetime
+    expires_at: datetime
+
+
+def _gemini_worker_bindings(
+    snapshot: FleetSnapshotV2,
+    routes: tuple[QualifiedGeminiWorkerRoute, ...],
+    now: datetime,
+) -> dict[tuple[str, str], list[tuple[str, ...]]]:
+    accounts = {
+        row.account_id: row.credential_binding_id
+        for row in snapshot.accounts
+        if row.enabled
+        and row.provider is Provider.GEMINI_API
+        and row.auth_kind is AuthKind.API_KEY
+        and row.secret_state is SecretState.CONFIGURED
+        and row.limit_state is LimitState.READY
+        and row.credential_binding_id
+    }
+    bindings: dict[tuple[str, str], list[tuple[str, ...]]] = {}
+    seen: set[tuple[str, str, str]] = set()
+    for route in routes:
+        if (
+            type(route) is not QualifiedGeminiWorkerRoute
+            or type(route.registry_generation) is not int
+            or route.registry_generation != snapshot.generation
+            or not route.credential_binding_id
+            or accounts.get(route.account_id) != route.credential_binding_id
+            or type(route.observed_at) is not datetime
+            or type(route.expires_at) is not datetime
+            or route.observed_at.utcoffset() != timedelta()
+            or route.expires_at.utcoffset() != timedelta()
+            or not route.observed_at <= now < route.expires_at
+            or route.expires_at - route.observed_at > timedelta(hours=1)
+        ):
+            continue
+        try:
+            if route.model != validate_gemini_probe_model(route.model):
+                continue
+        except FleetRunnerError:
+            continue
+        key = (route.model, route.reasoning)
+        unique = (route.account_id, *key)
+        if unique in seen:
+            raise WorkerPoolUnavailable("worker_pool_gemini_binding_ambiguous")
+        seen.add(unique)
+        bindings.setdefault(key, []).append(
+            (
+                Provider.GEMINI_API.value,
+                route.account_id,
+                route.credential_binding_id,
+                route.observed_at.isoformat(),
+                route.expires_at.isoformat(),
+            )
+        )
+    return bindings
+
+
 def load_worker_selection_policy(
     policy: WorkerSelectionPolicy,
 ) -> tuple[tuple[AgentClassPolicy, ...], tuple[ModelPolicy, ...]]:
-    catalog = load_agent_class_catalog_snapshot_bytes(policy.classes_json.encode("utf-8")).classes
-    classes, models = policies_from_catalogs(catalog, load_model_policy_bytes(policy.models_json.encode("utf-8")))
+    catalog = load_agent_class_catalog_snapshot_bytes(
+        policy.classes_json.encode("utf-8")
+    ).classes
+    classes, models = policies_from_catalogs(
+        catalog, load_model_policy_bytes(policy.models_json.encode("utf-8"))
+    )
     allowed = delegable_nonleadership_classes("teamleiterin", catalog)
     return tuple(item for item in classes if item.class_id in allowed), models
 
 
 def resolve_worker_assignment(
-    package: WorkPackage, policy: WorkerSelectionPolicy,
-    classes: tuple[AgentClassPolicy, ...], models: tuple[ModelPolicy, ...],
-    snapshot: FleetSnapshotV2, usage: UsageEvidenceV2,
-    profiles: tuple[tuple[str, ProfileBinding], ...], *, principal_id: str, now: datetime,
+    package: WorkPackage,
+    policy: WorkerSelectionPolicy,
+    classes: tuple[AgentClassPolicy, ...],
+    models: tuple[ModelPolicy, ...],
+    snapshot: FleetSnapshotV2,
+    usage: UsageEvidenceV2,
+    profiles: tuple[tuple[str, ProfileBinding], ...],
+    *,
+    principal_id: str,
+    now: datetime,
+    gemini_routes: tuple[QualifiedGeminiWorkerRoute, ...] = (),
 ) -> WorkerResolutionEvidenceV2:
-    if not usage.generation_id:
+    if (
+        type(principal_id) is not str
+        or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(principal_id) is None
+    ):
+        raise WorkerPoolUnavailable("worker_pool_selection_unavailable")
+    gemini = _gemini_worker_bindings(snapshot, gemini_routes, now)
+    if not usage.generation_id and not gemini:
         raise WorkerPoolUnavailable("worker_pool_generation_unavailable")
-    available = frozenset(item.model_id for item in models if item.family in {"luna", "sol"})
-    classes = tuple(
-        item for item in classes if not item.allowed_model_ids or available.intersection(item.allowed_model_ids)
+    gpt = frozenset(
+        item.model_id
+        for item in models
+        if usage.generation_id and item.family in {"luna", "sol"}
     )
-    policy_offer = build_selection_offer(classes=classes, models=models, available_models=available)
+    gemini_models = {model for model, _ in gemini}
+    available = gpt | {
+        item.model_id
+        for item in models
+        if item.family == "gemini" and item.model_id in gemini_models
+    }
+    classes = tuple(
+        item
+        for item in classes
+        if not item.allowed_model_ids or available.intersection(item.allowed_model_ids)
+    )
+    policy_offer = build_selection_offer(
+        classes=classes, models=models, available_models=available
+    )
     defaults = {item.class_id: item.default_lifecycle for item in classes}
-    eligible: dict[SelectionOption, tuple[tuple[str, ProfileBinding], ...]] = {}
+    eligible: dict[SelectionOption, list[tuple[str, ...]]] = {}
     for option in policy_offer.options:
         if option.lifecycle != defaults[option.class_id]:
             continue
+        if option.model not in gpt:
+            bindings = gemini.get((option.model, option.reasoning))
+            if option.lifecycle == "ephemeral" and bindings:
+                eligible[option] = [
+                    (*binding, principal_id) for binding in sorted(bindings)
+                ]
+            continue
         candidate = ResolutionDecision(
-            option.class_id, option.lifecycle, option.model, option.reasoning, (), False, None, None, None, None,
+            option.class_id,
+            option.lifecycle,
+            option.model,
+            option.reasoning,
+            (),
+            False,
+            None,
+            None,
+            None,
+            None,
         )
-        accounts = rank_worker_account_profiles(snapshot, usage, profiles, candidate, principal_id=principal_id, now=now)
+        accounts = rank_worker_account_profiles(
+            snapshot, usage, profiles, candidate, principal_id=principal_id, now=now
+        )
         if accounts:
-            eligible[option] = accounts
+            eligible[option] = [
+                (
+                    account,
+                    profile.profile_id,
+                    profile.credential_binding_id,
+                    profile.metered_account_id,
+                )
+                for account, profile in accounts
+            ]
     if not eligible:
         raise WorkerPoolUnavailable("worker_pool_selection_unavailable")
 
@@ -63,21 +203,54 @@ def resolve_worker_assignment(
     complexity = package.resource_profile.get("complexity", "unknown")
     if type(complexity) is not str:
         raise ValueError("invalid_complexity")
-    request = ResolutionRequest(scope, complexity, required_capabilities=("tools", scope))
+    request = ResolutionRequest(
+        scope, complexity, required_capabilities=("tools", scope)
+    )
     admitted = frozenset(eligible)
     decision = resolve_agent_selection(
-        request, classes=classes, models=models, available_models=available, admitted_options=admitted,
+        request,
+        classes=classes,
+        models=models,
+        available_models=available,
+        admitted_options=admitted,
     )
-    offer = build_selection_offer(classes=classes, models=models, available_models=available, admitted_options=admitted)
-    accounts = eligible[SelectionOption(decision.class_id, decision.lifecycle, decision.model, decision.reasoning)]
+    offer = build_selection_offer(
+        classes=classes,
+        models=models,
+        available_models=available,
+        admitted_options=admitted,
+    )
+    accounts = eligible[
+        SelectionOption(
+            decision.class_id, decision.lifecycle, decision.model, decision.reasoning
+        )
+    ]
     policy_digest = policy.digest()
-    binding = json.dumps([
-        snapshot.generation, usage.generation_id, policy_digest, offer.generation,
-        package.workpackage_id, package.version, decision.class_id, decision.lifecycle, decision.model, decision.reasoning,
-        [(account, profile.profile_id, profile.credential_binding_id, profile.metered_account_id) for account, profile in accounts],
-    ], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    binding = json.dumps(
+        [
+            snapshot.generation,
+            usage.generation_id,
+            policy_digest,
+            offer.generation,
+            package.workpackage_id,
+            package.version,
+            decision.class_id,
+            decision.lifecycle,
+            decision.model,
+            decision.reasoning,
+            accounts,
+        ],
+        separators=(",", ":"),
+        ensure_ascii=False,
+    ).encode("utf-8")
     generation = Generation(snapshot.generation)
     return WorkerResolutionEvidenceV2(
-        decision, offer, offer.generation, "sha256:" + sha256(binding).hexdigest(),
-        generation, policy_digest, generation, FenceEpoch(snapshot.generation),
+        decision,
+        offer,
+        offer.generation,
+        "sha256:" + sha256(binding).hexdigest(),
+        generation,
+        policy_digest,
+        generation,
+        FenceEpoch(snapshot.generation),
     )

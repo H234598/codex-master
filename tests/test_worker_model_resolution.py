@@ -1,5 +1,6 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+import json
 from pathlib import Path
 
 import pytest
@@ -14,7 +15,7 @@ from the_hive.usage_snapshot import (
     PoolAuthorityV2, UsageEvidenceV2,
 )
 from the_hive.worker_model_resolution import (
-    WorkerPoolUnavailable, load_worker_selection_policy, resolve_worker_assignment,
+    QualifiedGeminiWorkerRoute, WorkerPoolUnavailable, load_worker_selection_policy, resolve_worker_assignment,
 )
 
 
@@ -69,6 +70,93 @@ def test_worker_resolution_uses_the_central_policy_and_qualified_pool_tuples(mod
     assert "gpt-6-astra" not in result.offer.models
     assert result.policy_digest == selection_policy.digest()
     validate_resolution_decision_offer(result.decision, result.offer)
-    stale = replace(usage, model_invocability=replace(usage.model_invocability, status="stale"))
-    with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
+    stale = replace(
+        usage, model_invocability=replace(usage.model_invocability, status="stale")
+    )
+    with pytest.raises(
+        WorkerPoolUnavailable, match="worker_pool_selection_unavailable"
+    ):
         resolve_worker_assignment(*args[:-2], stale, profiles, **kwargs)
+
+
+def test_qualified_gemini_route_is_independent_of_the_openai_publisher():
+    root = Path(__file__).resolve().parents[1]
+    classes_json = json.loads((root / "codex-agent-classes.json").read_text())
+    worker = next(
+        row for row in classes_json["classes"] if row["class_id"] == "arbeitsbiene"
+    )
+    worker["allowed_model_families"].append("gemini")
+    models_json = json.loads((root / "codex-model-policy.json").read_text())
+    model_id = "gemini-3-flash"
+    models_json["models"].append(
+        {
+            **models_json["models"][0],
+            "model_id": model_id,
+            "aliases": [],
+            "provider": "gemini",
+            "budget_key": "gemini",
+            "family": "gemini",
+            "rank": 30,
+            "reasoning_levels": ["low"],
+            "default_reasoning": "low",
+        }
+    )
+    policy = WorkerSelectionPolicy(json.dumps(classes_json), json.dumps(models_json))
+    classes, model_catalog = load_worker_selection_policy(policy)
+    binding = "hmac-sha256:" + "a" * 64
+    account = FleetAccountV2(
+        "gemini-project",
+        "Gemini test",
+        Provider.GEMINI_API,
+        AuthKind.API_KEY,
+        SecretState.CONFIGURED,
+        LimitState.READY,
+        True,
+        None,
+        None,
+        None,
+        credential_binding_id=binding,
+    )
+    snapshot = FleetSnapshotV2(2, 7, (account,), (), ())
+    usage = UsageEvidenceV2((), "unavailable", None, None)
+    package = replace(_workpackage(), resource_profile={"complexity": "simple"})
+    now = datetime.now(UTC)
+    route = QualifiedGeminiWorkerRoute(
+        account.account_id,
+        binding,
+        model_id,
+        "low",
+        snapshot.generation,
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+    )
+    args = (package, policy, classes, model_catalog, snapshot, usage, ())
+    result = resolve_worker_assignment(
+        *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(route,)
+    )
+    assert (
+        result.decision.model,
+        result.decision.reasoning,
+        result.decision.lifecycle,
+    ) == (
+        model_id,
+        "low",
+        "ephemeral",
+    )
+    validate_resolution_decision_offer(result.decision, result.offer)
+    other_worker = resolve_worker_assignment(
+        *args, principal_id="dw-" + "8" * 32, now=now, gemini_routes=(route,)
+    )
+    assert other_worker.capability_binding_digest != result.capability_binding_digest
+
+    for rejected in (
+        replace(route, credential_binding_id="hmac-sha256:" + "b" * 64),
+        replace(route, registry_generation=6),
+        replace(route, expires_at=now),
+    ):
+        with pytest.raises(
+            WorkerPoolUnavailable, match="worker_pool_generation_unavailable"
+        ):
+            resolve_worker_assignment(
+                *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(rejected,)
+            )
