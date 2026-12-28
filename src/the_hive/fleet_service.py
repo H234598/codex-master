@@ -3798,6 +3798,39 @@ class FleetService:
         expected_generation: int,
         callback: Callable[[FleetSnapshot, Mapping[str, str]], _T],
     ) -> _T:
+        return self._with_gemini_binding_evidence(
+            account_ids,
+            expected_generation=expected_generation,
+            callback=callback,
+            initialize_for_native_pool=False,
+        )
+
+    def qualify_native_gemini_credentials(
+        self,
+        account_ids: tuple[str, ...],
+        *,
+        expected_generation: int,
+        callback: Callable[[FleetSnapshot, Mapping[str, str]], _T],
+    ) -> _T:
+        """Bind existing API keys under the Fleet owner without exporting the keys."""
+
+        if self._read_only:
+            raise FleetSecretError("credential_binding_unknown")
+        return self._with_gemini_binding_evidence(
+            account_ids,
+            expected_generation=expected_generation,
+            callback=callback,
+            initialize_for_native_pool=True,
+        )
+
+    def _with_gemini_binding_evidence(
+        self,
+        account_ids: tuple[str, ...],
+        *,
+        expected_generation: int,
+        callback: Callable[[FleetSnapshot, Mapping[str, str]], _T],
+        initialize_for_native_pool: bool,
+    ) -> _T:
         if (
             type(account_ids) is not tuple
             or not account_ids
@@ -3825,12 +3858,14 @@ class FleetService:
                         type(account) is not FleetAccount
                         or account.provider is not Provider.GEMINI_API
                         or account.secret_state is not SecretState.CONFIGURED
+                        or (initialize_for_native_pool and not account.enabled)
                     ):
                         raise FleetSecretError("credential_binding_unknown")
                     selected.append(account)
 
-                self._credential_binding_salt_locked(allow_create=False)
-                bindings: dict[str, str] = {}
+                if not initialize_for_native_pool:
+                    self._credential_binding_salt_locked(allow_create=False)
+                secrets_by_account: dict[str, bytes] = {}
                 for account in selected:
                     secret_path = self._paths.secrets / f"{account.account_id}.secret"
                     before = self._credential_binding_salt_metadata(secret_path)
@@ -3848,10 +3883,20 @@ class FleetService:
                         or not 1 <= len(secret_bytes) <= MAX_SECRET_BYTES
                     ):
                         raise FleetSecretError("credential_binding_unknown")
-                    bindings[account.account_id] = self._credential_binding_id_locked(
-                        secret_bytes,
-                        allow_create_salt=False,
+                    secrets_by_account[account.account_id] = secret_bytes
+                if initialize_for_native_pool:
+                    if len(set(secrets_by_account.values())) != len(secrets_by_account):
+                        raise FleetSecretError("credential_binding_unknown")
+                    for secret_bytes in secrets_by_account.values():
+                        self._decode_configured_secret(secret_bytes)
+                    self._credential_binding_salt_locked()
+                bindings = {
+                    account_id: self._credential_binding_id_locked(
+                        secret_bytes, allow_create_salt=False
                     )
+                    for account_id, secret_bytes in secrets_by_account.items()
+                }
+                secrets_by_account.clear()
             except Exception:
                 raise FleetSecretError("credential_binding_unknown") from None
             return callback(current, MappingProxyType(bindings))
