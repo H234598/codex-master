@@ -186,6 +186,7 @@ def serve_gemini_worker_stream(
     mcs_pair: str,
     tls_context: SSLContext,
     allow_writes: bool,
+    instructions: str,
 ) -> None:
     """Run only the operations requested on the launcher's verified Root stream."""
 
@@ -249,6 +250,7 @@ def serve_gemini_worker_stream(
                         raise FleetRunnerError("gemini_worker_request_invalid")
                     payload = {
                         **payload,
+                        "systemInstruction": {"parts": [{"text": instructions}]},
                         "generationConfig": {
                             "thinkingConfig": {"thinkingLevel": selection.reasoning},
                         },

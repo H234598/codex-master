@@ -7,6 +7,7 @@ import os
 from secrets import token_hex
 import socket
 import ssl
+import stat
 import struct
 from typing import NoReturn
 
@@ -43,6 +44,7 @@ from the_hive.fleet_home_broker_system import SOCKET_PATH
 from the_hive.fleet_openai_canary_proxy import OPENAI_CANARY_LISTEN_ADDRESS
 from the_hive.fleet_openai_canary_relay_service import _restrict_tcp_connect_only
 from the_hive.fleet_v1_openai_stream_scope import receive_v1_proxy_permission
+from the_hive.hive_policy import MAX_COMMON_POLICY_BYTES
 
 _SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
 V1_STDIO_PATH = "/run/the-hive-home-broker/v1-stdio.sock"
@@ -267,6 +269,24 @@ def launch_prepared_v1(
     raise LauncherError("agent start native child returned")
 
 
+def _read_staged_gemini_policy(home_fd: int, pins: _AgentStartLocalPins) -> str:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open("AGENTS.md", flags, dir_fd=home_fd), "rb") as policy:
+        info = os.fstat(policy.fileno())
+        if (
+            info.st_mode != (stat.S_IFREG | 0o600)
+            or (info.st_uid, info.st_gid) != (pins.uid, pins.gid)
+            or info.st_nlink != 1
+            or not 1 <= info.st_size <= MAX_COMMON_POLICY_BYTES
+        ):
+            raise LauncherError("agent start Gemini policy unavailable")
+        data = policy.read(MAX_COMMON_POLICY_BYTES + 1)
+        current = os.fstat(policy.fileno())
+        if len(data) != info.st_size or current.st_ctime_ns != info.st_ctime_ns:
+            raise LauncherError("agent start Gemini policy unavailable")
+    return data.decode("utf-8")
+
+
 def launch_prepared_gemini(
     expected: AgentStartExpectation,
     *,
@@ -322,12 +342,13 @@ def launch_prepared_gemini(
                 agent_start_home_path_for_mcs(expected.mcs_pair), set(), program=False
             ) as home:
                 _check_v2_home(home, home, expected.home_directory, pins)
+                instructions = _read_staged_gemini_policy(home, pins)
             finish_verification()
             credentials = (responder.pid, responder.uid, responder.gid)
             signal_gemini_worker_ready(channel, credentials, deadline_ns=deadline_ns)
             serve_gemini_worker_stream(
                 channel, credentials, selection,
-                mcs_pair=expected.mcs_pair, tls_context=tls, allow_writes=allow_writes,
+                mcs_pair=expected.mcs_pair, tls_context=tls, allow_writes=allow_writes, instructions=instructions,
             )
     except Exception:
         raise LauncherError("agent start Gemini execution unavailable") from None

@@ -608,6 +608,14 @@ def qualify_root_gemini_model(
             registry._lock_identity, exclusive=True
         ):
             require_current()
+            _, enrolled = _read_gemini_enrollments_locked(registry)
+            if enrolled.get(selection.account_id) != selection.credential_binding_id:
+                raise FleetSecretError("gemini_credential_unverified")
+            limits = quota._load_limits()
+            reset_at = limits.get(selection.account_id, {}).get("reset_at_utc")
+            if reset_at is not None and datetime.fromisoformat(reset_at.replace("Z", "+00:00")) <= observed:
+                del limits[selection.account_id]
+                quota._write_limits(limits)
             publish_gemini_worker_model_proof_locked(
                 registry,
                 proof,

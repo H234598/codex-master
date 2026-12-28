@@ -79,6 +79,7 @@ def test_gemini_stream_accepts_only_the_verified_peer(monkeypatch, authorized):
         assert secret == "synthetic-test-key"
         assert model == "gemini-3.1-flash-lite"
         assert timeout_seconds == 5
+        assert payload["systemInstruction"] == {"parts": [{"text": "Follow the Hive policy."}]}
         calls.append(payload)
         return {"candidates": [{"text": "a" * 70_000}]}
 
@@ -110,6 +111,7 @@ def test_gemini_stream_accepts_only_the_verified_peer(monkeypatch, authorized):
                 mcs_pair="c109,c497",
                 tls_context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
                 allow_writes=False,
+                instructions="Follow the Hive policy.",
             )
 
     with ThreadPoolExecutor(max_workers=1) as pool, broker:
@@ -168,9 +170,39 @@ def test_gemini_stream_accepts_only_the_verified_peer(monkeypatch, authorized):
             assert calls == [
                 ("read_file", {"path": "example"}),
                 payload
-                | {"generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}}},
+                | {
+                    "generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}},
+                    "systemInstruction": {"parts": [{"text": "Follow the Hive policy."}]},
+                },
             ]
             client.finish()
             worker.result(timeout=5)
         finally:
             os.close(with_pidfd)
+
+
+@pytest.mark.parametrize("substitute", (False, True))
+def test_gemini_reads_policy_only_from_its_attested_home(tmp_path, substitute):
+    from the_hive.fleet_agent_launch_v2 import _read_staged_gemini_policy
+    from the_hive.fleet_agent_launcher import _AgentStartLocalPins
+
+    text = "Follow the Hive policy.\n"
+    policy = tmp_path / "AGENTS.md"
+    if substitute:
+        original = tmp_path / "other"
+        original.write_text(text, encoding="utf-8")
+        original.chmod(0o600)
+        policy.symlink_to(original)
+    else:
+        policy.write_text(text, encoding="utf-8")
+        policy.chmod(0o600)
+    home_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        pins = _AgentStartLocalPins(os.getuid(), os.getgid(), 0o755)
+        if substitute:
+            with pytest.raises(OSError):
+                _read_staged_gemini_policy(home_fd, pins)
+        else:
+            assert _read_staged_gemini_policy(home_fd, pins) == text
+    finally:
+        os.close(home_fd)
