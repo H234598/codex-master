@@ -2983,14 +2983,18 @@ def test_public_install_rejects_unavailable_or_untrusted_lifecycle_lock(
         "candidate_manifest_mismatch",
     ],
 )
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_install_persists_intent_before_installer_effects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     crash_point: str | None,
-    request: pytest.FixtureRequest,
 ) -> None:
     bound, old_states = _bound_failure_fixture(tmp_path)
     absent_legacy_units = crash_point == "absent_legacy_units"
+    pin_after_observation = crash_point in {
+        "live_pin_after_observation",
+        "foreign_pin_after_observation",
+    }
     if absent_legacy_units:
         originals = []
         for path, content, mode in bound.files:
@@ -3742,7 +3746,7 @@ def test_public_install_persists_intent_before_installer_effects(
             home / ".local/lib/the-hive-runtime/generations" / ("a" * 40)
         ).rmdir(),
     )
-    if crash_point not in {None, "observe_failure"}:
+    if crash_point not in {None, "observe_failure"} and not pin_after_observation:
         manager_crash_effects = {
             "after_manager_reload_before_activation": "manager:"
             + runtime_lifecycle._NEW_SERVICE,
@@ -3909,8 +3913,7 @@ def test_public_install_persists_intent_before_installer_effects(
     ) == len(runtime_lifecycle._V2_FILE_PATHS) + len(
         observed_journal.payload["post"]["extra_effects"]
     ) + len(runtime_lifecycle._V2_MANAGER_UNITS)
-    if crash_point in {"live_pin_after_observation", "foreign_pin_after_observation"}:
-        request.getfixturevalue("private_pin_host")
+    if pin_after_observation:
         sealed = observed_journal.payload["sealed"]
         pins = HookSessionPinStoreV1.open_at(
             home / ".local/state/the-hive/hook-session-pins-v1"
@@ -3945,7 +3948,7 @@ def test_public_install_persists_intent_before_installer_effects(
         phase="commit",
         systemctl=systemctl,
     )
-    if crash_point in {"live_pin_after_observation", "foreign_pin_after_observation"}:
+    if pin_after_observation:
         assert pins.bindings()[pin["session_id"]] == pin
     if crash_point == "foreign_pin_after_observation":
         assert committed["status"] == "runtime_lifecycle_plan_changed"
