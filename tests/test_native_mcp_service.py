@@ -190,21 +190,31 @@ class NativeMcpServiceTests(unittest.TestCase):
         from unittest.mock import patch
 
         from the_hive import native_worker_project_owner as owner
+        from the_hive.headless_write_scope import HeadlessWriteScopeFailure
+
+        for error, expected in (
+            (owner.WorkerProjectHandoffError("worker_project_scope_changed"), b"worker_project_scope_changed"),
+            (HeadlessWriteScopeFailure("headless_worktree_dirty", "private detail", "private action"),
+             b"worker_project_scope_changed"),
+            (OSError("private filesystem detail"), b"worker_project_plan_io_failure"),
+        ):
+            output = BytesIO()
+            with (
+                self.subTest(expected=expected),
+                patch.object(owner.sys, "stdout", SimpleNamespace(buffer=output)),
+                patch.object(owner, "_serve_project_plan_child", side_effect=error),
+            ):
+                self.assertEqual(owner.serve_project_plan_child(), owner.WORKER_PROJECT_PLAN_FAILED_EXIT)
+                self.assertEqual(output.getvalue(), expected)
 
         output = BytesIO()
         with patch.object(owner.sys, "stdout", SimpleNamespace(buffer=output)):
             with patch.object(
                 owner, "_serve_project_plan_child",
-                side_effect=owner.WorkerProjectHandoffError("worker_project_scope_changed"),
-            ):
-                self.assertEqual(owner.serve_project_plan_child(), owner.WORKER_PROJECT_PLAN_FAILED_EXIT)
-            self.assertEqual(output.getvalue(), b"worker_project_scope_changed")
-            with patch.object(
-                owner, "_serve_project_plan_child",
                 side_effect=owner.WorkerProjectHandoffError("private input"),
             ), self.assertRaises(owner.WorkerProjectHandoffError):
                 owner.serve_project_plan_child()
-            self.assertEqual(output.getvalue(), b"worker_project_scope_changed")
+            self.assertEqual(output.getvalue(), b"")
 
     def test_worker_project_parent_distinguishes_plan_errors_from_protocol_failures(self):
         from subprocess import CompletedProcess, TimeoutExpired

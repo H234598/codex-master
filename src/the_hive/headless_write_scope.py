@@ -160,6 +160,7 @@ class HeadlessWriteScopeStore:
         *,
         git_runner: GitRunner | None = None,
         storage_registry: object | None = None,
+        allow_unrelated_tracking_appends: bool = False,
     ) -> None:
         self.state_root = Path(state_root).expanduser()
         if not self.state_root.is_absolute():
@@ -176,6 +177,7 @@ class HeadlessWriteScopeStore:
             storage_registry  # Borrowed; never closed by this owner.
         )
         self.git_runner = git_runner or _default_git_runner
+        self._allow_unrelated_tracking_appends = allow_unrelated_tracking_appends
         self._journal_owner = contextvars.ContextVar(
             "headless_scope_journal_owner", default=None
         )
@@ -2101,7 +2103,7 @@ class HeadlessWriteScopeStore:
             )
         baseline = attestation.git_metadata_digest
         tracking_baseline = None
-        if allow_tracking_append:
+        if allow_tracking_append or self._allow_unrelated_tracking_appends:
             branch_ref = self._git(["symbolic-ref", "--quiet", "HEAD"], attestation.worktree_path)
             if branch_ref.returncode == 0 and not attestation.detached:
                 full_branch = self._bounded_output(

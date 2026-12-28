@@ -681,17 +681,22 @@ def _worker_project_runtime() -> "HiveRuntime":
 
 def serve_project_plan_child() -> int:
     from the_hive.fleet_worker_project_permissions import WorkerProjectPermissionError
+    from the_hive.headless_write_scope import HeadlessWriteScopeFailure
     from the_hive.server import AgentError
     from the_hive.worktree_lifecycle import WorktreeLifecycleError
 
     try:
         return _serve_project_plan_child()
-    except (AgentError, WorkerProjectHandoffError, WorkerProjectPermissionError,
-            WorktreeLifecycleError, OSError) as error:
-        code = (
-            "worker_project_plan_io_failure" if isinstance(error, OSError)
-            else worker_project_diagnostic_code(error)
-        )
+    except (
+        AgentError, HeadlessWriteScopeFailure, WorkerProjectHandoffError,
+        WorkerProjectPermissionError, WorktreeLifecycleError, OSError,
+    ) as error:
+        code = worker_project_diagnostic_code(error)
+        if code is None:
+            if isinstance(error, HeadlessWriteScopeFailure):
+                code = "worker_project_scope_changed"
+            elif isinstance(error, OSError):
+                code = "worker_project_plan_io_failure"
         if code is None:
             raise
         sys.stdout.buffer.write(code.encode("ascii"))
@@ -718,6 +723,7 @@ def _serve_project_plan_child() -> int:
         with _worker_project_runtime() as runtime:
             scope_store = HeadlessWriteScopeStore(
                 STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories,
+                allow_unrelated_tracking_appends=True,
             )
             if not sys.argv[6]:
                 _cancel_worker_worktree_plan(
@@ -1140,7 +1146,10 @@ def _finish_worker_project_return(
     if len(repositories) != 1:
         raise WorkerProjectHandoffError("worker_project_return_unverified")
     repository = repositories[0]
-    scopes = HeadlessWriteScopeStore(STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories)
+    scopes = HeadlessWriteScopeStore(
+        STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories,
+        allow_unrelated_tracking_appends=True,
+    )
 
     def restore_and_finalize(source: int, raw: bytes) -> bool:
         if not restore(source, raw):
