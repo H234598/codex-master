@@ -1722,10 +1722,19 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
 @pytest.mark.parametrize(
     "drift", [None, "boot", "request", "profile", "boot_approval",
               "worker", "worker_profile_drift", "worker_receipt_drift",
-              "worker_without_view", "worker_without_relay", "teamlead_with_worker_view"],
+              "worker_without_view", "worker_without_relay", "teamlead_with_worker_view",
+              "worker_shorter_start", "worker_wrong_relay_deadline",
+              "worker_shorter_relay_deadline", "teamlead_with_worker_deadline"],
 )
 def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drift, tmp_path, request):
     deadline = monotonic_ns() + 10_000_000_000
+    separate_deadlines = drift in {
+        "worker_shorter_start", "worker_wrong_relay_deadline",
+        "worker_shorter_relay_deadline", "teamlead_with_worker_deadline",
+    }
+    start_deadline = deadline - 1_000_000_000 if separate_deadlines else deadline
+    relay_deadline = start_deadline if drift == "worker_wrong_relay_deadline" else deadline
+    expected_relay_deadline = start_deadline - 1 if drift == "worker_shorter_relay_deadline" else deadline
     boot = "00000000-0000-0000-0000-000000000001"
     worker = drift is not None and drift.startswith("worker")
     principal = ("dw-" if worker else "tl-") + "1" * 32
@@ -1744,7 +1753,7 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
         )
     release_sha = sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest()
     relay = system_bus.OpenAICanaryRelayBinding(
-        "a" * 32, boot, release_sha, 17, deadline, managed=True,
+        "a" * 32, boot, release_sha, 17, relay_deadline, managed=True,
     )
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
     attempt._managed = True
@@ -1770,7 +1779,7 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
             row.lease_binding_reference,
         )
     attempt._activation_binding = object() if drift == "boot_approval" else None
-    attempt._deadline_ns = deadline
+    attempt._deadline_ns = start_deadline
     attempt._enforcement = object()
     attempt._stdio_cancelled = Event()
     attempt._stdio = system_bus._RootV1StdioHandoff(
@@ -1778,16 +1787,21 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
         None if drift == "worker_without_relay" else relay, 0o755, "e" * 64,
         worker_project=worker_project,
         worker_permissions=permissions,
+        worker_relay_deadline_ns=expected_relay_deadline if separate_deadlines else None,
     )
     pending = SimpleNamespace(logical_principal_id=principal, release=SPEC)
     sentinel = object()
     monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: "" if drift == "boot" else boot)
-    monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", lambda *_a, **_kw: sentinel)
+    def open_stdio(*_args, deadline_ns, **_kwargs):
+        assert deadline_ns == start_deadline
+        return sentinel
+
+    monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", open_stdio)
     monkeypatch.setattr(
         system_bus._RootAgentStartAttempt, "_lease_launcher_stdio",
         lambda _self, _binding, _stdio, _relay, listener: listener,
     )
-    if drift in {None, "worker"}:
+    if drift in {None, "worker", "worker_shorter_start"}:
         assert attempt._lease_stdio(pending) is sentinel
         assert checked == [True]
     else:
@@ -3565,6 +3579,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             assert kwargs["deadline_ns"] == (worker_start_deadline or deadline)
             assert kwargs["stdio"].openai_relay == relay_binding
             assert kwargs["stdio"].worker_project == worker_project
+            assert kwargs["stdio"].worker_relay_deadline_ns == (deadline if is_worker else None)
 
         def run(self):
             assert events[-1] == "relay open"

@@ -4130,6 +4130,7 @@ class _RootV1StdioHandoff:
     review_assignment: PreparedRootReviewAssignment | None = None
     worker_project: tuple[DirectoryIdentity, NativeWorkerWorkspace] | None = None
     worker_permissions: WorkerPermissionReceipt | None = None
+    worker_relay_deadline_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -6009,13 +6010,22 @@ class _RootAgentStartAttempt(_NonTransferable):
                 raise RootSystemBusError("root_agent_stdio_binding_invalid")
         relay = stdio.openai_relay
         if relay is not None:
+            relay_deadline = self._deadline_ns
+            if stdio.worker_relay_deadline_ns is not None:
+                relay_deadline = stdio.worker_relay_deadline_ns
+                if (
+                    stdio.worker_project is None
+                    or type(relay_deadline) is not int
+                    or relay_deadline < self._deadline_ns
+                ):
+                    _fail("root_agent_openai_scope_invalid")
             if (
                 type(relay) is not OpenAICanaryRelayBinding
                 or type(self._source) is not _RootRegistryAgentStartSource
                 or not self._source.allows_openai_relay(
                     binding.logical_principal_id, stdio.worker_permissions,
                 )
-                or relay.deadline_ns != self._deadline_ns
+                or relay.deadline_ns != relay_deadline
                 or type(stdio.native_executable_mode) is not int
                 or stdio.native_executable_mode not in (0o555, 0o755)
                 or type(stdio.staged_auth_sha256) is not str
@@ -8946,6 +8956,7 @@ def _start_managed_v1_pool_attempt(
                 review_assignment=review_assignment,
                 worker_project=worker_project,
                 worker_permissions=worker_permissions,
+                worker_relay_deadline_ns=deadline_ns if worker_start_deadline_ns is not None else None,
             ),
             managed=True, managed_request=proof.request_id,
             managed_resume_thread_id=resume_thread_id, managed_check=require_current_start,
