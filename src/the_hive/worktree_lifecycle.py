@@ -265,6 +265,7 @@ class WorktreeSourceOriginSnapshot:
 
     paths: frozenset[Path]
     directory_identities: frozenset[tuple[int, int]]
+    native_references_active: bool = False
 
     def excludes(self, source: Path, info: os.stat_result) -> bool:
         # A recorded ancestor can affect the nearest-Git-root lookup. An inode
@@ -3385,7 +3386,9 @@ class WorktreeLifecycleStore:
             paths.add(binding.canonical_source_path)
             directory_identities.add((binding.device, binding.inode))
         return WorktreeSourceOriginSnapshot(
-            frozenset(paths), frozenset(directory_identities)
+            frozenset(paths),
+            frozenset(directory_identities),
+            native_references_active=bool(document["native_references"]),
         )
 
     def binding_for_source(self, source: Path) -> WorktreeBinding | None:
