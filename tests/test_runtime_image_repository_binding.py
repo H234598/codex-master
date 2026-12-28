@@ -665,7 +665,7 @@ def test_complete_runtime_image_binds_its_attested_root_without_a_checkout(
         "hive_doctor": False,
     }
     assert probe["commands"]["runtime_status"] is False
-    assert probe["diagnostics"]["runtime_status"]["code"] == "runtime_status_red"
+    assert probe["diagnostics"]["runtime_status"]["code"] == "mcp_release_binding_invalid"
     public = evidence.public()
     rendered = json.dumps(public, sort_keys=True)
     assert str(stage) not in rendered
