@@ -1,16 +1,24 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 import json
+import os
+import socket
 import ssl
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from pathlib import Path, PurePosixPath
+from threading import Event
+from time import monotonic_ns
 from types import SimpleNamespace
 
 import pytest
 
 from the_hive.fleet_gemini_worker import run_gemini_worker_turn
+from the_hive import fleet_gemini_worker_stream as gemini_stream
+from the_hive.fleet_home_broker_protocol import AgentStartGeminiSelection
 from the_hive.fleet_registry import (
     AuthKind,
     FleetAccount,
@@ -211,13 +219,18 @@ def _reply(parts):
         "candidates": [
             {"finishReason": "STOP", "content": {"role": "model", "parts": parts}}
         ],
-        "usageMetadata": {"promptTokenCount": 5, "candidatesTokenCount": 2},
+        "usageMetadata": {
+            "promptTokenCount": 5, "candidatesTokenCount": 2,
+            "toolUsePromptTokenCount": 1, "thoughtsTokenCount": 3,
+        },
     }
 
 
+@pytest.mark.parametrize("use_worker_stream", (False, True))
 def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    use_worker_stream: bool,
 ) -> None:
     service, _, account_id, binding = _ready_pool_account(tmp_path)
     workspace = PurePosixPath("/workspace")
@@ -286,16 +299,49 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
         assert seconds == 60
         clock[0] += timedelta(seconds=seconds)
 
-    answer = service.run_gemini_pool_turn(
-        "Read the title.",
-        account_id=account_id,
-        model="gemini-3-flash",
-        credential_binding_id=binding,
-        files=files,
-        tls_context=tls_context,
-        wait_for_capacity=wait_for_capacity,
-        timeout_seconds=20,
-    )
+    arguments = {
+        "account_id": account_id, "model": "gemini-3-flash",
+        "credential_binding_id": binding, "wait_for_capacity": wait_for_capacity,
+        "timeout_seconds": 20,
+    }
+    if use_worker_stream:
+        @contextmanager
+        def lease_files(*_args, **_kwargs):
+            yield files
+
+        monkeypatch.setattr(gemini_stream, "open_gemini_worker_relay", open_relay)
+        monkeypatch.setattr(gemini_stream, "lease_worker_executor_files", lease_files)
+        selection = AgentStartGeminiSelection(account_id, binding, "gemini-3-flash", "low")
+        agent, broker = socket.socketpair()
+        credentials = (os.getpid(), os.getuid(), os.getgid())
+        with ThreadPoolExecutor(max_workers=1) as pool, agent, broker:
+            agent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            worker = pool.submit(
+                gemini_stream.serve_gemini_worker_stream, agent, credentials, selection,
+                mcs_pair="c109,c497", tls_context=tls_context, allow_writes=False,
+            )
+            pidfd = os.pidfd_open(os.getpid())
+            try:
+                client = gemini_stream.GeminiWorkerStreamClient(
+                    broker, credentials, selection, agent_pidfd=pidfd,
+                    deadline_ns=monotonic_ns() + 30_000_000_000,
+                    cancelled=Event(), authorize=nullcontext,
+                )
+                with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
+                    service.run_gemini_pool_turn(
+                        "Read the title.", files=client,
+                        **(arguments | {"credential_binding_id": "unbound-key"}),
+                    )
+                assert calls == []
+                answer = service.run_gemini_pool_turn("Read the title.", files=client, **arguments)
+                client.finish()
+                worker.result(timeout=5)
+            finally:
+                os.close(pidfd)
+    else:
+        answer = service.run_gemini_pool_turn(
+            "Read the title.", files=files, tls_context=tls_context, **arguments,
+        )
     assert answer == "Example heading"
     assert len(calls) == 2
     assert calls[1]["contents"][1:] == [
@@ -314,11 +360,17 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
         },
     ]
     assert calls[1]["tools"] == calls[0]["tools"]
+    if use_worker_stream:
+        assert [call["generationConfig"] for call in calls] == [
+            {"thinkingConfig": {"thinkingLevel": "low"}},
+        ] * 2
     assert [json.loads(frame)["method"] for frame in executor_requests] == [
         "initialize", "initialized", "fs/canonicalize", "fs/getMetadata", "fs/readFile",
     ]
     usage = service.gemini_usage_status(account_id, model="gemini-3-flash")
-    assert (usage["rpd_observed"], usage["input_tokens_24h"]) == (2, 10)
+    assert (usage["rpd_observed"], usage["input_tokens_24h"], usage["output_tokens_24h"]) == (
+        2, 12, 10,
+    )
     rates = service._load_rate_limits()[account_id]
     assert rates["in_flight"] is None
     assert rates["models"]["gemini-3-flash"]["in_flight"] is None

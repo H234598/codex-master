@@ -17,7 +17,7 @@ from functools import partial
 from pathlib import Path, PurePosixPath
 from ssl import SSLContext
 from types import MappingProxyType
-from typing import ContextManager, Mapping, TypeVar, cast
+from typing import TYPE_CHECKING, ContextManager, Mapping, TypeVar, cast
 
 from .fleet_registry import (
     GEMINI_CREDENTIAL_BINDING_DOMAIN,
@@ -86,6 +86,8 @@ from .ollama_registry import (
 )
 from .ollama_runtime import OllamaReadinessStatus
 
+if TYPE_CHECKING:
+    from .fleet_gemini_worker_stream import GeminiWorkerStreamClient
 
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_LIMIT_BYTES = 256 * 1024
@@ -4012,16 +4014,31 @@ class FleetService:
         account_id: str,
         model: str,
         credential_binding_id: str,
-        files: WorkerExecutorFiles,
-        tls_context: SSLContext,
+        files: WorkerExecutorFiles | GeminiWorkerStreamClient,
+        tls_context: SSLContext | None = None,
         wait_for_capacity: Callable[[int], None],
         timeout_seconds: float,
     ) -> str:
         """Drive a Gemini Worker using the owner's relay and scoped tool executor."""
 
+        from .fleet_gemini_worker_stream import GeminiWorkerStreamClient
+
         if not credential_binding_id:
             raise FleetSecretError("gemini_credential_unverified")
-        opener = partial(open_gemini_worker_relay, tls_context=tls_context)
+        if isinstance(files, GeminiWorkerStreamClient):
+            selection = files.selection
+            if (
+                tls_context is not None
+                or (selection.account_id, selection.model, selection.credential_binding_id)
+                != (account_id, model, credential_binding_id)
+            ):
+                raise FleetSecretError("gemini_credential_unverified")
+            generate_content = files.generate
+        else:
+            if tls_context is None:
+                raise FleetRunnerError("gemini_worker_transport_unavailable")
+            opener = partial(open_gemini_worker_relay, tls_context=tls_context)
+            generate_content = partial(generate_gemini_worker_content, model=model, opener=opener)
 
         def reserve() -> GeminiRequestReservation:
             return self.reserve_gemini_request(
@@ -4041,11 +4058,9 @@ class FleetService:
             outcome = "provider_error"
             try:
                 try:
-                    response = generate_gemini_worker_content(
+                    response = generate_content(
                         payload,
-                        model=model,
                         secret=self.read_gemini_pool_secret(reservation),
-                        opener=opener,
                         timeout_seconds=timeout_seconds,
                     )
                 except FleetRunnerError as error:
@@ -4053,20 +4068,20 @@ class FleetService:
                         outcome = "rate_limited"
                     raise
                 usage = response.get("usageMetadata")
-                tokens = (
-                    [usage.get("promptTokenCount"), usage.get("candidatesTokenCount")]
-                    if isinstance(usage, dict)
-                    else [None, None]
-                )
-                prompt_tokens, answer_tokens = (
-                    count if type(count) is int and count >= 0 else None
-                    for count in tokens
-                )
+
+                def tokens(primary: str, extra: str) -> int | None:
+                    if not isinstance(usage, dict):
+                        return None
+                    base, additional = usage.get(primary), usage.get(extra, 0)
+                    if any(type(value) is not int or value < 0 for value in (base, additional)):
+                        return None
+                    return base + additional
+
                 self.record_gemini_usage(
                     account_id,
                     model=model,
-                    input_tokens=prompt_tokens,
-                    output_tokens=answer_tokens,
+                    input_tokens=tokens("promptTokenCount", "toolUsePromptTokenCount"),
+                    output_tokens=tokens("candidatesTokenCount", "thoughtsTokenCount"),
                 )
                 outcome = "completed"
                 return response

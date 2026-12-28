@@ -242,16 +242,21 @@ class _NativeReadbackExchange:
             if sent != len(data):
                 _readback_error()
 
-    def send_bytes(self, data: bytes) -> None:
+    def send_bytes(
+        self, data: bytes, *,
+        authorize: Callable[[], AbstractContextManager[None]] = nullcontext,
+    ) -> None:
         pending = memoryview(data)
         while pending:
             self._wait(select.POLLOUT)
-            try:
-                count = self._channel.send(
-                    pending, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
-                )
-            except BlockingIOError:
-                continue
+            with authorize():
+                self._remaining()
+                try:
+                    count = self._channel.send(
+                        pending, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
+                    )
+                except BlockingIOError:
+                    continue
             if count <= 0:
                 _readback_error()
             pending = pending[count:]

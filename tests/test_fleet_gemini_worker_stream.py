@@ -14,15 +14,14 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartGeminiSelection,
     WORKER_WORKSPACE_PATH,
 )
-from the_hive.fleet_native_codex_readback import (
-    NativeCodexReadbackError,
-    _NativeReadbackExchange,
-)
+from the_hive.fleet_native_codex_readback import NativeCodexReadbackError
+from the_hive.fleet_runners import FleetRunnerError
 
 
 @pytest.mark.parametrize("authorized", [True, False])
 def test_gemini_stream_accepts_only_the_verified_peer(monkeypatch, authorized):
     calls = []
+    executor_opened = Event()
 
     class Files:
         def declarations(self):
@@ -36,6 +35,7 @@ def test_gemini_stream_accepts_only_the_verified_peer(monkeypatch, authorized):
     def files(mcs_pair, workspace, *, allow_writes, timeout_seconds):
         assert workspace == PurePosixPath(WORKER_WORKSPACE_PATH)
         assert (mcs_pair, allow_writes, timeout_seconds) == ("c109,c497", False, 30)
+        executor_opened.set()
         yield Files()
 
     def generate(payload, *, model, secret, opener, timeout_seconds):
@@ -51,56 +51,89 @@ def test_gemini_stream_accepts_only_the_verified_peer(monkeypatch, authorized):
     local = (os.getpid(), os.getuid(), os.getgid())
     verified = local if authorized else (local[0] + 1, *local[1:])
     selection = AgentStartGeminiSelection(
-        "test-account", "a" * 64, "gemini-3.1-flash-lite", "low"
+        "test-account", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low"
     )
-    with ThreadPoolExecutor(max_workers=1) as pool, agent, broker:
-        for endpoint in (agent, broker):
-            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        worker = pool.submit(
-            stream.serve_gemini_worker_stream,
-            agent,
-            verified,
-            selection,
-            mcs_pair="c109,c497",
-            tls_context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
-            allow_writes=False,
-        )
-        exchange = _NativeReadbackExchange(
-            broker,
-            local,
-            monotonic_ns() + 5_000_000_000,
-            Event(),
-            max_frame_bytes=stream.GEMINI_WORKER_MAX_FRAME_BYTES,
-        )
+    permitted = True
+    authorizations = 0
 
-        def request(method, params):
-            exchange.send(
-                {"jsonrpc": "2.0", "id": method, "method": method, "params": params}
+    @contextmanager
+    def authorize():
+        nonlocal authorizations
+        if not permitted:
+            raise PermissionError("fixture revoked authorization")
+        authorizations += 1
+        yield
+
+    def serve():
+        with agent:
+            stream.serve_gemini_worker_stream(
+                agent,
+                verified,
+                selection,
+                mcs_pair="c109,c497",
+                tls_context=ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT),
+                allow_writes=False,
             )
 
-        request("worker/tools", {})
-        if not authorized:
-            with pytest.raises(NativeCodexReadbackError):
-                worker.result(timeout=5)
-            assert calls == []
-            return
-        assert exchange.response("worker/tools") == {
-            "declarations": [{"name": "read_file"}]
-        }
-        request("worker/tool", {"name": "read_file", "arguments": {"path": "example"}})
-        assert exchange.response("worker/tool") == {"content": "synthetic file"}
-        request(
-            "worker/generate",
-            {
-                "payload": {"contents": []},
-                "api_key": "synthetic-test-key",
-                "timeout_seconds": 5,
-            },
-        )
-        assert exchange.response("worker/generate") == {
-            "response": {"candidates": [{"text": "a" * 70_000}]}
-        }
-        assert calls == [("read_file", {"path": "example"}), {"contents": []}]
-        request("worker/finish", {})
-        assert exchange.response("worker/finish") == {}
-        worker.result(timeout=5)
+    with ThreadPoolExecutor(max_workers=1) as pool, broker:
+        agent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        broker.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+        worker = pool.submit(serve)
+        with_pidfd = os.pidfd_open(os.getpid())
+        try:
+            client = stream.GeminiWorkerStreamClient(
+                broker,
+                local,
+                selection,
+                agent_pidfd=with_pidfd,
+                deadline_ns=monotonic_ns() + 30_000_000_000,
+                cancelled=Event(),
+                authorize=authorize,
+            )
+            if not authorized:
+                with pytest.raises(NativeCodexReadbackError):
+                    client.declarations()
+                with pytest.raises(NativeCodexReadbackError):
+                    worker.result(timeout=5)
+                assert calls == []
+                assert not executor_opened.is_set()
+                return
+            assert client.declarations() == ({"name": "read_file"},)
+            assert executor_opened.is_set()
+            assert client.execute("read_file", {"path": "example"}) == {
+                "content": "synthetic file",
+            }
+            payload = {"contents": [{"text": "a" * 70_000}], "tools": []}
+            permitted = False
+            with pytest.raises(PermissionError, match="revoked"):
+                client.generate(payload, secret="synthetic-test-key", timeout_seconds=5)
+            assert calls == [("read_file", {"path": "example"})]
+            permitted = True
+            with pytest.raises(FleetRunnerError, match="gemini_worker_request_invalid"):
+                client.generate(
+                    payload
+                    | {
+                        "generationConfig": {
+                            "thinkingConfig": {"thinkingLevel": "high"}
+                        }
+                    },
+                    secret="synthetic-test-key",
+                    timeout_seconds=5,
+                )
+            assert calls == [("read_file", {"path": "example"})]
+            previous = authorizations
+            assert client.generate(
+                payload, secret="synthetic-test-key", timeout_seconds=5
+            ) == {
+                "candidates": [{"text": "a" * 70_000}],
+            }
+            assert authorizations > previous + 1
+            assert calls == [
+                ("read_file", {"path": "example"}),
+                payload
+                | {"generationConfig": {"thinkingConfig": {"thinkingLevel": "low"}}},
+            ]
+            client.finish()
+            worker.result(timeout=5)
+        finally:
+            os.close(with_pidfd)
