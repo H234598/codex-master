@@ -837,8 +837,16 @@ def test_atomic_write_never_unlinks_a_foreign_temp_swapped_before_replace_failur
     assert foreign_temporary.read_bytes() == foreign_contents
 
 
+@pytest.mark.parametrize(
+    ("surface_reason", "diagnostic_code"),
+    [
+        ("mcp_unavailable", "runtime_status_red"),
+        ("mcp_release_binding_invalid", "mcp_release_binding_invalid"),
+    ],
+)
 def test_run_probe_persists_only_one_schema_v4_health_record(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    surface_reason: str, diagnostic_code: str,
 ) -> None:
     state_directory = tmp_path / "state"
     layout = runtime_layout(tmp_path)
@@ -900,7 +908,15 @@ def test_run_probe_persists_only_one_schema_v4_health_record(
     def red_runner(_command: Path, *arguments: str) -> tuple[dict[str, object], bool]:
         return green[" ".join(arguments)]
 
-    direct_status = {"ok": False}
+    direct_status = green_runtime_status()
+    direct_status["ok"] = False
+    direct_status["mcp_surface"] = {
+        "ok": False,
+        "initialize": False,
+        "tools_list": False,
+        "tool_count": 0,
+        "reason_code": surface_reason,
+    }
     result = run_probe(
         layout=layout,
         state_directory=state_directory,
@@ -931,7 +947,8 @@ def test_run_probe_persists_only_one_schema_v4_health_record(
             "repo_id": "codex-master",
         },
     }
-    assert published["diagnostics"]["runtime_status"]["code"] == "runtime_status_red"
+    assert published["diagnostics"]["runtime_status"]["code"] == diagnostic_code
+    assert valid_probe_record(published)
     assert not (state_directory / "hive-hourly-alarm.json").exists()
 
 

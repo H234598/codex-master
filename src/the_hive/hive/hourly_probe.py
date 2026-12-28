@@ -73,6 +73,7 @@ _SAFE_DIAGNOSTIC_CODES = frozenset(
         "runtime_status_red",
         "mcp_timeout",
         "mcp_cleanup_timeout",
+        "mcp_release_binding_invalid",
         "command_exit_nonzero",
         "command_json_invalid",
         "command_timeout",
@@ -370,6 +371,7 @@ _RUNTIME_SURFACE_REASONS = frozenset(
         "metadata_invalid",
         "mcp_timeout",
         "mcp_cleanup_timeout",
+        "mcp_release_binding_invalid",
         "mcp_unavailable",
         "mcp_surface_invalid",
     }
@@ -1440,7 +1442,9 @@ def _runtime_status_json(
         {
             "code": (
                 reason_code
-                if reason_code in {"mcp_timeout", "mcp_cleanup_timeout"}
+                if reason_code in {
+                    "mcp_timeout", "mcp_cleanup_timeout", "mcp_release_binding_invalid"
+                }
                 else "runtime_status_red"
             ),
             "exit_code": None,

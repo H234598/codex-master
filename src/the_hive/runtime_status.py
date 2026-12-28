@@ -29,6 +29,10 @@ _REQUIRED_AUTONOMOUS_TOOL = "runtime_status"
 _NATIVE_RUNTIME_ROOT = Path("/var/lib/the-hive-native-runtime")
 
 
+class _ReleaseBindingInvalid(RuntimeError):
+    """The probe could not attest the current immutable release binding."""
+
+
 def _probe_payload() -> bytes:
     messages = (
         {
@@ -62,20 +66,20 @@ def _current_release_binding(layout: RuntimeLayout) -> tuple[RuntimeLayout, Path
         or generation in {".", ".."}
         or release_root / "generations" / generation != layout.root
     ):
-        raise RuntimeError("mcp_release_binding_invalid")
+        raise _ReleaseBindingInvalid
     try:
         current_layout = RuntimeLayout.from_current_release(
             release_root, generation, layout.manifest_digest
         )
     except (LayoutError, TypeError, ValueError) as exc:
-        raise RuntimeError("mcp_release_binding_invalid") from exc
+        raise _ReleaseBindingInvalid from exc
     if (
         current_layout.root != layout.root
         or current_layout.root_device != layout.root_device
         or current_layout.root_inode != layout.root_inode
         or current_layout.manifest_digest != layout.manifest_digest
     ):
-        raise RuntimeError("mcp_release_binding_invalid")
+        raise _ReleaseBindingInvalid
     return current_layout, release_root, generation
 
 
@@ -91,7 +95,7 @@ def _probe_layout_and_home(
 
     registrar = current_native_owner().registrar
     if registrar is None or registrar.hook_manifest != layout.manifest_digest:
-        raise RuntimeError("mcp_release_binding_invalid")
+        raise _ReleaseBindingInvalid
     try:
         owner_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
         paired = RuntimeLayout.from_current_release(
@@ -100,7 +104,7 @@ def _probe_layout_and_home(
             layout.manifest_digest,
         )
     except (KeyError, LayoutError) as exc:
-        raise RuntimeError("mcp_release_binding_invalid") from exc
+        raise _ReleaseBindingInvalid from exc
     return paired, owner_home
 
 
@@ -295,6 +299,8 @@ def runtime_status(
         )
     except TimeoutError as exc:
         surface = _blocked_surface(str(exc) or "mcp_timeout")
+    except _ReleaseBindingInvalid:
+        surface = _blocked_surface("mcp_release_binding_invalid")
     except RuntimeError:
         surface = _blocked_surface("mcp_unavailable")
     else:

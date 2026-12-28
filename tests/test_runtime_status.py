@@ -411,6 +411,7 @@ def test_native_runtime_status_checks_only_the_paired_user_release(
         assert kwargs["home"] == home
     else:
         assert seen == []
+        assert result["mcp_surface"]["reason_code"] == "mcp_release_binding_invalid"
 
 
 def test_runtime_status_uses_the_fixed_protected_home_runtime_only_when_requested(
@@ -462,7 +463,7 @@ def test_runtime_status_rejects_plain_stage_layout_before_starting_mcp(
         "initialize": False,
         "tools_list": False,
         "tool_count": 0,
-        "reason_code": "mcp_unavailable",
+        "reason_code": "mcp_release_binding_invalid",
     }
 
 
@@ -498,7 +499,7 @@ def test_runtime_status_fails_closed_on_current_pointer_or_digest_drift(
             "initialize": False,
             "tools_list": False,
             "tool_count": 0,
-            "reason_code": "mcp_unavailable",
+            "reason_code": "mcp_release_binding_invalid",
         }
     assert attempted == 0
 
