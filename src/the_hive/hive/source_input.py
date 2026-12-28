@@ -15,11 +15,14 @@ class HiveRuntimeError(ValueError):
 class _SourceInput:
     """One exact source/config/helper file, read relative to a pinned directory."""
 
-    def __init__(self, parent: _OpenedDirectory, name: str) -> None:
+    def __init__(
+        self, parent: _OpenedDirectory, name: str, *, revalidate_parent: bool = True
+    ) -> None:
         self.parent = parent
         self.name = name
         self.fd: int | None = None
-        parent.revalidate()
+        if revalidate_parent:
+            parent.revalidate()
         if parent.fd is None:
             raise HiveRuntimeError("source_context_closed")
         self.fd = os.open(
@@ -36,7 +39,9 @@ class _SourceInput:
             ):
                 raise HiveRuntimeError("source_input_untrusted")
             self.content = self._read(self.fd)
-            self.revalidate()
+            if revalidate_parent:
+                parent.revalidate()
+            self._revalidate_file()
         except BaseException:
             self.close()
             raise
