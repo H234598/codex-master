@@ -4159,7 +4159,6 @@ class _RootManagedAgentSession(_NonTransferable):
     review_input: str | None = dataclass_field(default=None, repr=False)
     collect_review: Callable[[Event], None] | None = None
     collect_worker: Callable[[Event], None] | None = None
-    worker_answer: WorkerTerminalAnswer | None = dataclass_field(default=None, repr=False)
     submit_worker_task: Callable[[], None] | None = None
     stop_failed_worker: Callable[[Pid1PostStart], None] | None = None
     confirm_worker_exit: Callable[[], None] | None = None
@@ -5328,7 +5327,6 @@ class _RootWorkerUsageProvider(_NonTransferable):
 
         def finish_after_start(
             worker: FleetDynamicWorkerPrincipalV2, use: UseLease, finish: Callable[[], WorkerUseCompletion],
-            session: _RootManagedAgentSession,
         ) -> WorkerUseCompletion:
             recorded.wait()
             if not running:
@@ -5338,11 +5336,6 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 _fail("root_agent_managed_cleanup_unconfirmed")
             _record_completed_worker(coordinator, reserved, completion)
             self._registry.retire_completed_worker(worker, completion)
-            if session.worker_answer is not None:
-                try:
-                    self._registry.publish_completed_worker_answer(worker, completion, session.worker_answer)
-                except RootFleetV2RegistryError as error:
-                    _report_control2_failure(error)
             return completion
 
         def execute_project(
@@ -5394,7 +5387,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     session.collect_worker = collect_after_recording
                 confirmation = self.adopt_worker_session(
                     coordinator.allocator, account.lease, account.receipt, session, activity,
-                    use=use, finish=partial(finish_after_start, worker, use, finish, session),
+                    use=use, finish=partial(finish_after_start, worker, use, finish),
                 )
                 if confirmation is not None:
                     submit_task = session.submit_worker_task
@@ -10294,12 +10287,17 @@ def _serve_installed_regular_v1(
                         )
 
                     def collect_worker(cancelled: Event) -> None:
-                        if accepted is None:
+                        use = session.worker_use
+                        if accepted is None or use is None:
                             _fail("root_worker_project_start_unverified")
                         turn_id = accepted.turn_id
 
                         def capture_answer(text: str) -> None:
-                            session.worker_answer = WorkerTerminalAnswer(session.thread.thread_id, turn_id, text)
+                            answer = WorkerTerminalAnswer(session.thread.thread_id, turn_id, text)
+                            try:
+                                registry.retain_worker_answer(worker, use, answer)
+                            except RootFleetV2RegistryError as error:
+                                _report_control2_failure(error)
 
                         wait_managed_worker_turn(
                             session.stream, credentials, session.thread.thread_id, accepted, cancelled=cancelled,

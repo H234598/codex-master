@@ -39,10 +39,11 @@ from the_hive.hive.state import MAX_HIVE_STATE_BYTES, HiveStateError, HiveStateS
 from the_hive.hive.types import validate_identifier
 from the_hive.worker_spawn_ledger import (
     WORKER_ANSWER_MAX_BYTES, CompensationStatusV1, SpawnPhase, TeamleadWorkerOrder,
+    WorkerRegistryIntentV1, WorkerSpawnTicketV2,
     teamlead_assignment_request_id, worker_quarantine_has_a3_journal,
 )
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state
-from the_hive.worktree_lifecycle import WorkerUseCompletion
+from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
 
 
 _REGISTRY_PATH = PurePosixPath("registry.json")
@@ -700,17 +701,39 @@ class RootFleetV2RegistryStore:
         except Exception:
             raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
 
-    def publish_completed_worker_answer(
-        self, worker: FleetDynamicWorkerPrincipalV2, completion: WorkerUseCompletion,
+    def _worker_answer_ticket_locked(
+        self, ticket_id: str,
+    ) -> tuple[WorkerSpawnTicketV2, WorkerRegistryIntentV1] | None:
+        ledger = _decode_state(
+            self._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
+        )
+        ticket = next((item for item in ledger.tickets if item.ticket_id == ticket_id), None)
+        intent = next((item for item in ledger.registry_intents if item.ticket_id == ticket_id), None)
+        if ticket is None or intent is None or any(item.ticket_id == ticket_id for item in ledger.failure_journals):
+            return None
+        return ticket, intent
+
+    def _save_worker_answer_locked(self, path: PurePosixPath, raw: bytes) -> None:
+        try:
+            prior = self._state._read_private_bytes_locked(path, max_bytes=MAX_HIVE_STATE_BYTES, sync=True)
+        except HiveStateError as error:
+            if str(error) != "state_not_found":
+                raise
+            self._state._replace_private_bytes_locked(path, raw, create_only=True)
+        else:
+            if prior != raw:
+                raise ValueError
+
+    def retain_worker_answer(
+        self, worker: FleetDynamicWorkerPrincipalV2, lease: UseLease,
         answer: WorkerTerminalAnswer,
     ) -> None:
-        """Store the answer only after the project owner and spawn ledger confirm closure."""
+        """Retain the answer from the live turn before the Worker is drained."""
         try:
             if (
                 type(worker) is not FleetDynamicWorkerPrincipalV2
-                or type(completion) is not WorkerUseCompletion
-                or not completion.confirms(completion.lease)
-                or completion.lease.principal_id != worker.principal_id
+                or type(lease) is not UseLease
+                or lease.principal_id != worker.principal_id
                 or type(answer) is not WorkerTerminalAnswer
                 or str(UUID(answer.thread_id)) != answer.thread_id
                 or type(answer.turn_id) is not str or not 1 <= len(answer.turn_id) <= 128
@@ -719,26 +742,24 @@ class RootFleetV2RegistryStore:
             ):
                 raise ValueError
             with self._state.existing_pinned_locked(self._lock_identity, exclusive=True):
-                ledger = _decode_state(
-                    self._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
-                )
-                ticket = next((item for item in ledger.tickets if item.ticket_id == worker.ticket_id), None)
-                intent = next((item for item in ledger.registry_intents if item.ticket_id == worker.ticket_id), None)
+                binding = self._worker_answer_ticket_locked(worker.ticket_id)
+                if binding is None:
+                    raise ValueError
+                ticket, intent = binding
                 if (
-                    ticket is None or ticket.phase is not SpawnPhase.STOPPED
-                    or completion.lease.assignment_id != ticket.work_package_id
-                    or teamlead_assignment_request_id(completion.lease.session_id) != ticket.request_id
-                    or intent is None or not worker_registry_intent_matches(worker, ticket, intent)
-                    or any(item.ticket_id == worker.ticket_id for item in ledger.failure_journals)
+                    ticket.phase is not SpawnPhase.RUNNING
+                    or lease.assignment_id != ticket.work_package_id
+                    or teamlead_assignment_request_id(lease.session_id) != ticket.request_id
+                    or not worker_registry_intent_matches(worker, ticket, intent)
                 ):
                     raise ValueError
-                request_id = completion.lease.session_id
+                request_id = lease.session_id
                 path = _worker_answer_path(request_id)
                 raw = json.dumps({
                     "schema_version": 1,
                     "request_id": request_id,
                     "work_package_id": ticket.work_package_id,
-                    "repository_id": completion.lease.binding.repository_id,
+                    "repository_id": lease.binding.repository_id,
                     "teamlead_id": ticket.authorized_teamlead_id,
                     "requester_principal_id": ticket.requester_principal_id,
                     "thread_id": answer.thread_id,
@@ -746,14 +767,12 @@ class RootFleetV2RegistryStore:
                     "text": answer.text,
                 }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
                 try:
-                    prior = self._state._read_private_bytes_locked(path, max_bytes=MAX_HIVE_STATE_BYTES)
+                    self._save_worker_answer_locked(path, raw)
                 except HiveStateError as error:
-                    if str(error) != "state_not_found":
+                    if str(error) not in {"state_unavailable", "state_write_failed", "state_file_exists"}:
                         raise
-                    self._state._replace_private_bytes_locked(path, raw, create_only=True)
-                else:
-                    if prior != raw:
-                        raise ValueError
+                    # Check for a lost write acknowledgement before creating anything again.
+                    self._save_worker_answer_locked(path, raw)
         except (OSError, ValueError, AttributeError):
             raise RootFleetV2RegistryError("fleet_v2_worker_answer_unavailable") from None
 
@@ -762,6 +781,21 @@ class RootFleetV2RegistryStore:
         try:
             path = _worker_answer_path(order.request_id)
             with self._state.existing_pinned_locked(self._lock_identity, exclusive=False):
+                ticket_id = f"ticket:{teamlead_assignment_request_id(order.request_id)}"
+                binding = self._worker_answer_ticket_locked(ticket_id)
+                if binding is None:
+                    return None
+                ticket, _ = binding
+                if (
+                    ticket.phase is not SpawnPhase.STOPPED
+                    or ticket.authorized_teamlead_id != teamlead_id
+                    or ticket.work_package_id != order.work_package_id
+                ):
+                    return None
+                snapshot = _decode_pool_snapshot(self._read_bytes())
+                if any(type(row) is FleetDynamicWorkerPrincipalV2 and row.ticket_id == ticket_id
+                       for row in snapshot.runtime_principals):
+                    return None
                 try:
                     raw = self._state._read_private_bytes_locked(path, max_bytes=MAX_HIVE_STATE_BYTES)
                 except HiveStateError as error:

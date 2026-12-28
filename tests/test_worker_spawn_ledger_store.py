@@ -33,7 +33,7 @@ from the_hive.fleet_registry import (
     worker_registry_row_digest,
 )
 from the_hive.fleet_registry_v2_migration import _canonical_bytes
-from the_hive.hive.state import HiveStateStore
+from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive.runtime_account_allocator import _lease_binding_reference_from_document
 from the_hive.worker_resume import CapsuleGeneration, WorkerResumeCapsuleV2
 from the_hive.worker_spawn_ledger import (
@@ -2721,8 +2721,23 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
             object.__setattr__(completion, "lease", use)
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
                 registry.retire_completed_worker(reserved_worker, completion)
+            order = TeamleadWorkerOrder("project-worker", use.binding.repository_id, use.assignment_id, 1)
+            assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
-                registry.publish_completed_worker_answer(reserved_worker, completion, answer)
+                registry.retain_worker_answer(reserved_worker, replace(use, session_id="unassigned"), answer)
+            write = registry._state._replace_private_bytes_locked
+
+            def lost_answer_acknowledgement(path, raw, **options):
+                write(path, raw, **options)
+                raise HiveStateError("state_write_failed")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(registry._state, "_replace_private_bytes_locked", lost_answer_acknowledgement)
+                registry.retain_worker_answer(reserved_worker, use, answer)
+            registry.retain_worker_answer(reserved_worker, use, answer)
+            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
+                registry.retain_worker_answer(reserved_worker, use, replace(answer, text="Different result"))
+            assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
             foreign = object.__new__(WorkerUseCompletion)
             object.__setattr__(foreign, "_seal", _WORKER_USE_COMPLETION_SEAL)
             object.__setattr__(foreign, "lease", replace(use, assignment_id="other"))
@@ -2739,20 +2754,15 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
             monkeypatch.setattr(WorkerSpawnLedger, "append_phase", lost_acknowledgement)
             root._record_completed_worker(port, receipt, completion)
             assert _store(state_root).read().tickets[0].phase is SpawnPhase.STOPPED
+            assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
                 registry.retire_completed_worker(reserved_worker, foreign)
             registry.retire_completed_worker(reserved_worker, completion)
             assert registry.load() == remove
-            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
-                registry.publish_completed_worker_answer(reserved_worker, foreign, answer)
-            registry.publish_completed_worker_answer(reserved_worker, completion, answer)
-            registry.publish_completed_worker_answer(reserved_worker, completion, answer)
-            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
-                registry.publish_completed_worker_answer(reserved_worker, completion, replace(answer, text="Different result"))
             saved_answer, = state_root.glob("completed-worker-*.json")
             assert json.loads(saved_answer.read_bytes())["text"] == answer.text
-            order = TeamleadWorkerOrder("project-worker", use.binding.repository_id, use.assignment_id, 1)
-            assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) == answer.text
+            reopened = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+            assert reopened.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) == answer.text
             assert registry.read_completed_worker_answer(order, teamlead_id="foreign") is None
             assert registry.read_completed_worker_answer(
                 replace(order, repo_id="foreign"), teamlead_id=harness.teamlead.principal_id,
