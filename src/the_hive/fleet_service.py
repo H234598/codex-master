@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import ContextManager, Mapping, TypeVar, cast
 
 from .fleet_registry import (
+    MAX_FLEET_SECRET_BYTES as MAX_SECRET_BYTES,
     FleetAccount,
     FleetAccountV2,
     FleetSeries,
@@ -91,7 +92,6 @@ MAX_LIMIT_BYTES = 256 * 1024
 MAX_RATE_LIMIT_BYTES = 256 * 1024
 MAX_USAGE_BYTES = 1024 * 1024
 MAX_EVENT_BYTES = 512 * 1024
-MAX_SECRET_BYTES = 16 * 1024
 _REMOTE_OLLAMA_DOCUMENT = PurePosixPath("remote-ollama-operations.json")
 _REMOTE_OLLAMA_STATE_BYTES = 512 * 1024
 _CREDENTIAL_BINDING_SALT_BYTES = 32

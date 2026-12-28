@@ -79,6 +79,56 @@ def test_legacy_source_reader_holds_writer_and_spawn_admission_locks(tmp_path):
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
+@pytest.mark.parametrize("kind", ("regular", "symlink", "public", "changed"))
+def test_native_gemini_reader_uses_only_the_held_legacy_source(tmp_path, kind):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, _, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    secrets = legacy / "secrets"
+    secrets.mkdir(mode=0o700)
+    key = secrets / "gemini-secondary.secret"
+    if kind == "symlink":
+        target = tmp_path / "synthetic.key"
+        target.write_bytes(b"fixture")
+        key.symlink_to(target)
+    else:
+        key.write_bytes(b"fixture")
+        key.chmod(0o644 if kind == "public" else 0o600)
+
+    with _directory(tmp_path) as root:
+        with selection._lease_legacy_source(root, pin, shared_admission=True) as (
+            read_source,
+            _,
+        ):
+            reads = []
+
+            def read_pinned_source():
+                source = read_source()
+                if kind == "changed" and reads:
+                    replacement = secrets / "other.secret"
+                    replacement.write_bytes(b"other fixture")
+                    replacement.chmod(0o600)
+                    replacement.replace(key)
+                reads.append(True)
+                return source
+
+            if kind == "regular":
+                assert (
+                    selection._read_legacy_gemini_credential(
+                        root, pin, read_pinned_source, "gemini-secondary"
+                    )
+                    == b"fixture"
+                )
+                assert len(reads) == 2
+                assert (legacy / "registry.json").read_bytes() == raw
+            else:
+                with pytest.raises(selection._InstallStageError, match="fleet_v2_gemini_credential_unverified"):
+                    selection._read_legacy_gemini_credential(
+                        root, pin, read_pinned_source, "gemini-secondary"
+                    )
+
+
 def test_legacy_source_reader_refuses_when_spawn_admission_is_held(tmp_path):
     from the_hive import fleet_home_broker_selection_v2 as selection
 

@@ -89,6 +89,7 @@ from the_hive.fleet_worker_credential_enrollment import (
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
+    _read_legacy_gemini_credential,
     _regular_pool_base_bytes,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
@@ -1216,6 +1217,7 @@ class _InstalledWorkerProjectAuthority:
     read_selected_pool_base: Callable[[bytes], bytes] | None = None
     teamlead_slots: tuple[ManagedTeamleadEnrollment, ...] = ()
     regular_scope: RegularV1Preparation | None = None
+    read_legacy_gemini_credential: Callable[[str], bytes] | None = None
 
 
 @contextmanager
@@ -1314,9 +1316,28 @@ def _lease_installed_worker_project_authority(
         ):
             root._fail("root_worker_unit_scope_unverified")
         inspect_unit = held.enter_context(_lease_worker_unit_inspection(deadline_ns))
+
+        def read_gemini_credential(account_id: str) -> bytes:
+            root._pid1_now(deadline_ns)
+            key = _read_legacy_gemini_credential(
+                pid1_root, legacy, verify_legacy_source, account_id
+            )
+            root._pid1_now(deadline_ns)
+            return key
+
         yield _InstalledWorkerProjectAuthority(
-            pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit, legacy.owner, auth,
-            read_selected_pool_base, legacy.teamlead_slots, scope,
+            pid1_root,
+            home_parent,
+            runtime_fd,
+            registry,
+            archive,
+            inspect_unit,
+            legacy.owner,
+            auth,
+            read_selected_pool_base,
+            legacy.teamlead_slots,
+            scope,
+            read_legacy_gemini_credential=read_gemini_credential,
         )
 
 

@@ -18,7 +18,7 @@ from the_hive.codex_usage_credential_authority import (
     _STATE_DIRECTORY_BACKING_ID,
 )
 from the_hive.dynamic_teamlead_a3_registry import _decode_pool_snapshot, _unique_registry_object
-from the_hive.fleet_agent_launcher import _check_v2_staged_auth_file
+from the_hive.fleet_agent_launcher import _check_v2_staged_auth_file, _program_stat
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 from the_hive.fleet_home_broker_install_host_v2 import (
     _POLICY_RECEIPT,
@@ -84,9 +84,14 @@ from the_hive.fleet_legacy_admission_fence import (
 from the_hive.fleet_v1_admission_mount import LegacyAdmissionMountError, remove_admission_mount
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
+    MAX_FLEET_SECRET_BYTES,
+    AuthKind,
     FleetDynamicWorkerPrincipalV2,
     FleetSnapshot,
     FleetSnapshotV2,
+    Provider,
+    SecretState,
+    _ACCOUNT_ID_RE,
     worker_registry_intent_matches,
     build_inventory,
     normalize_fleet_document,
@@ -285,6 +290,70 @@ def _lease_legacy_source(
             read_source()
         finally:
             active = False
+
+
+def _read_legacy_gemini_credential(
+    root: int,
+    pin: LegacyFleetSourcePin,
+    read_source: Callable[[], FleetSnapshot],
+    account_id: str,
+) -> bytes:
+    """Read an existing Gemini key under the Root owner's held legacy source lease."""
+
+    error = "fleet_v2_gemini_credential_unverified"
+    if type(account_id) is not str or _ACCOUNT_ID_RE.fullmatch(account_id) is None:
+        raise _InstallStageError(error)
+    snapshot = read_source()
+    account = next(
+        (row for row in snapshot.accounts if row.account_id == account_id), None
+    )
+    if (
+        account is None
+        or not account.enabled
+        or account.provider is not Provider.GEMINI_API
+        or account.auth_kind is not AuthKind.API_KEY
+        or account.secret_state is not SecretState.CONFIGURED
+    ):
+        raise _InstallStageError(error)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    name = f"{account_id}.secret"
+    try:
+        with (
+            _legacy_directory_view(
+                root, pin.directory, pin, pin.directory_identity
+            ) as fleet,
+            _open_at(fleet, "secrets", _DIRECTORY_FLAGS) as directory,
+            _open_at(directory, name, flags) as fd,
+        ):
+            directory_identity = _identity(os.fstat(directory))
+            _legacy_source_metadata(
+                os.fstat(directory), pin, directory_identity, directory=True
+            )
+            before = os.fstat(fd)
+            _legacy_source_metadata(before, pin, _identity(before))
+            if not 0 < before.st_size <= MAX_FLEET_SECRET_BYTES:
+                raise _InstallStageError(error)
+            secret = os.pread(fd, MAX_FLEET_SECRET_BYTES + 1, 0)
+            if read_source() != snapshot:
+                raise _InstallStageError(error)
+            _legacy_source_metadata(
+                os.stat("secrets", dir_fd=fleet, follow_symlinks=False),
+                pin,
+                directory_identity,
+                directory=True,
+            )
+            named = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if (
+                _identity(before)[0] != directory_identity[0]
+                or directory_identity[0] != pin.directory_identity[0]
+                or len(secret) != before.st_size
+                or _program_stat(os.fstat(fd)) != _program_stat(before)
+                or _program_stat(named) != _program_stat(before)
+            ):
+                raise _InstallStageError(error)
+            return secret
+    except (OSError, ValueError):
+        raise _InstallStageError(error) from None
 
 
 @contextmanager
