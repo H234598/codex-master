@@ -402,7 +402,7 @@ def _queen_ssh_agent_identities(socket: Path, uid: int) -> frozenset[bytes] | No
             return None
     try:
         result = subprocess.run(
-            ["/usr/bin/ssh-add", "-l", "-E", "sha256"],
+            ["/usr/bin/ssh-add", "-L"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
@@ -419,13 +419,18 @@ def _queen_ssh_agent_identities(socket: Path, uid: int) -> frozenset[bytes] | No
         return frozenset()
     if result.returncode:
         return None
-    identities = frozenset(
-        fields[1]
-        for line in result.stdout.splitlines()
-        if len(fields := line.split(maxsplit=2)) >= 2
-        and re.fullmatch(rb"SHA256:[A-Za-z0-9+/]{43}", fields[1])
-    )
-    return identities or None
+    # A key and its certificate can share a fingerprint. Keep the public blobs.
+    identities = set()
+    for line in result.stdout.splitlines():
+        fields = line.split(maxsplit=2)
+        if (
+            len(fields) < 2
+            or re.fullmatch(rb"[A-Za-z0-9._+@-]+", fields[0]) is None
+            or re.fullmatch(rb"[A-Za-z0-9+/]+={0,2}", fields[1]) is None
+        ):
+            return None
+        identities.add(b" ".join(fields[:2]))
+    return frozenset(identities) if identities else None
 
 
 def _queen_ssh_agent_socket(runtime: Path, uid: int) -> str | None:

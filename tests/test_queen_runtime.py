@@ -226,26 +226,28 @@ def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path, monk
         assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
 
 
-@pytest.mark.parametrize("exit_code, has_fingerprints", [(0, True), (0, False), (1, False), (2, False)])
+@pytest.mark.parametrize("exit_code, output_kind", [(0, "keys"), (0, "malformed"), (0, "empty"), (1, "empty"), (2, "empty")])
 @pytest.mark.parametrize("privileged", [False, True])
-def test_queen_ssh_agent_probe_uses_observed_fingerprints(
-    tmp_path, monkeypatch, exit_code, has_fingerprints, privileged
+def test_queen_ssh_agent_probe_preserves_public_keys_and_certificates(
+    tmp_path, monkeypatch, exit_code, output_kind, privileged
 ):
     uid, gid = 1000, 1001
     monkeypatch.setattr(queen_launch.os, "geteuid", lambda: 0 if privileged else uid)
     monkeypatch.setattr(queen_launch.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_gid=gid))
     socket = tmp_path / "ssh"
-    fingerprint = b"SHA256:" + b"A" * 43
-    output = b"256 " + fingerprint + b" some comment (ED25519)\n" if has_fingerprints else b""
+    key = b"ssh-ed25519 a2V5"
+    certificate = b"ssh-ed25519-cert-v01@openssh.com Y2VydA=="
+    key_output = key + b" one comment\n" + certificate + b" other comment\n" + key + b" duplicate\n"
+    output = {"keys": key_output, "malformed": key_output + b"invalid\n", "empty": b""}[output_kind]
     run = Mock(return_value=subprocess.CompletedProcess(["ssh-add"], exit_code, stdout=output))
     monkeypatch.setattr(queen_launch.subprocess, "run", run)
     expected = None
-    if has_fingerprints:
-        expected = frozenset({fingerprint})
+    if output_kind == "keys":
+        expected = frozenset({key, certificate})
     elif exit_code == 1:
         expected = frozenset()
     assert queen_launch._queen_ssh_agent_identities(socket, uid) == expected
-    assert run.call_args.args[0] == ["/usr/bin/ssh-add", "-l", "-E", "sha256"]
+    assert run.call_args.args[0] == ["/usr/bin/ssh-add", "-L"]
     assert run.call_args.kwargs["env"]["SSH_AUTH_SOCK"] == str(socket)
     assert run.call_args.kwargs["user"] == (uid if privileged else None)
     assert run.call_args.kwargs["group"] == (gid if privileged else None)
