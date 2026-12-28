@@ -2503,7 +2503,6 @@ def read_running_gemini_credential_once(
 ) -> bytes:
     """Provide one current key to the authenticated broker for its active request."""
     from the_hive.fleet_gemini_worker_evidence import GeminiWorkerCredentialOrder, root_gemini_quota_service
-    from the_hive.fleet_worker_credential_enrollment import gemini_worker_account_digest
 
     order = GeminiWorkerCredentialOrder.decode(raw)
     with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
@@ -2512,36 +2511,15 @@ def read_running_gemini_credential_once(
         if read_key is None:
             root._fail("root_worker_gemini_credential_unverified")
 
-        def require_running_worker() -> None:
+        def require_current_broker() -> None:
             root._pid1_now(deadline_ns)
             require_broker()
-            snapshot = _decode_pool_snapshot(registry._read_bytes())
-            worker = next((
-                row for row in snapshot.runtime_principals
-                if type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == order.principal_id
-            ), None)
-            if (
-                worker is None or worker.enabled is not True or worker.ticket_id != order.ticket_id
-                or (worker.model, worker.reasoning) != (order.selection.model, order.selection.reasoning)
-            ):
-                root._fail("root_worker_gemini_credential_unverified")
-            state = _decode_worker_ledger(registry._state._read_private_bytes_locked(
-                _LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES,
-            ))
-            ticket, _ = _require_worker_registry_intent(
-                worker,
-                next((row for row in state.tickets if row.ticket_id == worker.ticket_id), None),
-                next((row for row in state.registry_intents if row.ticket_id == worker.ticket_id), None),
-            )
-            if (
-                ticket.phase is not SpawnPhase.RUNNING
-                or ticket.account_binding_digest != gemini_worker_account_digest(order.selection)
-            ):
-                root._fail("root_worker_gemini_credential_unverified")
 
+        require_current_broker()
         quota = root_gemini_quota_service(
             registry, order.selection, read_legacy_key=read_key,
-            prepare_staged=_label_worker_credential_enrollment, require_credential_scope=require_running_worker,
+            prepare_staged=_label_worker_credential_enrollment, require_credential_scope=require_current_broker,
+            running_worker=(order.principal_id, order.ticket_id),
         )
         key = quota.read_gemini_pool_secret(order.reservation)
         require_broker()

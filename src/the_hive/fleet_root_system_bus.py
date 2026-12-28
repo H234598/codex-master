@@ -4218,12 +4218,12 @@ def _collect_managed_gemini_worker(
     worker: FleetDynamicWorkerPrincipalV2,
     order: TeamleadWorkerOrder,
     objective: str,
+    cancelled: Event,
     *,
     registry: RootFleetV2RegistryStore,
     release: ControlReleaseSpecV2,
     deadline_ns: int,
     authorize: Callable[[], AbstractContextManager[None]],
-    cancelled: Event,
 ) -> None:
     from the_hive.fleet_gemini_worker_evidence import GeminiWorkerCredentialOrder, root_gemini_quota_service
     from the_hive.fleet_gemini_worker_stream import GeminiWorkerStreamClient
@@ -4266,7 +4266,10 @@ def _collect_managed_gemini_worker(
             session.stream, (post.main_process.pid, post.agent_uid, post.agent_gid), selection,
             agent_pidfd=session.pidfd, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
         )
-        quota = root_gemini_quota_service(registry, selection, read_legacy_key=deny_direct_key_read)
+        quota = root_gemini_quota_service(
+            registry, selection, read_legacy_key=deny_direct_key_read,
+            running_worker=(worker.principal_id, worker.ticket_id),
+        )
         with authorize():
             _pid1_now(deadline_ns)
         answer = quota.run_gemini_pool_turn(

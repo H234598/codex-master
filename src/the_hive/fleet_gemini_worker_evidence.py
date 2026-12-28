@@ -22,7 +22,10 @@ from .fleet_home_broker_protocol import (
     validate_agent_start_gemini_selection,
     validate_gemini_worker_parameters,
 )
-from .fleet_registry import FleetSnapshotV2, LimitState, Provider, fleet_document
+from .fleet_registry import (
+    FleetDynamicWorkerPrincipalV2, FleetSnapshotV2, LimitState, Provider,
+    fleet_document, worker_registry_intent_matches,
+)
 from .fleet_service import (
     MAX_LIMIT_BYTES,
     MAX_RATE_LIMIT_BYTES,
@@ -37,10 +40,12 @@ from .fleet_gemini_worker import _model_response
 from .fleet_runners import FleetRunnerError
 from .fleet_worker_credential_enrollment import (
     _read_gemini_enrollments_locked,
+    gemini_worker_account_digest,
     require_gemini_worker_enrollment_locked,
 )
 from .hive.state import HiveStateError
 from .worker_model_resolution import QualifiedGeminiWorkerRoute
+from .worker_spawn_ledger import SpawnPhase
 
 _PROOFS = PurePosixPath("worker-gemini-model-proofs.json")
 _RATE = PurePosixPath("worker-gemini-rate-limits.json")
@@ -396,6 +401,34 @@ def _project_proven_accounts(
     return replace(snapshot, accounts=tuple(project(row) for row in snapshot.accounts))
 
 
+def _require_running_gemini_worker(
+    registry: RootFleetV2RegistryStore,
+    snapshot: FleetSnapshotV2,
+    selection: AgentStartGeminiSelection,
+    principal_id: str,
+    ticket_id: str,
+) -> None:
+    validate_agent_start_gemini_selection(selection, principal_id=principal_id)
+    worker = next((
+        row for row in snapshot.runtime_principals
+        if type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == principal_id
+    ), None)
+    bound = registry._worker_answer_ticket_locked(ticket_id)
+    if (
+        worker is None or worker.enabled is not True or worker.ticket_id != ticket_id
+        or (worker.model, worker.reasoning) != (selection.model, selection.reasoning)
+        or bound is None
+    ):
+        raise FleetSecretError("gemini_credential_unverified")
+    ticket, intent = bound
+    if (
+        ticket.phase is not SpawnPhase.RUNNING
+        or ticket.account_binding_digest != gemini_worker_account_digest(selection)
+        or not worker_registry_intent_matches(worker, ticket, intent)
+    ):
+        raise FleetSecretError("gemini_credential_unverified")
+
+
 def root_gemini_quota_service(
     registry: RootFleetV2RegistryStore,
     selection: AgentStartGeminiSelection,
@@ -403,6 +436,7 @@ def root_gemini_quota_service(
     read_legacy_key: Callable[[str], bytes],
     prepare_staged: Callable[[int], None] | None = None,
     qualification: bool = False,
+    running_worker: tuple[str, str] | None = None,
     require_credential_scope: Callable[[], None] | None = None,
 ) -> FleetService:
     """Reserve and charge the existing limiter under the native Registry lock."""
@@ -444,14 +478,17 @@ def root_gemini_quota_service(
         with state._borrow_existing_exclusive(registry._lock_identity):
             if path == paths.registry:
                 snapshot = _decode_pool_snapshot(registry._read_bytes())
-                proofs = tuple(
+                if running_worker is not None:
+                    _require_running_gemini_worker(registry, snapshot, selection, *running_worker)
+                proofs = () if running_worker is not None else tuple(
                     row
                     for row in _fresh_gemini_proofs_locked(registry, datetime.now(UTC))
                     if row.selection == selection
                 )
-                if not proofs and not qualification:
+                continuing = running_worker is not None
+                if not proofs and not (qualification or continuing):
                     raise FleetSecretError("gemini_credential_unverified")
-                if qualification:
+                if qualification or continuing:
                     _, enrolled = _read_gemini_enrollments_locked(registry)
                     if (
                         enrolled.get(selection.account_id)
@@ -528,7 +565,7 @@ def root_gemini_quota_service(
         probe_max_age_seconds=_PROOF_SECONDS,
         gemini_pool_credential_reader=read_credential,
         gemini_pool_selection=selection,
-        gemini_pool_qualification=qualification,
+        gemini_pool_qualification=qualification or running_worker is not None,
     )
 
 

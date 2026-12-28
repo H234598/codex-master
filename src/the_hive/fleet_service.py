@@ -2658,11 +2658,11 @@ class FleetService:
         if isinstance(model, str) and model:
             model_names.add(model)
         model_names = sorted(model_names)
-        for model in model_names:
+        for observed_model in model_names:
             model_minute = [
-                event for event in recent_minute if event.get("model") == model
+                event for event in recent_minute if event.get("model") == observed_model
             ]
-            model_day = [event for event in recent_day if event.get("model") == model]
+            model_day = [event for event in recent_day if event.get("model") == observed_model]
             model_observed = {
                 "rpm": len(model_minute),
                 "tpm": sum(int(event.get("input_tokens", 0)) for event in model_minute),
@@ -2671,7 +2671,7 @@ class FleetService:
                     int(event.get("tool_call_count", 0)) for event in model_day
                 ),
             }
-            model_profile = self.gemini_quota_profile(account_id, model=model)
+            model_profile = self.gemini_quota_profile(account_id, model=observed_model)
             model_limits = {
                 "rpm": model_profile.get("rpm_limit"),
                 "tpm": model_profile.get("tpm_limit"),
@@ -2729,8 +2729,8 @@ class FleetService:
                             "at_utc": candidate_event.get("at_utc"),
                         }
                     break
-            model_evaluations[model] = {
-                "model": model,
+            model_evaluations[observed_model] = {
+                "model": observed_model,
                 "observed": model_observed,
                 "limits": model_limits,
                 "resets_at_utc": resets_at_utc,

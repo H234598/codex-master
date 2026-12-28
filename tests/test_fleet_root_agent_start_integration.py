@@ -1839,6 +1839,59 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
         assert not checked
 
 
+def test_gemini_collector_receives_cancellation_and_retains_result(monkeypatch, tmp_path):
+    from functools import partial
+    from the_hive import fleet_gemini_worker_evidence, fleet_gemini_worker_stream
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+    principal_id = "dw-" + "7" * 32
+    worker = SimpleNamespace(principal_id=principal_id, ticket_id="ticket-gemini")
+    selection = system_bus.AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    )
+    use = UseLease(
+        "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 9, 10, 1),
+        principal_id, "worker-request", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+    )
+    session = SimpleNamespace(
+        thread=system_bus._RootManagedGeminiWorker(selection), worker_use=use, stream=object(), pidfd=9,
+        process=SimpleNamespace(
+            main_process=SimpleNamespace(pid=17), agent_uid=1000, agent_gid=1000, invocation_id="a" * 32,
+        ),
+    )
+    order = object()
+    cancelled = Event()
+    retained = []
+
+    def client(channel, credentials, actual, **kwargs):
+        assert (channel, credentials, actual) == (session.stream, (17, 1000, 1000), selection)
+        assert kwargs["cancelled"] is cancelled
+        return SimpleNamespace(finish=lambda: retained.append("finished"))
+
+    def run_turn(objective, **kwargs):
+        assert objective == "Read the title"
+        assert kwargs["model"] == selection.model
+        return "Title"
+
+    def quota(_registry, actual, *, read_legacy_key, running_worker):
+        assert actual == selection and running_worker == (principal_id, worker.ticket_id)
+        return SimpleNamespace(run_gemini_pool_turn=run_turn)
+
+    def retain(actual, lease, answer, **kwargs):
+        assert (actual, lease, kwargs["order"]) == (worker, use, order)
+        retained.append(answer.text)
+
+    monkeypatch.setattr(fleet_gemini_worker_stream, "GeminiWorkerStreamClient", client)
+    monkeypatch.setattr(fleet_gemini_worker_evidence, "root_gemini_quota_service", quota)
+    collect = partial(
+        system_bus._collect_managed_gemini_worker, session, worker, order, "Read the title",
+        registry=SimpleNamespace(retain_worker_answer=retain), release=SPEC,
+        deadline_ns=monotonic_ns() + 5_000_000_000, authorize=nullcontext,
+    )
+    collect(cancelled)
+    assert retained == ["Title", "finished"]
+
+
 @pytest.mark.parametrize("drift", (None, "credential", "account", "model", "profile", "generation"))
 def test_root_gemini_selection_uses_the_current_worker_grant_and_enrollment(monkeypatch, drift):
     from the_hive import fleet_worker_credential_enrollment as enrollment

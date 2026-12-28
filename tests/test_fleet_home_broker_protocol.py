@@ -822,8 +822,9 @@ def test_private_gemini_start_wire_is_exclusive_and_worker_only():
     assert "codex_selection" not in document
     assert document["gemini_selection"]["credential_binding_id"] == selected.credential_binding_id
     document["codex_selection"] = {"model": "gpt-6-sol", "reasoning": "low"}
-    with pytest.raises(ChpbValidationError):
-        decode_chpb_message(json.dumps(document).encode())
+    with pytest.raises(ChpbValidationError) as error:
+        decode_chpb_message((json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode())
+    assert error.value.code is ChpbValidationCode.UNKNOWN_FIELD
     with pytest.raises(ChpbValidationError):
         encode_chpb_message(dataclasses.replace(original, codex_selection=None, gemini_selection=selected))
     for rejected in (

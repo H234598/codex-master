@@ -526,28 +526,36 @@ def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker
                 ticket_id=worker.ticket_id, phase=SpawnPhase.START_GRANTED,
                 account_binding_digest=gemini_worker_account_digest(selection),
             )
-            state = SimpleNamespace(tickets=(ticket,), registry_intents=(ticket,))
             with monkeypatch.context() as native:
                 native.setattr(authority, "read_legacy_gemini_credential", read_key, raising=False)
-                native.setattr(owner, "_decode_pool_snapshot", lambda _raw: replace(
+                native.setattr(evidence, "_decode_pool_snapshot", lambda _raw: replace(
                     snapshot, runtime_principals=(worker,),
                 ))
-                native.setattr(owner, "_decode_worker_ledger", lambda _raw: state)
-                native.setattr(owner, "_require_worker_registry_intent", lambda *args: (ticket, ticket))
-                native.setattr(owner, "_LEDGER_PATH", evidence._RATE)
+                native.setattr(registry, "_worker_answer_ticket_locked", lambda _ticket_id: (ticket, ticket))
+                native.setattr(evidence, "worker_registry_intent_matches", lambda *args: args == (worker, ticket, ticket))
+                encode_snapshot = evidence.fleet_document
+                native.setattr(evidence, "fleet_document", lambda current: encode_snapshot(
+                    replace(current, runtime_principals=()),
+                ))
 
                 def read_native(order):
                     return owner.read_running_gemini_credential_once(
                         order.encode(), require_broker=lambda: None, deadline_ns=monotonic_ns() + 5_000_000_000,
                     )
 
-                with pytest.raises(owner.root.RootSystemBusError, match="root_worker_gemini_credential_unverified"):
+                with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
                     read_native(credential_order)
                 ticket.phase = SpawnPhase.RUNNING
+                native.setattr(evidence, "_fresh_gemini_proofs_locked", lambda *args: ())
+                with registry._lease_current_snapshot() as current:
+                    assert evidence.read_root_gemini_routes(registry, current) == ()
                 with pytest.raises(FleetSecretError, match="gemini_reservation_unavailable"):
                     read_native(replace(credential_order, reservation_id="0" * 32))
                 assert key_reads == [account.account_id]
                 assert read_native(credential_order) == key
+                ticket.phase = SpawnPhase.DRAINING
+                with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
+                    read_native(credential_order)
         current_key = b"unexpected-key"
         with pytest.raises(FleetSecretError, match="gemini_credential_unverified"):
             quota.read_gemini_pool_secret(reservation)
