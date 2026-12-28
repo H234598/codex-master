@@ -20,6 +20,7 @@ from types import MappingProxyType
 from typing import ContextManager, Mapping, TypeVar, cast
 
 from .fleet_registry import (
+    GEMINI_CREDENTIAL_BINDING_DOMAIN,
     MAX_FLEET_SECRET_BYTES as MAX_SECRET_BYTES,
     FleetAccount,
     FleetAccountV2,
@@ -95,7 +96,6 @@ MAX_EVENT_BYTES = 512 * 1024
 _REMOTE_OLLAMA_DOCUMENT = PurePosixPath("remote-ollama-operations.json")
 _REMOTE_OLLAMA_STATE_BYTES = 512 * 1024
 _CREDENTIAL_BINDING_SALT_BYTES = 32
-_CREDENTIAL_BINDING_DOMAIN = b"codex-master:gemini-credential-binding:v1\0"
 GEMINI_MIN_REQUEST_INTERVAL_SECONDS = 60
 GEMINI_TIER1_LOCAL_REQUEST_INTERVAL_SECONDS = 4
 GEMINI_TIER1_SPEND_RATE_LIMIT_USD_PER_10_MINUTES = 10.0
@@ -3791,7 +3791,7 @@ class FleetService:
             raise FleetSecretError("credential_binding_unavailable")
         digest = hmac.new(
             self._credential_binding_salt_locked(allow_create=allow_create_salt),
-            _CREDENTIAL_BINDING_DOMAIN + secret_bytes,
+            GEMINI_CREDENTIAL_BINDING_DOMAIN + secret_bytes,
             hashlib.sha256,
         ).hexdigest()
         return f"hmac-sha256:{digest}"

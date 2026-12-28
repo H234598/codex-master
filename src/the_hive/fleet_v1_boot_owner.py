@@ -81,7 +81,9 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _Filesyst
 from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
 from the_hive.fleet_worker_executor_endpoint import WORKER_EXECUTOR_CONFIG, worker_executor_config
 from the_hive.fleet_worker_credential_enrollment import (
+    GeminiWorkerEnrollmentRequest,
     WorkerCredentialEnrollment,
+    publish_gemini_worker_enrollment_locked,
     publish_worker_credential_enrollment_locked,
     read_worker_credential_enrollments_locked,
     worker_credential_route_conflicts,
@@ -2244,26 +2246,93 @@ def enroll_installed_worker_credentials(
                 or sha256(backend.encode("ascii")).hexdigest() != enrollment.backend_account_sha256
             ):
                 root._fail(error)
-            credentials._qualify_openai_profile_batch((_OpenAIProfileQualificationInput(
-                enrollment.account_id, enrollment.profile_id, backend, False,
-                access_verifier=_worker_openai_access_verifier(authority.pid1_root),
-            ),))
+            credentials._qualify_openai_profile_batch(
+                (
+                    _OpenAIProfileQualificationInput(
+                        enrollment.account_id,
+                        enrollment.profile_id,
+                        backend,
+                        False,
+                        access_verifier=_worker_openai_access_verifier(
+                            authority.pid1_root
+                        ),
+                    ),
+                )
+            )
             root._pid1_now(deadline_ns)
 
-            def label_enrollment(descriptor: int) -> None:
-                context = _STATE_CONTEXT.encode("ascii")
-                os.setxattr(descriptor, "security.selinux", context + b"\0")
-                if os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != context:
-                    root._fail(error)
+            publish_worker_credential_enrollment_locked(
+                registry,
+                enrollment,
+                prepare_staged=_label_worker_credential_enrollment,
+            )
 
-            publish_worker_credential_enrollment_locked(registry, enrollment, prepare_staged=label_enrollment)
+
+def _label_worker_credential_enrollment(descriptor: int) -> None:
+    context = _STATE_CONTEXT.encode("ascii")
+    os.setxattr(descriptor, "security.selinux", context + b"\0")
+    if os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != context:
+        root._fail("root_worker_credential_enrollment_unverified")
+
+
+def enroll_installed_gemini_worker_credentials(
+    release: ControlReleaseSpecV2,
+    enrollment: GeminiWorkerEnrollmentRequest,
+    *,
+    deadline_ns: int,
+) -> None:
+    """Anchor a configured legacy Gemini key for an existing native Pool account."""
+
+    error = "root_worker_gemini_credential_enrollment_unverified"
+    if (os.geteuid(), os.getegid()) != (0, 0) or type(
+        enrollment
+    ) is not GeminiWorkerEnrollmentRequest:
+        root._fail(error)
+    with _lease_installed_worker_project_authority(
+        release, deadline_ns=deadline_ns
+    ) as authority:
+        read_base = authority.read_selected_pool_base
+        read_key = authority.read_legacy_gemini_credential
+        if read_base is None or read_key is None:
+            root._fail(error)
+        registry = authority.registry
+        with registry._state.existing_pinned_locked(
+            registry._lock_identity, exclusive=True, nonblocking=True
+        ):
+            base = _decode_pool_snapshot(read_base(registry._read_bytes()))
+            account = next(
+                (
+                    row
+                    for row in base.accounts
+                    if row.account_id == enrollment.account_id
+                ),
+                None,
+            )
+            if (
+                account is None
+                or account.provider is not Provider.GEMINI_API
+                or account.auth_kind is not AuthKind.API_KEY
+                or account.secret_state is not SecretState.CONFIGURED
+                or not account.enabled
+            ):
+                root._fail(error)
+            key = read_key(account.account_id)
+            root._pid1_now(deadline_ns)
+            publish_gemini_worker_enrollment_locked(
+                registry,
+                enrollment,
+                key,
+                prepare_staged=_label_worker_credential_enrollment,
+            )
 
 
 def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:
     path = "/var/lib/codex-master-home-broker/.v1-gpt1-qualification/openai-signing-keys.json"
     with (
         _lease_parent(pid1_root, path, (0, 0)) as (parent, name),
-        _open_at(parent, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC) as jwks,
+        _open_at(
+            parent, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+        ) as jwks,
     ):
         return _OpenAIAccessTokenVerifier(jwks)
 

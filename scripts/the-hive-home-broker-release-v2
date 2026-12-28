@@ -218,20 +218,42 @@ def _enroll_worker(manifest, archives, enrollment_path, enrollment_sha256):
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with _lease_approved_runtime(archives):
         from the_hive.fleet_control_release_v2 import decode_control_release_v2
-        from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
+        from the_hive.fleet_home_broker_install_selinux_v2 import (
+            _lease_system_site_paths,
+        )
         from the_hive.fleet_home_broker_install_stage_v2 import _open_at
 
         with _open_at(None, "/", flags) as root, _lease_system_site_paths(root):
             from the_hive.fleet_root_system_bus import RootSystemBusError
-            from the_hive.fleet_v1_boot_owner import enroll_installed_worker_credentials
-            from the_hive.fleet_worker_credential_enrollment import WorkerCredentialEnrollment
+            from the_hive.fleet_v1_boot_owner import (
+                enroll_installed_gemini_worker_credentials,
+                enroll_installed_worker_credentials,
+            )
+            from the_hive.fleet_worker_credential_enrollment import (
+                GeminiWorkerEnrollmentRequest,
+                WorkerCredentialEnrollment,
+            )
 
             try:
-                enroll_installed_worker_credentials(
-                    decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]),
-                    WorkerCredentialEnrollment(**request),
-                    deadline_ns=monotonic_ns() + 30_000_000_000,
+                release = decode_control_release_v2(
+                    manifest, json.loads(manifest)["payload_version"]
                 )
+                deadline = monotonic_ns() + 30_000_000_000
+                provider = request.pop("provider", "openai_chatgpt")
+                if provider == "gemini_api":
+                    enroll_installed_gemini_worker_credentials(
+                        release,
+                        GeminiWorkerEnrollmentRequest(**request),
+                        deadline_ns=deadline,
+                    )
+                elif provider == "openai_chatgpt":
+                    enroll_installed_worker_credentials(
+                        release,
+                        WorkerCredentialEnrollment(**request),
+                        deadline_ns=deadline,
+                    )
+                else:
+                    raise ValueError
             except RootSystemBusError:
                 raise ValueError from None
 

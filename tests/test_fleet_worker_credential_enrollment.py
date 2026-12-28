@@ -17,7 +17,11 @@ from the_hive.fleet_registry import (
     LimitState, Provider, RunnerKind, SecretState,
 )
 from the_hive.fleet_registry_v2_migration import _canonical_bytes
-from the_hive.fleet_worker_credential_enrollment import read_worker_credential_enrollments_locked
+from the_hive.fleet_worker_credential_enrollment import (
+    GeminiWorkerEnrollmentRequest,
+    read_worker_credential_enrollments_locked,
+    require_gemini_worker_enrollment_locked,
+)
 
 
 BACKEND = "known-account"
@@ -168,3 +172,76 @@ def test_worker_owner_rejects_a_mismatched_private_document_pin(tmp_path, monkey
     monkeypatch.setitem(enroll.__globals__, "_lease_approved_runtime", reject_import)
     with pytest.raises(ValueError):
         enroll(b"", {}, str(path), "0" * 64)
+
+
+def test_gemini_enrollment_anchors_existing_account_without_rewriting_pool(worker_authority):
+    authority, path, _, checks = worker_authority
+    with authority.registry._lease_current_snapshot() as snapshot:
+        account = FleetAccountV2(
+            "gemini-project",
+            "Gemini fixture",
+            Provider.GEMINI_API,
+            AuthKind.API_KEY,
+            SecretState.CONFIGURED,
+            LimitState.READY,
+            True,
+            None,
+            None,
+            None,
+        )
+        snapshot = replace(snapshot, accounts=(*snapshot.accounts, account))
+    expected_pool = _canonical_bytes(snapshot)
+    path.write_bytes(expected_pool)
+    key = [b"fixture-gemini-key"]
+    read_accounts = []
+
+    def read_key(account_id):
+        read_accounts.append(account_id)
+        return key[0]
+
+    authority.read_legacy_gemini_credential = read_key
+
+    def enroll(request):
+        owner.enroll_installed_gemini_worker_credentials(
+            SPEC, request, deadline_ns=monotonic_ns() + 5_000_000_000
+        )
+
+    with pytest.raises(
+        owner.root.RootSystemBusError,
+        match="root_worker_gemini_credential_enrollment_unverified",
+    ):
+        enroll(GeminiWorkerEnrollmentRequest("unregistered"))
+    assert read_accounts == []
+
+    request = GeminiWorkerEnrollmentRequest(account.account_id)
+    enroll(request)
+    enroll(request)
+    receipt = path.with_name("worker-gemini-credential-enrollments.json")
+    assert receipt.stat().st_mode & 0o777 == 0o600
+    assert key[0] not in receipt.read_bytes()
+    with authority.registry._lease_current_snapshot():
+        binding = require_gemini_worker_enrollment_locked(
+            authority.registry, account.account_id, key[0]
+        )
+        assert binding.startswith("hmac-sha256:")
+        assert read_worker_credential_enrollments_locked(authority.registry) == ()
+
+    previous_receipt = receipt.read_bytes()
+    key[0] = b"updated-fixture-gemini-key"
+    with pytest.raises(ValueError, match="worker_gemini_enrollment_conflict"):
+        enroll(request)
+    assert receipt.read_bytes() == previous_receipt
+    with authority.registry._lease_current_snapshot():
+        with pytest.raises(ValueError, match="worker_gemini_credential_unverified"):
+            require_gemini_worker_enrollment_locked(
+                authority.registry, account.account_id, key[0]
+            )
+
+    enroll(replace(request, expected_binding_id=binding))
+    with authority.registry._lease_current_snapshot():
+        rotated = require_gemini_worker_enrollment_locked(
+            authority.registry, account.account_id, key[0]
+        )
+    assert rotated != binding
+    assert path.read_bytes() == expected_pool
+    assert checks == []
