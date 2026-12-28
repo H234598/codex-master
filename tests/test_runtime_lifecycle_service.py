@@ -3041,6 +3041,10 @@ def test_public_install_persists_intent_before_installer_effects(
             else "after_manager_reload_before_activation"
         )
     home = bound.home
+    if pin_after_observation:
+        pins = HookSessionPinStoreV1.create_at(
+            home / ".local/state/the-hive/hook-session-pins-v1"
+        )
     monkeypatch.setattr(
         runtime_lifecycle,
         "_source_tree_binding",
@@ -3169,6 +3173,8 @@ def test_public_install_persists_intent_before_installer_effects(
 
     def ready_fixture_plan(**kwargs: object) -> dict[str, object]:
         refreshed = real_plan(**kwargs)
+        if "plan" not in refreshed:
+            return refreshed
         refreshed["plan"]["compatibility"] = {
             "status": "qualified",
             "sha256": hashlib.sha256(_CUTOVER_TEST_PROFILE).hexdigest(),
@@ -3915,9 +3921,6 @@ def test_public_install_persists_intent_before_installer_effects(
     ) + len(runtime_lifecycle._V2_MANAGER_UNITS)
     if pin_after_observation:
         sealed = observed_journal.payload["sealed"]
-        pins = HookSessionPinStoreV1.open_at(
-            home / ".local/state/the-hive/hook-session-pins-v1"
-        )
         pin = pins.bind_session(
             session_id="started-after-observation",
             generation=sealed["generation"],
@@ -3952,6 +3955,9 @@ def test_public_install_persists_intent_before_installer_effects(
         assert pins.bindings()[pin["session_id"]] == pin
     if crash_point == "foreign_pin_after_observation":
         assert committed["status"] == "runtime_lifecycle_plan_changed"
+        assert runtime_lifecycle.plan(home=home, systemctl=systemctl)["reason_codes"] == [
+            "runtime_lifecycle_observation_changed"
+        ]
         assert runtime_lifecycle._v2_load_journal(home).payload["phase"] == "OBSERVED"
         return
     if crash_point == "plugin_receipt_missing":
