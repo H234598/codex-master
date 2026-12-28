@@ -47,7 +47,7 @@ from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.worker_spawn_ledger import PrincipalRole, VerifiedPrincipalV2, WorkerPermissionReceipt
 from the_hive.worktree_lifecycle import (
     InitialWorkerUse, UseLease, WorktreeLifecycleStore,
-    _binding_from_payload, _binding_payload, _lease_from_payload, _lease_payload,
+    _binding_from_payload, _binding_payload, _lease_from_payload, _lease_payload, _worker_artifact_run_id,
 )
 
 
@@ -514,10 +514,6 @@ def _reserve_worker_worktree(
                 owner_pid=broker_pid, owner_pidfd=broker_pidfd, now=now,
             )
             return lease, existing is None
-
-
-def _worker_artifact_run_id(lease: UseLease) -> str:
-    return "worker-" + sha256(lease.lease_id.encode("ascii")).hexdigest()[:32]
 
 
 def _require_same_worker_assignment(

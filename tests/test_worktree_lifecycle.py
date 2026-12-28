@@ -580,9 +580,15 @@ def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
 
     fixture = worker_project_owner
     binding, owner = fixture.binding, fixture.store
-    owner._record_created_worktree(binding, fixture.attestation)
+    principal = "dw-" + "7" * 32
+    source = binding.canonical_source_path
+    attestation = HeadlessWriteScopeStore(tmp_path / "worker-runtime-scope").create(
+        principal, fixture.attestation.repository_root, source,
+        base_ref=None, managed_worktree_root=source.parent,
+    )
+    owner._record_created_worktree(binding, attestation)
     lease = owner.begin_use(
-        binding, principal_id="dw-" + "7" * 32, session_id="worker-session",
+        binding, principal_id=principal, session_id="worker-session",
         assignment_id="assignment-1", now=1,
     )
     unit = agent_unit_name_for_mcs("c1,c9")
@@ -640,6 +646,26 @@ def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
     assert reopened.active_use_for_assignment(lease.assignment_id) == bound
     assert isinstance(bound.runtime_scope, runtime_process.WorkerServiceScopeIdentity)
     assert bound.fence > lease.fence
+
+    reopened.reserve_native_reference(reference_id="unrelated-native-use", now=2)
+    run_id = lifecycle_module._worker_artifact_run_id(bound)
+    with pytest.raises(WorktreeLifecycleError, match="temporary_producer_reference_conflict"):
+        _create_registered_temporary_producer(fixture, bound, run_id="different-run", now=2)
+    producer = _create_registered_temporary_producer(fixture, bound, run_id=run_id, now=2)
+    registry = fixture.runtime.repositories
+    project = registry.get("repo-one")
+    assert project.common_git_identity is not None
+    with registry.storage_access(
+        project.repo_id, common_git_identity=project.common_git_identity.key,
+        expected_generation=registry.storage_generation,
+    ) as access:
+        with reopened.lease_temporary_producer_fd(
+            bound, registry, access=access, project_id=project.repo_id, run_id=run_id,
+            producer_path=producer,
+        ) as descriptor:
+            assert os.path.samestat(os.fstat(descriptor), producer.stat())
+    with pytest.raises(WorktreeLifecycleError, match="native_reference_active"):
+        reopened.assert_maintenance_references_clear(binding)
 
     with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
         RuntimeEndEvidence.observe(bound, now=3)
