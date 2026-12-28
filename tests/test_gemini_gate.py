@@ -319,6 +319,7 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
             worker = pool.submit(
                 gemini_stream.serve_gemini_worker_stream, agent, credentials, selection,
                 mcs_pair="c109,c497", tls_context=tls_context, allow_writes=False,
+                instructions="Follow the Hive policy.",
             )
             pidfd = os.pidfd_open(os.getpid())
             try:
@@ -344,6 +345,11 @@ def test_http_worker_preserves_tool_reply_history_and_counts_each_request(
         )
     assert answer == "Example heading"
     assert len(calls) == 2
+    if use_worker_stream:
+        assert all(
+            call["systemInstruction"] == {"parts": [{"text": "Follow the Hive policy."}]}
+            for call in calls
+        )
     assert calls[1]["contents"][1:] == [
         {"role": "model", "parts": [model_part]},
         {
