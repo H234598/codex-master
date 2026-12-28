@@ -6010,51 +6010,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 raise RootSystemBusError("root_agent_stdio_binding_invalid")
         relay = stdio.openai_relay
         if relay is not None:
-            relay_deadline = self._deadline_ns
-            if stdio.worker_relay_deadline_ns is not None:
-                relay_deadline = stdio.worker_relay_deadline_ns
-                if (
-                    stdio.worker_project is None
-                    or type(relay_deadline) is not int
-                    or relay_deadline < self._deadline_ns
-                ):
-                    _fail("root_agent_openai_scope_invalid")
-            if (
-                type(relay) is not OpenAICanaryRelayBinding
-                or type(self._source) is not _RootRegistryAgentStartSource
-                or not self._source.allows_openai_relay(
-                    binding.logical_principal_id, stdio.worker_permissions,
-                )
-                or relay.deadline_ns != relay_deadline
-                or type(stdio.native_executable_mode) is not int
-                or stdio.native_executable_mode not in (0o555, 0o755)
-                or type(stdio.staged_auth_sha256) is not str
-                or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
-                or relay.release_manifest_sha256
-                != sha256(encode_control_release_v2(binding.release)).hexdigest()
-            ):
-                _fail("root_agent_openai_scope_invalid")
-            approval = self._activation_binding
-            if relay.managed:
-                if (
-                    not getattr(self, "_managed", False)
-                    or approval is not None
-                    or relay.activation_id != self._managed_request
-                    or relay.boot_id != _control2_boot_id()
-                    or self._managed_check is None
-                ):
-                    _fail("root_agent_openai_scope_invalid")
-                self._managed_check()
-            elif (
-                getattr(self, "_managed", False)
-                or type(approval) is not _activation_journal._V1ActivationBinding
-                or approval.release is not binding.release
-                or approval.principal_id != binding.logical_principal_id
-                or relay.activation_id != approval.activation_id
-                or relay.boot_id != approval.boot_id
-            ):
-                _fail("root_agent_openai_scope_invalid")
-            encode_openai_canary_relay_binding(relay)
+            self._require_stdio_openai_relay(binding, stdio, relay)
         listener = lease_v1_stdio_listener(
             stdio.directory,
             stdio.group_id,
@@ -6066,6 +6022,55 @@ class _RootAgentStartAttempt(_NonTransferable):
         if relay is None:
             return listener
         return self._lease_launcher_stdio(binding, stdio, relay, listener)
+
+    def _require_stdio_openai_relay(
+        self, binding: PendingStartBinding, stdio: _RootV1StdioHandoff, relay: OpenAICanaryRelayBinding,
+    ) -> None:
+        relay_deadline = self._deadline_ns
+        if stdio.worker_relay_deadline_ns is not None:
+            relay_deadline = stdio.worker_relay_deadline_ns
+            if (
+                stdio.worker_project is None
+                or type(relay_deadline) is not int
+                or relay_deadline < self._deadline_ns
+            ):
+                _fail("root_agent_openai_scope_invalid")
+        if (
+            type(relay) is not OpenAICanaryRelayBinding
+            or type(self._source) is not _RootRegistryAgentStartSource
+            or not self._source.allows_openai_relay(
+                binding.logical_principal_id, stdio.worker_permissions,
+            )
+            or relay.deadline_ns != relay_deadline
+            or type(stdio.native_executable_mode) is not int
+            or stdio.native_executable_mode not in (0o555, 0o755)
+            or type(stdio.staged_auth_sha256) is not str
+            or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
+            or relay.release_manifest_sha256
+            != sha256(encode_control_release_v2(binding.release)).hexdigest()
+        ):
+            _fail("root_agent_openai_scope_invalid")
+        approval = self._activation_binding
+        if relay.managed:
+            if (
+                not getattr(self, "_managed", False)
+                or approval is not None
+                or relay.activation_id != self._managed_request
+                or relay.boot_id != _control2_boot_id()
+                or self._managed_check is None
+            ):
+                _fail("root_agent_openai_scope_invalid")
+            self._managed_check()
+        elif (
+            getattr(self, "_managed", False)
+            or type(approval) is not _activation_journal._V1ActivationBinding
+            or approval.release is not binding.release
+            or approval.principal_id != binding.logical_principal_id
+            or relay.activation_id != approval.activation_id
+            or relay.boot_id != approval.boot_id
+        ):
+            _fail("root_agent_openai_scope_invalid")
+        encode_openai_canary_relay_binding(relay)
 
     @contextmanager
     def _lease_worker_project(self, binding: PendingStartBinding) -> Iterator[NativeWorkerWorkspace | None]:
