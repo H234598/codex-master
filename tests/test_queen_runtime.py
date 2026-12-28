@@ -195,7 +195,7 @@ def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path, monk
     def identities(path, owner):
         assert owner == uid
         observations.append(path)
-        return keys.get(path, frozenset())
+        return keys.get(path)
 
     monkeypatch.setattr(queen_launch, "_queen_ssh_agent_identities", identities)
     assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
@@ -208,7 +208,11 @@ def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path, monk
             finally:
                 os.close(directory)
 
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
+        keys[hidden] = frozenset()
+        assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(hidden)
         keys[legacy] = frozenset({b"one"})
+        observations.clear()
         assert queen_launch._queen_ssh_agent_socket(runtime, uid) == str(legacy)
         assert observations == [customary, hidden, legacy]
         keys[hidden] = frozenset({b"one", b"two"})
@@ -222,21 +226,25 @@ def test_queen_launch_can_use_only_the_desktop_accounts_ssh_agent(tmp_path, monk
         assert queen_launch._queen_ssh_agent_socket(runtime, uid) is None
 
 
-@pytest.mark.parametrize("exit_code", [0, 1, 2])
+@pytest.mark.parametrize("exit_code, has_fingerprints", [(0, True), (0, False), (1, False), (2, False)])
 @pytest.mark.parametrize("privileged", [False, True])
-def test_queen_ssh_agent_probe_uses_observed_fingerprints(tmp_path, monkeypatch, exit_code, privileged):
+def test_queen_ssh_agent_probe_uses_observed_fingerprints(
+    tmp_path, monkeypatch, exit_code, has_fingerprints, privileged
+):
     uid, gid = 1000, 1001
     monkeypatch.setattr(queen_launch.os, "geteuid", lambda: 0 if privileged else uid)
     monkeypatch.setattr(queen_launch.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_gid=gid))
     socket = tmp_path / "ssh"
     fingerprint = b"SHA256:" + b"A" * 43
-    run = Mock(return_value=subprocess.CompletedProcess(
-        ["ssh-add"], exit_code, stdout=b"256 " + fingerprint + b" some comment (ED25519)\n",
-    ))
+    output = b"256 " + fingerprint + b" some comment (ED25519)\n" if has_fingerprints else b""
+    run = Mock(return_value=subprocess.CompletedProcess(["ssh-add"], exit_code, stdout=output))
     monkeypatch.setattr(queen_launch.subprocess, "run", run)
-    assert queen_launch._queen_ssh_agent_identities(socket, uid) == (
-        frozenset() if exit_code else frozenset({fingerprint})
-    )
+    expected = None
+    if has_fingerprints:
+        expected = frozenset({fingerprint})
+    elif exit_code == 1:
+        expected = frozenset()
+    assert queen_launch._queen_ssh_agent_identities(socket, uid) == expected
     assert run.call_args.args[0] == ["/usr/bin/ssh-add", "-l", "-E", "sha256"]
     assert run.call_args.kwargs["env"]["SSH_AUTH_SOCK"] == str(socket)
     assert run.call_args.kwargs["user"] == (uid if privileged else None)

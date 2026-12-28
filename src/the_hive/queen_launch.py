@@ -393,13 +393,13 @@ def _queen_home_owner(
     return account
 
 
-def _queen_ssh_agent_identities(socket: Path, uid: int) -> frozenset[bytes]:
+def _queen_ssh_agent_identities(socket: Path, uid: int) -> frozenset[bytes] | None:
     account = None
     if os.geteuid() != uid:
         try:
             account = pwd.getpwuid(uid)
         except KeyError:
-            return frozenset()
+            return None
     try:
         result = subprocess.run(
             ["/usr/bin/ssh-add", "-l", "-E", "sha256"],
@@ -414,20 +414,22 @@ def _queen_ssh_agent_identities(socket: Path, uid: int) -> frozenset[bytes]:
             extra_groups=() if account is not None else None,
         )
     except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode == 1:
         return frozenset()
     if result.returncode:
-        return frozenset()
+        return None
     identities = frozenset(
         fields[1]
         for line in result.stdout.splitlines()
         if len(fields := line.split(maxsplit=2)) >= 2
         and re.fullmatch(rb"SHA256:[A-Za-z0-9+/]{43}", fields[1])
     )
-    return identities
+    return identities or None
 
 
 def _queen_ssh_agent_socket(runtime: Path, uid: int) -> str | None:
-    """Pass an owned, reachable agent which covers the desktop key set."""
+    """Pass an owned, reachable agent which covers the current desktop key set."""
     try:
         directory = runtime.lstat()
     except OSError:
@@ -443,7 +445,7 @@ def _queen_ssh_agent_socket(runtime: Path, uid: int) -> str | None:
             continue
         if target.is_relative_to(runtime) and info.st_uid == uid and stat.S_ISSOCK(info.st_mode):
             identities = _queen_ssh_agent_identities(candidate, uid)
-            if identities:
+            if identities is not None:
                 usable.append((candidate, info, identities))
     # A default must not discard keys exposed by another usable desktop
     # agent. A caller with a required fingerprint can select per SSH use.
