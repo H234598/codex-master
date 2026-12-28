@@ -23,7 +23,7 @@ from the_hive.worker_spawn_ledger_store import _encode_state
 
 @pytest.mark.parametrize("interrupt", (
     None, "before_registry", "before_receipt", "foreign_inode", "slot_busy", "primary_backend",
-    "primary_usage_account",
+    "primary_usage_account", "worker_backend",
 ))
 def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, monkeypatch, interrupt):
     from time import monotonic_ns
@@ -31,6 +31,7 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
     from the_hive import dynamic_teamlead_a3_registry, fleet_v1_boot_owner
     from the_hive.fleet_control_release_v2 import encode_control_release_v2
     from the_hive.fleet_v1_boot_owner import _PlannedTeamleadPoolEnrollment
+    from the_hive.fleet_worker_credential_enrollment import WorkerCredentialEnrollment, _PATH, _encode
 
     host, stage, selection = successor.host, successor.stage, successor.selection
     owner = os.geteuid(), os.getegid()
@@ -64,6 +65,13 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
         "selected_base_sha256": sha256(before_base).hexdigest(),
         "candidate_base_sha256": sha256(after_base).hexdigest(),
     }
+    if interrupt == "worker_backend":
+        enrollment = root / _PATH
+        enrollment.write_bytes(_encode((WorkerCredentialEnrollment(
+            "other-worker", "other_profile", "hmac-sha256:" + "a" * 64, "other_meter",
+            evidence["backend_account_sha256"],
+        ),)))
+        enrollment.chmod(0o600)
     prepared = _PlannedTeamleadPoolEnrollment(evidence, after_registry, after_base)
     original_pin_reader = stage._read_host_asset_pin
     original_project = stage._install_host_asset_projection
@@ -170,7 +178,7 @@ def test_teamlead_enrollment_replays_the_same_registry_and_selection(tmp_path, m
             )
             return successor._read(journal_fd, name)
 
-        if interrupt in {"slot_busy", "primary_backend", "primary_usage_account"}:
+        if interrupt in {"slot_busy", "primary_backend", "primary_usage_account", "worker_backend"}:
             with pytest.raises(stage._InstallStageError, match="host_teamlead_pool_publication_unverified"):
                 publish()
             assert list(stage._identity(registry_path.stat())) == original_pin

@@ -37,6 +37,7 @@ from the_hive.dynamic_worker_coordinator import (
 from the_hive.dynamic_teamlead_a3_registry import (
     PreparedRootReviewAssignment,
     _REGISTRY_PATH,
+    _decode_pool_snapshot,
     _unique_registry_object,
 )
 from the_hive.codex_usage_credential_authority import (
@@ -64,6 +65,7 @@ from the_hive.fleet_control_release_v2 import (
     verify_systemd_units_payload,
 )
 from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent, _read_receipt, _systemctl
+from the_hive.fleet_home_broker_install_labels_v2 import _STATE_CONTEXT
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS as _INSTALL_DIRECTORY_FLAGS,
     _ControlReleaseHostAsset,
@@ -78,6 +80,12 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem, _FilesystemIdentity
 from the_hive.fleet_home_broker_protocol import ManagedTeamleadEnrollment, ManagedTeamleadSlot
 from the_hive.fleet_worker_executor_endpoint import WORKER_EXECUTOR_CONFIG, worker_executor_config
+from the_hive.fleet_worker_credential_enrollment import (
+    WorkerCredentialEnrollment,
+    publish_worker_credential_enrollment_locked,
+    read_worker_credential_enrollments_locked,
+    worker_credential_route_conflicts,
+)
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
     _lease_legacy_source,
@@ -1835,13 +1843,19 @@ def plan_installed_teamlead_enrollment(
             root._fail("root_teamlead_pool_scope_unverified")
         with registry._lease_current_snapshot() as snapshot:
             current = registry._read_bytes()
-            return _plan_teamlead_pool_enrollment(
+            evidence = _plan_teamlead_pool_enrollment(
                 authority.pid1_root, authority.home_parent, authority.operator_owner,
                 release, snapshot, current, read_base(current), account_id=account_id,
                 profile_id=profile_id, principal_id=principal_id, model=model, reasoning=reasoning,
                 excluded_slots=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
                 deadline_ns=deadline_ns,
             ).evidence
+            if worker_credential_route_conflicts(
+                read_worker_credential_enrollments_locked(registry), account_id=account_id, profile_id=profile_id,
+                usage_account_id=evidence["usage_account_id"], backend_account_sha256=evidence["backend_account_sha256"],
+            ):
+                root._fail("root_teamlead_pool_scope_unverified")
+            return evidence
 
 
 def _plan_teamlead_pool_enrollment(
@@ -2142,13 +2156,86 @@ def _require_worker_renewal_backend(
         return
     enrolled = [
         entry for entry in authority.teamlead_slots
-        if entry.account_id == account_ref and entry.slot.profile_id == registered.profile_id
+        if entry.account_id == account_ref or entry.slot.profile_id == registered.profile_id
     ]
-    if len(enrolled) != 1 or (
-        enrolled[0].usage_account_id != usage_account
-        or enrolled[0].backend_account_sha256 != sha256(backend.encode("ascii")).hexdigest()
+    backend_sha256 = sha256(backend.encode("ascii")).hexdigest()
+    if enrolled:
+        if len(enrolled) == 1 and (
+            enrolled[0].account_id, enrolled[0].slot.profile_id,
+            enrolled[0].usage_account_id, enrolled[0].backend_account_sha256,
+        ) == (account_ref, registered.profile_id, usage_account, backend_sha256):
+            return
+    elif (
+        authority.gpt1_auth is not None and authority.gpt1_auth.account_sha256 != backend_sha256
+        and not any(
+            entry.usage_account_id == usage_account or entry.backend_account_sha256 == backend_sha256
+            for entry in authority.teamlead_slots
+        )
     ):
-        root._fail("root_worker_renewal_backend_unverified")
+        try:
+            worker = WorkerCredentialEnrollment(
+                account_ref, registered.profile_id, registered.binding_id, usage_account, backend_sha256,
+            )
+            if worker in read_worker_credential_enrollments_locked(authority.registry):
+                return
+        except (OSError, ValueError, RecursionError):
+            pass
+    root._fail("root_worker_renewal_backend_unverified")
+
+
+def enroll_installed_worker_credentials(
+    release: ControlReleaseSpecV2, enrollment: WorkerCredentialEnrollment, *, deadline_ns: int,
+) -> None:
+    """Anchor a registered Worker profile to a backend explicitly verified by the Root operator."""
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    error = "root_worker_credential_enrollment_unverified"
+    if (os.geteuid(), os.getegid()) != (0, 0) or type(enrollment) is not WorkerCredentialEnrollment:
+        root._fail(error)
+    with _lease_installed_worker_project_authority(release, deadline_ns=deadline_ns) as authority:
+        registry = authority.registry
+        operator_uid, operator_gid = authority.operator_owner
+        operator = pwd.getpwuid(operator_uid)
+        if operator.pw_gid != operator_gid or authority.gpt1_auth is None or authority.read_selected_pool_base is None:
+            root._fail(error)
+        with (
+            registry._state.existing_pinned_locked(registry._lock_identity, exclusive=True, nonblocking=True),
+            _lease_worker_credentials(authority, Path(operator.pw_dir), operator_uid, operator_gid) as (usage, credentials),
+        ):
+            base = _decode_pool_snapshot(authority.read_selected_pool_base(registry._read_bytes()))
+            routes = registered_worker_account_profiles(base)
+            route = (enrollment.account_id, enrollment.profile_id, enrollment.registered_binding_id)
+            if (
+                [item for item in routes if item[0] == enrollment.account_id or item[1] == enrollment.profile_id] != [route]
+                or enrollment.backend_account_sha256 == authority.gpt1_auth.account_sha256
+                or any(
+                    entry.account_id == enrollment.account_id or entry.slot.profile_id == enrollment.profile_id
+                    or entry.usage_account_id == enrollment.usage_account_id
+                    or entry.backend_account_sha256 == enrollment.backend_account_sha256
+                    for entry in authority.teamlead_slots
+                )
+            ):
+                root._fail(error)
+            usage_account = _usage_account_for_profile(usage, enrollment.profile_id, operator_uid)
+            backend = _queen_usage_account(usage, usage_account, operator_uid)["backend_account_id"]
+            if (
+                usage_account != enrollment.usage_account_id
+                or sha256(backend.encode("ascii")).hexdigest() != enrollment.backend_account_sha256
+            ):
+                root._fail(error)
+            credentials._qualify_openai_profile_batch((_OpenAIProfileQualificationInput(
+                enrollment.account_id, enrollment.profile_id, backend, False,
+                access_verifier=_worker_openai_access_verifier(authority.pid1_root),
+            ),))
+            root._pid1_now(deadline_ns)
+
+            def label_enrollment(descriptor: int) -> None:
+                context = _STATE_CONTEXT.encode("ascii")
+                os.setxattr(descriptor, "security.selinux", context + b"\0")
+                if os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != context:
+                    root._fail(error)
+
+            publish_worker_credential_enrollment_locked(registry, enrollment, prepare_staged=label_enrollment)
 
 
 def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:

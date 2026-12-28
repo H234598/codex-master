@@ -1,0 +1,170 @@
+from contextlib import nullcontext
+from dataclasses import replace
+from hashlib import sha256
+from pathlib import Path
+import runpy
+from time import monotonic_ns
+from types import SimpleNamespace
+
+import pytest
+
+from test_fleet_control_release_v2 import SPEC
+from the_hive import fleet_v1_boot_owner as owner, queen_launch
+from the_hive.codex_usage_credential_authority import ProfileCredentialBinding
+from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
+from the_hive.fleet_registry import (
+    AuthKind, FleetAccountV2, FleetRuntimePrincipalV2, FleetSnapshotV2,
+    LimitState, Provider, RunnerKind, SecretState,
+)
+from the_hive.fleet_registry_v2_migration import _canonical_bytes
+from the_hive.fleet_worker_credential_enrollment import read_worker_credential_enrollments_locked
+
+
+BACKEND = "known-account"
+BINDING = "hmac-sha256:" + "a" * 64
+ENROLLMENT = owner.WorkerCredentialEnrollment(
+    "native-worker", "Worker_Profile", BINDING, "Worker_Meter", sha256(BACKEND.encode()).hexdigest(),
+)
+
+
+@pytest.fixture
+def worker_authority(tmp_path, monkeypatch):
+    directory = tmp_path / "state"
+    directory.mkdir(mode=0o700)
+    lock = directory / ".hive-state.lock"
+    lock.touch(mode=0o600)
+    account = FleetAccountV2(
+        ENROLLMENT.account_id, "worker", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None, credential_binding_id=BINDING,
+    )
+    principal = FleetRuntimePrincipalV2(
+        "tl-" + "a" * 32, account.account_id, ENROLLMENT.profile_id, BINDING, "teamleiterin", "persistent",
+        account.provider, RunnerKind.CODEX_CLI, "gpt-6.2-sol", "low", True,
+    )
+    raw = _canonical_bytes(FleetSnapshotV2(2, 1, (account,), (), (principal,)))
+    registry_path = directory / "registry.json"
+    registry_path.write_bytes(raw)
+    registry_path.chmod(0o600)
+    info = lock.stat()
+    registry = RootFleetV2RegistryStore(directory, expected_lock_identity=(info.st_dev, info.st_ino))
+    authority = SimpleNamespace(
+        registry=registry, pid1_root=7, operator_owner=(1000, 1000), teamlead_slots=(),
+        gpt1_auth=SimpleNamespace(account_sha256="b" * 64), read_selected_pool_base=lambda raw: raw,
+    )
+    checks = []
+
+    def qualify(entries):
+        assert len(entries) == 1
+        entry = entries[0]
+        assert (entry.expected_backend_account_id, entry.access_verifier) == (BACKEND, 7)
+        checks.append(entry)
+        return ((entry.fleet_account_ref, ProfileCredentialBinding(entry.profile_id, BINDING)),)
+
+    labels = {}
+    monkeypatch.setattr(owner, "os", SimpleNamespace(
+        geteuid=lambda: 0, getegid=lambda: 0,
+        setxattr=lambda descriptor, name, value: labels.__setitem__((descriptor, name), value),
+        getxattr=lambda descriptor, name: labels[descriptor, name],
+    ))
+    monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
+    monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    monkeypatch.setattr(owner, "_worker_openai_access_verifier", lambda fd: fd)
+    credentials = SimpleNamespace(_qualify_openai_profile_batch=qualify)
+    monkeypatch.setattr(owner, "_lease_worker_credentials", lambda *a: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda *a: ENROLLMENT.usage_account_id)
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *a: {"backend_account_id": BACKEND})
+    return authority, registry_path, raw, checks
+
+
+def _enroll(entry=ENROLLMENT):
+    owner.enroll_installed_worker_credentials(SPEC, entry, deadline_ns=monotonic_ns() + 5_000_000_000)
+
+
+def test_worker_renewal_accepts_only_a_matching_root_enrollment(worker_authority):
+    authority, path, raw, checks = worker_authority
+    profile = ProfileCredentialBinding(ENROLLMENT.profile_id, BINDING)
+    with authority.registry._lease_current_snapshot():
+        with pytest.raises(owner.root.RootSystemBusError, match="root_worker_renewal_backend_unverified"):
+            owner._require_worker_renewal_backend(
+                authority, ENROLLMENT.account_id, profile, ENROLLMENT.usage_account_id, BACKEND,
+            )
+    _enroll()
+    _enroll()
+    assert len(checks) == 2
+    assert path.read_bytes() == raw
+    with authority.registry._lease_current_snapshot():
+        assert read_worker_credential_enrollments_locked(authority.registry) == (ENROLLMENT,)
+        owner._require_worker_renewal_backend(
+            authority, ENROLLMENT.account_id, profile, ENROLLMENT.usage_account_id, BACKEND,
+        )
+        for account, credential, meter, backend in (
+            ("other", profile, ENROLLMENT.usage_account_id, BACKEND),
+            (ENROLLMENT.account_id, replace(profile, binding_id="hmac-sha256:" + "c" * 64),
+             ENROLLMENT.usage_account_id, BACKEND),
+            (ENROLLMENT.account_id, profile, "another_meter", BACKEND),
+            (ENROLLMENT.account_id, profile, ENROLLMENT.usage_account_id, "different-backend"),
+        ):
+            with pytest.raises(owner.root.RootSystemBusError, match="root_worker_renewal_backend_unverified"):
+                owner._require_worker_renewal_backend(authority, account, credential, meter, backend)
+
+
+def test_worker_renewal_agrees_between_broker_preflight_and_home_publication(worker_authority, monkeypatch):
+    authority, _, _, _ = worker_authority
+    renewed = ProfileCredentialBinding(ENROLLMENT.profile_id, "hmac-sha256:" + "d" * 64)
+    original = replace(renewed, binding_id=BINDING)
+    _enroll()
+    checks = []
+
+    def verify_access(qualification, binding):
+        assert binding == renewed.binding_id
+        checks.append(qualification.access_verifier)
+
+    credentials = SimpleNamespace(
+        _qualify_openai_profile_batch=lambda _: ((ENROLLMENT.account_id, renewed),),
+        _lock=nullcontext(), _require_open=lambda: None, _managed_access_only_auth=verify_access,
+    )
+    usage = Path("/usage")
+    monkeypatch.setattr(owner, "_lease_worker_credentials", lambda *a: nullcontext((usage, credentials)))
+    assert owner.qualify_worker_credentials(
+        SPEC, operator_home=Path("/operator"), operator_uid=1000, operator_gid=1000,
+        require_broker=lambda: None, deadline_ns=monotonic_ns() + 5_000_000_000,
+    ) == {ENROLLMENT.profile_id: renewed.binding_id}
+    assert checks == [7]
+    with authority.registry._lease_current_snapshot():
+        profile, qualification = owner._worker_home_credential(
+            authority, SimpleNamespace(
+                usage_account_id=ENROLLMENT.usage_account_id, renewed_binding_id=renewed.binding_id,
+            ), usage, 1000, ENROLLMENT.account_id, original,
+        )
+    assert profile == renewed
+    assert qualification.expected_backend_account_id == BACKEND
+    assert qualification.access_verifier == 7
+
+
+@pytest.mark.parametrize("change", (
+    {"registered_binding_id": "hmac-sha256:" + "c" * 64},
+    {"usage_account_id": "another_meter"},
+    {"backend_account_sha256": "d" * 64},
+))
+def test_worker_owner_rejects_operator_inputs_that_disagree_with_live_authority(worker_authority, change):
+    authority, _, _, checks = worker_authority
+    with pytest.raises(owner.root.RootSystemBusError, match="root_worker_credential_enrollment_unverified"):
+        _enroll(replace(ENROLLMENT, **change))
+    with authority.registry._lease_current_snapshot():
+        assert read_worker_credential_enrollments_locked(authority.registry) == ()
+    assert checks == []
+
+
+def test_worker_owner_rejects_a_mismatched_private_document_pin(tmp_path, monkeypatch):
+    script = Path(__file__).parents[1] / "scripts/the-hive-home-broker-release-v2"
+    enroll = runpy.run_path(str(script))["_enroll_worker"]
+    path = tmp_path / "enrollment.json"
+    path.write_text("{}")
+    path.chmod(0o600)
+
+    def reject_import(_archives):
+        pytest.fail("unapproved enrollment reached the native runtime")
+
+    monkeypatch.setitem(enroll.__globals__, "_lease_approved_runtime", reject_import)
+    with pytest.raises(ValueError):
+        enroll(b"", {}, str(path), "0" * 64)
