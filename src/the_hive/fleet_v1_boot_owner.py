@@ -3195,6 +3195,21 @@ def _check_unstarted_worker_instructions(
             root._fail("root_worker_home_scope_unverified")
 
 
+def _require_unstarted_worker_home(home_fd: int, committed: _CommittedWorkerHome) -> None:
+    from the_hive.fleet_worker_executor_endpoint import require_worker_executor_config
+
+    names = set(os.listdir(home_fd))
+    gemini = type(committed.auth) is _StagedGeminiWorkerHome
+    if ("auth.json" in names) == gemini or names - {"auth.json", "AGENTS.md", WORKER_EXECUTOR_CONFIG}:
+        root._fail("root_worker_home_scope_unverified")
+    owner = (committed.identity.uid, committed.identity.gid)
+    _check_worker_home_binding(home_fd, committed.auth, owner)
+    if "AGENTS.md" in names:
+        _check_unstarted_worker_instructions(home_fd, owner, committed.auth.mcs_pair)
+    if WORKER_EXECUTOR_CONFIG in names:
+        require_worker_executor_config(home_fd, committed.auth.mcs_pair, *owner)
+
+
 def _discard_worker_home(
     parent_fd: int, ticket: WorkerSpawnTicketV2, committed: _CommittedWorkerHome,
     *, require_current: Callable[[], None],
@@ -3244,20 +3259,9 @@ def _discard_worker_home(
     if not absent:
         with _open_at(parent_fd, target, flags) as home_fd:
             require_owned(home_fd)
-            names = set(os.listdir(home_fd))
-            if (
-                not grave_absent or ("auth.json" in names) == gemini
-                or names - {"auth.json", "AGENTS.md", WORKER_EXECUTOR_CONFIG}
-            ):
+            if not grave_absent:
                 root._fail("root_worker_home_scope_unverified")
-            owner = (expected.uid, expected.gid)
-            _check_worker_home_binding(home_fd, committed.auth, owner)
-            if "AGENTS.md" in names:
-                _check_unstarted_worker_instructions(home_fd, owner, mcs_pair)
-            if WORKER_EXECUTOR_CONFIG in names:
-                from the_hive.fleet_worker_executor_endpoint import require_worker_executor_config
-
-                require_worker_executor_config(home_fd, mcs_pair, *owner)
+            _require_unstarted_worker_home(home_fd, committed)
     else:
         with _open_at(parent_fd, grave, flags) as grave_fd:
             if not filesystem._lstat_absent(grave_fd, "root"):

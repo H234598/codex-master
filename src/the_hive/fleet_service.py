@@ -3099,6 +3099,27 @@ class FleetService:
                 deadlines.append(parsed.astimezone(timezone.utc))
         return FleetService._rate_text(max(deadlines)) if deadlines else None
 
+    @staticmethod
+    def _gemini_rate_deadlines(
+        entry: Mapping[str, object], model: str | None,
+    ) -> tuple[str, ...]:
+        models = entry.get("models")
+        model_entry = models.get(model) if model is not None and isinstance(models, dict) else None
+        deadlines: list[str] = []
+        for scope in (entry, model_entry):
+            if not isinstance(scope, Mapping):
+                continue
+            active = scope.get("in_flight")
+            deadlines.extend(
+                value for value in (
+                    scope.get("next_allowed_at_utc"),
+                    scope.get("cooldown_until_utc"),
+                    active.get("expires_at_utc") if isinstance(active, dict) else None,
+                )
+                if isinstance(value, str)
+            )
+        return tuple(deadlines)
+
     def reserve_gemini_request(
         self,
         account_id: str,
@@ -3141,53 +3162,9 @@ class FleetService:
                     "models": {},
                 }
                 entries[account_id] = entry
-            if entry is not None:
-                retries: list[str | None] = [
-                    entry.get("next_allowed_at_utc")
-                    if isinstance(entry.get("next_allowed_at_utc"), str)
-                    else None,
-                    entry.get("cooldown_until_utc")
-                    if isinstance(entry.get("cooldown_until_utc"), str)
-                    else None,
-                ]
-                in_flight = entry.get("in_flight")
-                if isinstance(in_flight, dict):
-                    retries.append(
-                        in_flight.get("expires_at_utc")
-                        if isinstance(in_flight.get("expires_at_utc"), str)
-                        else None
-                    )
-                if model_key is not None:
-                    models = entry.get("models")
-                    if isinstance(models, dict):
-                        model_entry = models.get(model_key)
-                        if isinstance(model_entry, dict):
-                            retries.append(
-                                model_entry.get("next_allowed_at_utc")
-                                if isinstance(
-                                    model_entry.get("next_allowed_at_utc"), str
-                                )
-                                else None,
-                            )
-                            retries.append(
-                                model_entry.get("cooldown_until_utc")
-                                if isinstance(
-                                    model_entry.get("cooldown_until_utc"), str
-                                )
-                                else None,
-                            )
-                            model_in_flight = model_entry.get("in_flight")
-                            if isinstance(model_in_flight, dict):
-                                retries.append(
-                                    model_in_flight.get("expires_at_utc")
-                                    if isinstance(
-                                        model_in_flight.get("expires_at_utc"), str
-                                    )
-                                    else None
-                                )
-                retry_after = self._retry_after(now, *retries)
-                if retry_after:
-                    raise FleetRateLimitError("gemini_local_rate_limit", retry_after)
+            retry_after = self._retry_after(now, *self._gemini_rate_deadlines(entry, model_key))
+            if retry_after:
+                raise FleetRateLimitError("gemini_local_rate_limit", retry_after)
             reservation_id = uuid.uuid4().hex
             expires = now + timedelta(seconds=GEMINI_REQUEST_LEASE_SECONDS)
             previous_cooldown = entry.get("cooldown_until_utc")
@@ -3245,43 +3222,7 @@ class FleetService:
                 "retry_after_seconds": 0,
                 **self.gemini_quota_profile(account_id, model=model_key),
             }
-        rates: list[str | None] = [
-            entry.get("next_allowed_at_utc")
-            if isinstance(entry.get("next_allowed_at_utc"), str)
-            else None,
-            entry.get("cooldown_until_utc")
-            if isinstance(entry.get("cooldown_until_utc"), str)
-            else None,
-        ]
-        in_flight = entry.get("in_flight")
-        if isinstance(in_flight, dict):
-            rates.append(
-                in_flight.get("expires_at_utc")
-                if isinstance(in_flight.get("expires_at_utc"), str)
-                else None
-            )
-        if model_key is not None:
-            models = entry.get("models")
-            if isinstance(models, dict):
-                model_entry = models.get(model_key)
-                if isinstance(model_entry, dict):
-                    rates.extend(
-                        [
-                            model_entry.get("next_allowed_at_utc")
-                            if isinstance(model_entry.get("next_allowed_at_utc"), str)
-                            else None,
-                            model_entry.get("cooldown_until_utc")
-                            if isinstance(model_entry.get("cooldown_until_utc"), str)
-                            else None,
-                        ]
-                    )
-                    model_in_flight = model_entry.get("in_flight")
-                    if isinstance(model_in_flight, dict):
-                        rates.append(
-                            model_in_flight.get("expires_at_utc")
-                            if isinstance(model_in_flight.get("expires_at_utc"), str)
-                            else None
-                        )
+        rates = self._gemini_rate_deadlines(entry, model_key)
         retry_after = self._retry_after(now, *rates)
         defer_until = self._latest_deadline(now, *rates)
         return {
@@ -3346,6 +3287,31 @@ class FleetService:
             return map_gemini_gate_code(account_gate.reason), reset_at
         return self._gemini_quota_gate_code(account_id, model)
 
+    def _gemini_observed_quota_limit(
+        self, observation: object,
+    ) -> tuple[str, str | None] | None:
+        if not isinstance(observation, Mapping):
+            return None
+        scope = observation.get("scope")
+        if scope not in {"model", "account", "unknown"}:
+            return None
+        retry = observation.get("retry_after_seconds")
+        observed_at = (
+            self._parse_time(observation.get("at_utc"))
+            if type(retry) is int and 0 < retry <= _GEMINI_MAX_USAGE_QUOTA_RETRY_SECONDS
+            else None
+        )
+        deferred_until = None
+        if observed_at is not None:
+            deferred_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00")) + timedelta(seconds=retry)
+            if self._rate_now() < deferred_at:
+                deferred_until = self._rate_text(deferred_at)
+        if scope != "model" or observed_at is None:
+            return "gemini_account_limited", deferred_until
+        if deferred_until is not None:
+            return "gemini_model_limited", deferred_until
+        return None
+
     def _gemini_quota_gate_code(
         self, account_id: str, model: str
     ) -> tuple[str, str | None]:
@@ -3356,43 +3322,9 @@ class FleetService:
         observed = evaluation.get("observed")
         limits = evaluation.get("limits")
         resets = evaluation.get("resets_at_utc")
-        quota_observation = evaluation.get("quota_observation")
-        if isinstance(quota_observation, Mapping):
-            scope = quota_observation.get("scope")
-            retry_after_seconds = quota_observation.get("retry_after_seconds")
-            observed_at = quota_observation.get("at_utc")
-            if scope in {"model", "account", "unknown"}:
-                deferred_until = None
-                valid_retry_observation = False
-                if (
-                    isinstance(retry_after_seconds, int)
-                    and not isinstance(retry_after_seconds, bool)
-                    and 0 < retry_after_seconds <= _GEMINI_MAX_USAGE_QUOTA_RETRY_SECONDS
-                ):
-                    observed_at_utc = self._parse_time(observed_at)
-                    if observed_at_utc is not None:
-                        try:
-                            defer_at = datetime.fromisoformat(
-                                observed_at_utc.replace("Z", "+00:00")
-                            )
-                        except ValueError:
-                            defer_at = None
-                        else:
-                            if defer_at.tzinfo is not None:
-                                deferred_at = defer_at.astimezone(
-                                    timezone.utc
-                                ) + timedelta(seconds=retry_after_seconds)
-                                now = self._rate_now()
-                                if now < deferred_at:
-                                    deferred_until = self._rate_text(deferred_at)
-                                valid_retry_observation = True
-                if scope == "model":
-                    if deferred_until is not None:
-                        return "gemini_model_limited", deferred_until
-                    if not valid_retry_observation:
-                        return "gemini_account_limited", None
-                else:
-                    return "gemini_account_limited", deferred_until
+        provider_limit = self._gemini_observed_quota_limit(evaluation.get("quota_observation"))
+        if provider_limit is not None:
+            return provider_limit
         rate = self.gemini_rate_status(account_id, model=model)
         if rate["allowed"] is not True:
             return "gemini_local_rate_limited", rate.get("defer_until") if isinstance(

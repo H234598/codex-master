@@ -99,6 +99,33 @@ def _model_response(
     return content, parts
 
 
+def _execute_gemini_tool_batch(
+    calls: list[object],
+    names: list[str],
+    execute: Callable[[str, Mapping[str, object]], dict[str, object]],
+) -> list[dict[str, object]]:
+    # Validate the entire batch before performing the first call.
+    if any(
+        not isinstance(call, dict)
+        or type(call.get("name")) is not str
+        or call["name"] not in names
+        or not isinstance(call.get("args", {}), dict)
+        or ("id" in call and (type(call["id"]) is not str or not call["id"]))
+        for call in calls
+    ):
+        raise FleetRunnerError("gemini_worker_tool_call_denied")
+    results = []
+    for call in calls:
+        output = execute(call["name"], call.get("args", {}))
+        if not isinstance(output, dict):
+            raise FleetRunnerError("gemini_worker_tool_result_invalid")
+        result = {"name": call["name"], "response": output}
+        if "id" in call:
+            result["id"] = call["id"]
+        results.append({"functionResponse": result})
+    return results
+
+
 def run_gemini_worker_turn(
     prompt: str,
     *,
@@ -134,25 +161,7 @@ def run_gemini_worker_turn(
             return answer
         if len(calls) > _MAX_CALLS_PER_RESPONSE or request_index + 1 == _MAX_REQUESTS:
             raise FleetRunnerError("gemini_worker_tool_budget_exhausted")
-        # Validate the entire batch before performing the first call.
-        if any(
-            not isinstance(call, dict)
-            or type(call.get("name")) is not str
-            or call["name"] not in names
-            or not isinstance(call.get("args", {}), dict)
-            or ("id" in call and (type(call["id"]) is not str or not call["id"]))
-            for call in calls
-        ):
-            raise FleetRunnerError("gemini_worker_tool_call_denied")
-        results = []
-        for call in calls:
-            output = execute(call["name"], call.get("args", {}))
-            if not isinstance(output, dict):
-                raise FleetRunnerError("gemini_worker_tool_result_invalid")
-            result = {"name": call["name"], "response": output}
-            if "id" in call:
-                result["id"] = call["id"]
-            results.append({"functionResponse": result})
+        results = _execute_gemini_tool_batch(calls, names, execute)
         # Return the original model parts, including opaque thought signatures.
         history.extend((content, {"role": "user", "parts": results}))
     raise FleetRunnerError("gemini_worker_tool_budget_exhausted")

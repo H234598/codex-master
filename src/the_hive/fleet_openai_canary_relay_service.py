@@ -135,6 +135,39 @@ class OpenAICanaryRelayBinding:
         return self.worker_mcs_pair
 
 
+def _relay_role_document(binding: OpenAICanaryRelayBinding) -> dict[str, object]:
+    if binding.teamlead_slot is not None:
+        slot = binding.teamlead_slot
+        if (
+            not binding.managed
+            or type(slot) is not ManagedTeamleadSlot
+            or binding.upstream is not RelayUpstream.OPENAI
+            or binding.worker_mcs_pair is not None
+            or binding.worker_principal_id is not None
+        ):
+            raise CanaryProxyError("relay_binding_invalid")
+        return {"schema_version": 4, "agent": slot.principal_id, "profile": slot.profile_id, "mcs_pair": slot.mcs_pair}
+    if binding.worker_mcs_pair is None and binding.worker_principal_id is None:
+        if binding.upstream is not RelayUpstream.OPENAI:
+            raise CanaryProxyError("relay_binding_invalid")
+        return {"schema_version": 2 if binding.managed else 1, "agent": "v1", "profile": "GPT1"}
+    if (
+        not binding.managed
+        or type(binding.worker_principal_id) is not str
+        or _WORKER.fullmatch(binding.worker_principal_id) is None
+        or type(binding.worker_mcs_pair) is not str
+    ):
+        raise CanaryProxyError("relay_binding_invalid")
+    try:
+        worker_openai_relay_unit_names(binding.worker_mcs_pair)
+    except ValueError:
+        raise CanaryProxyError("relay_binding_invalid") from None
+    document = {"schema_version": 3, "agent": binding.worker_principal_id, "mcs_pair": binding.worker_mcs_pair}
+    if binding.upstream is RelayUpstream.GEMINI:
+        document.update(schema_version=5, upstream=binding.upstream.value)
+    return document
+
+
 def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> bytes:
     if type(binding) is not OpenAICanaryRelayBinding:
         raise CanaryProxyError("relay_binding_invalid")
@@ -152,10 +185,6 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
         or not 1 <= binding.deadline_ns < 2**63
         or type(binding.managed) is not bool
         or type(binding.upstream) is not RelayUpstream
-        or (
-            binding.upstream is RelayUpstream.GEMINI
-            and (binding.worker_principal_id is None or binding.worker_mcs_pair is None)
-        )
     ):
         raise CanaryProxyError("relay_binding_invalid")
     document = {
@@ -164,40 +193,8 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
         "release_manifest_sha256": binding.release_manifest_sha256,
         "agent_namespace_cookie": binding.agent_namespace_cookie,
         "deadline_ns": binding.deadline_ns,
+        **_relay_role_document(binding),
     }
-    if binding.teamlead_slot is not None:
-        slot = binding.teamlead_slot
-        if (
-            not binding.managed
-            or type(slot) is not ManagedTeamleadSlot
-            or binding.worker_mcs_pair is not None
-            or binding.worker_principal_id is not None
-        ):
-            raise CanaryProxyError("relay_binding_invalid")
-        document.update(
-            schema_version=4, agent=slot.principal_id, profile=slot.profile_id,
-            mcs_pair=slot.mcs_pair,
-        )
-    elif binding.worker_mcs_pair is None and binding.worker_principal_id is None:
-        document.update(schema_version=2 if binding.managed else 1, agent="v1", profile="GPT1")
-    else:
-        if (
-            not binding.managed
-            or type(binding.worker_principal_id) is not str
-            or _WORKER.fullmatch(binding.worker_principal_id) is None
-            or type(binding.worker_mcs_pair) is not str
-        ):
-            raise CanaryProxyError("relay_binding_invalid")
-        try:
-            worker_openai_relay_unit_names(binding.worker_mcs_pair)
-        except ValueError:
-            raise CanaryProxyError("relay_binding_invalid") from None
-        document.update(
-            schema_version=5 if binding.upstream is RelayUpstream.GEMINI else 3,
-            agent=binding.worker_principal_id, mcs_pair=binding.worker_mcs_pair,
-        )
-        if binding.upstream is RelayUpstream.GEMINI:
-            document["upstream"] = binding.upstream.value
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
