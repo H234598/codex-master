@@ -24,7 +24,7 @@ from .fleet_home_broker_protocol import (
 )
 from .fleet_registry import (
     FleetAccountV2, FleetDynamicWorkerPrincipalV2, FleetSnapshotV2, LimitState, Provider,
-    fleet_document, plan_account_upsert, worker_registry_intent_matches,
+    fleet_document, worker_registry_intent_matches,
 )
 from .fleet_service import (
     MAX_LIMIT_BYTES,
@@ -44,7 +44,7 @@ from .fleet_worker_credential_enrollment import (
     require_gemini_worker_enrollment_locked,
 )
 from .hive.state import HiveStateError
-from .worker_model_resolution import QualifiedGeminiWorkerRoute
+from .worker_model_resolution import QualifiedGeminiWorkerRoute, expired_gemini_account_limit
 from .worker_spawn_ledger import SpawnPhase
 
 _PROOFS = PurePosixPath("worker-gemini-model-proofs.json")
@@ -389,45 +389,25 @@ def _project_proven_accounts(
         proof = latest.get(row.account_id)
         if row.provider is not Provider.GEMINI_API or proof is None:
             return row
+        expired = expired_gemini_account_limit(row, proof.observed_at)
         return replace(
             row,
             credential_binding_id=proof.selection.credential_binding_id,
             last_probe_at_utc=proof.observed_at.isoformat(),
             limit_state=LimitState.READY
-            if row.limit_state is LimitState.UNKNOWN
+            if expired or row.limit_state is LimitState.UNKNOWN
             else row.limit_state,
+            reset_at_utc=None if expired else row.reset_at_utc,
+            limit_reason=None if expired else row.limit_reason,
         )
 
     return replace(snapshot, accounts=tuple(project(row) for row in snapshot.accounts))
 
 
-def _expired_gemini_limit(account: FleetAccountV2, at: datetime) -> bool:
-    reset = account.reset_at_utc
-    return (
-        account.provider is Provider.GEMINI_API
-        and account.limit_state is LimitState.LIMITED
-        and reset is not None
-        and datetime.fromisoformat(reset.replace("Z", "+00:00")) <= at
-    )
-
-
-def _clear_proven_gemini_registry_limit(
-    registry: RootFleetV2RegistryStore,
-    selection: AgentStartGeminiSelection,
-    *,
-    probe_started_at: datetime,
-) -> None:
-    snapshot = _decode_pool_snapshot(registry._read_bytes())
-    account = next((row for row in snapshot.accounts if row.account_id == selection.account_id), None)
-    if account is None or account.provider is not Provider.GEMINI_API or not account.enabled:
-        raise FleetSecretError("gemini_credential_unverified")
-    if _expired_gemini_limit(account, probe_started_at):
-        updated = plan_account_upsert(
-            snapshot,
-            replace(account, limit_state=LimitState.READY, reset_at_utc=None, limit_reason=None),
-            expected_generation=snapshot.generation,
-        )
-        registry._publish_pool_update_locked(registry._encode_pool_update(updated, snapshot.generation))
+def _gemini_execution_account(row: FleetAccountV2, binding: str, now: datetime) -> FleetAccountV2:
+    if expired_gemini_account_limit(row, now):
+        row = replace(row, limit_state=LimitState.UNKNOWN, reset_at_utc=None, limit_reason=None)
+    return replace(row, credential_binding_id=binding)
 
 
 def _require_running_gemini_worker(
@@ -470,7 +450,6 @@ def root_gemini_quota_service(
 ) -> FleetService:
     """Reserve and charge the existing limiter under the native Registry lock."""
     validate_gemini_worker_parameters(selection)
-    qualification_started_at = datetime.now(UTC) if qualification else None
     state = registry._state
     paths = FleetPaths.from_state_root(state._root)
     store = {
@@ -528,17 +507,7 @@ def root_gemini_quota_service(
                     snapshot = replace(
                         snapshot,
                         accounts=tuple(
-                            replace(
-                                row,
-                                credential_binding_id=selection.credential_binding_id,
-                                limit_state=(
-                                    LimitState.UNKNOWN
-                                    if qualification_started_at is not None and _expired_gemini_limit(
-                                        row, qualification_started_at,
-                                    )
-                                    else row.limit_state
-                                ),
-                            )
+                            _gemini_execution_account(row, selection.credential_binding_id, datetime.now(UTC))
                             if row.account_id == selection.account_id
                             and row.provider is Provider.GEMINI_API
                             else row
@@ -686,7 +655,6 @@ def qualify_root_gemini_model(
             _, enrolled = _read_gemini_enrollments_locked(registry)
             if enrolled.get(selection.account_id) != selection.credential_binding_id:
                 raise FleetSecretError("gemini_credential_unverified")
-            _clear_proven_gemini_registry_limit(registry, selection, probe_started_at=probe_started_at)
             limits = quota._load_limits()
             reset_at = limits.get(selection.account_id, {}).get("reset_at_utc")
             if reset_at is not None and datetime.fromisoformat(reset_at.replace("Z", "+00:00")) <= probe_started_at:

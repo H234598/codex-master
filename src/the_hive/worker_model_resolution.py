@@ -21,6 +21,7 @@ from the_hive.dynamic_teamlead import ProfileBinding, rank_worker_account_profil
 from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
 from the_hive.fleet_registry import (
     AuthKind,
+    FleetAccountV2,
     FleetSnapshotV2,
     LimitState,
     Provider,
@@ -53,6 +54,16 @@ class QualifiedGeminiWorkerRoute:
     expires_at: datetime
 
 
+def expired_gemini_account_limit(account: FleetAccountV2, at: datetime) -> bool:
+    reset = account.reset_at_utc
+    return (
+        account.provider is Provider.GEMINI_API
+        and account.limit_state is LimitState.LIMITED
+        and reset is not None
+        and datetime.fromisoformat(reset.replace("Z", "+00:00")) <= at
+    )
+
+
 def qualified_gemini_worker_routes(
     snapshot: FleetSnapshotV2,
     routes: tuple[QualifiedGeminiWorkerRoute, ...],
@@ -61,19 +72,12 @@ def qualified_gemini_worker_routes(
     enrolled_bindings: Mapping[str, str] | None = None,
 ) -> tuple[QualifiedGeminiWorkerRoute, ...]:
     accounts = {
-        row.account_id: (
-            row.credential_binding_id if enrolled_bindings is None
-            else enrolled_bindings.get(row.account_id)
-        )
+        row.account_id: row
         for row in snapshot.accounts
         if row.enabled
         and row.provider is Provider.GEMINI_API
         and row.auth_kind is AuthKind.API_KEY
         and row.secret_state is SecretState.CONFIGURED
-        and (
-            row.limit_state is LimitState.READY
-            or enrolled_bindings is not None and row.limit_state is LimitState.UNKNOWN
-        )
     }
     qualified = []
     seen: set[tuple[str, str, str]] = set()
@@ -83,7 +87,6 @@ def qualified_gemini_worker_routes(
             or type(route.registry_generation) is not int
             or route.registry_generation != snapshot.generation
             or not route.credential_binding_id
-            or accounts.get(route.account_id) != route.credential_binding_id
             or type(route.observed_at) is not datetime
             or type(route.expires_at) is not datetime
             or route.observed_at.utcoffset() != timedelta()
@@ -92,6 +95,16 @@ def qualified_gemini_worker_routes(
             or route.expires_at - route.observed_at > timedelta(hours=1)
             or route.reasoning not in ("low", "medium", "high")
         ):
+            continue
+        account = accounts.get(route.account_id)
+        if account is None:
+            continue
+        binding = account.credential_binding_id if enrolled_bindings is None else enrolled_bindings.get(route.account_id)
+        started_unlimited = account.limit_state is LimitState.READY or (
+            enrolled_bindings is not None
+            and (account.limit_state is LimitState.UNKNOWN or expired_gemini_account_limit(account, route.observed_at))
+        )
+        if binding != route.credential_binding_id or not started_unlimited:
             continue
         try:
             if route.model != validate_gemini_probe_model(route.model):
