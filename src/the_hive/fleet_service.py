@@ -3080,7 +3080,11 @@ class FleetService:
         return FleetService._rate_text(max(deadlines)) if deadlines else None
 
     def reserve_gemini_request(
-        self, account_id: str, *, model: str | None = None
+        self,
+        account_id: str,
+        *,
+        model: str | None = None,
+        pool_credential_binding_id: str | None = None,
     ) -> GeminiRequestReservation:
         if self._read_only:
             raise FleetRateLimitError("rate_limiter_read_only", 60)
@@ -3089,6 +3093,16 @@ class FleetService:
         model_key = self._normalize_gemini_model(model)
         with self._io.lock():
             now = self._rate_now()
+            if pool_credential_binding_id is not None:
+                gate = self.gemini_pool_quota_gate(
+                    account_id,
+                    model=model_key,
+                    credential_binding_id=pool_credential_binding_id,
+                )
+                if gate.action != "allow":
+                    raise FleetRateLimitError(
+                        gate.diagnostic_code, self._retry_after(now, gate.defer_until)
+                    )
             entries = self._load_rate_limits()
             quota = self.gemini_quota_profile(account_id, model=model_key)
             entry = entries.get(account_id)
@@ -3301,6 +3315,11 @@ class FleetService:
             )
             reset_at = account.reset_at_utc if account is not None else None
             return map_gemini_gate_code(account_gate.reason), reset_at
+        return self._gemini_quota_gate_code(account_id, model)
+
+    def _gemini_quota_gate_code(
+        self, account_id: str, model: str
+    ) -> tuple[str, str | None]:
         usage = self.gemini_usage_status(account_id, model=model)
         evaluation = usage.get("quota_evaluation")
         if not isinstance(evaluation, Mapping):
@@ -3372,6 +3391,59 @@ class FleetService:
             else:
                 return "gemini_limits_unknown", None
         return "gemini_ready", None
+
+    def gemini_pool_quota_gate(
+        self, account_id: str, *, model: str | None, credential_binding_id: str
+    ) -> GeminiGateDecision:
+        """Check quota for a resolved V2 route without rotating accounts or models."""
+
+        model_id = self._normalize_gemini_model(model)
+        if model_id is None:
+            return self._gate_decision(
+                "reject", "gemini_model_unavailable", account_id=None, model=None
+            )
+        snapshot = self.load()
+        account = (
+            next(
+                (row for row in snapshot.accounts if row.account_id == account_id), None
+            )
+            if isinstance(snapshot, FleetSnapshotV2)
+            else None
+        )
+        if account is None or account.provider is not Provider.GEMINI_API:
+            return self._gate_decision(
+                "reject", "gemini_account_unavailable", account_id=None, model=model_id
+            )
+        if (
+            not account.credential_binding_id
+            or account.credential_binding_id != credential_binding_id
+        ):
+            return self._gate_decision(
+                "reject",
+                "gemini_credential_unverified",
+                account_id=account.account_id,
+                model=model_id,
+            )
+        account_gate = self._account_decision(
+            snapshot, account_id=account.account_id, provider=Provider.GEMINI_API
+        )
+        if not account_gate.allowed:
+            code = account_gate.reason
+            defer_until = account.reset_at_utc if code == "limit_active" else None
+        else:
+            code, defer_until = self._gemini_quota_gate_code(
+                account.account_id, model_id
+            )
+        action = "allow" if code == "gemini_ready" else "reject"
+        if action == "reject" and defer_until is not None:
+            action = "defer_until"
+        return self._gate_decision(
+            action,
+            code,
+            account_id=account.account_id,
+            model=model_id,
+            defer_until=defer_until,
+        )
 
     def gemini_headless_gate(self, agent_id: str) -> GeminiGateDecision:
         """Decide one Gemini headless start before secret or process access."""

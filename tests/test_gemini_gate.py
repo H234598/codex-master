@@ -9,14 +9,17 @@ import pytest
 from the_hive.fleet_registry import (
     AuthKind,
     FleetAccount,
+    FleetAccountV2,
     FleetSeries,
     FleetSnapshot,
+    FleetSnapshotV2,
     LimitState,
     Provider,
     RunnerKind,
     SecretState,
 )
 from the_hive.fleet_runners import ProbeResult, ProviderErrorQuotaObservation
+from the_hive.fleet_service import FleetRateLimitError
 
 
 NOW = datetime(2026, 8, 3, 12, tzinfo=timezone.utc)
@@ -66,6 +69,80 @@ def _service(
         FleetSnapshot(1, 2, accounts, series), expected_generation=1
     )
     return service, paths
+
+
+def test_series_free_gemini_quota_checks_the_exact_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    service, _ = _service(tmp_path, (), ())
+    binding = "hmac-sha256:" + "a" * 64
+    unbound = FleetAccountV2(
+        "the-hive-4",
+        "Gemini test account",
+        Provider.GEMINI_API,
+        AuthKind.API_KEY,
+        SecretState.CONFIGURED,
+        LimitState.READY,
+        True,
+        None,
+        NOW.isoformat().replace("+00:00", "Z"),
+        None,
+    )
+    service.commit_snapshot(
+        FleetSnapshotV2(2, 3, (unbound,), (), ()), expected_generation=2
+    )
+    gate = service.gemini_pool_quota_gate
+    model = "gemini-3-flash"
+    assert gate(
+        "the-hive-4", model=model, credential_binding_id=binding
+    ).diagnostic_code == ("gemini_credential_unverified")
+    account = replace(unbound, credential_binding_id=binding)
+    service.commit_snapshot(
+        FleetSnapshotV2(2, 4, (account,), (), ()), expected_generation=3
+    )
+    mismatch = gate(
+        "the-hive-4", model=model, credential_binding_id="hmac-sha256:" + "b" * 64
+    )
+    assert mismatch.action == "reject"
+    assert mismatch.diagnostic_code == "gemini_credential_unverified"
+    unknown = gate(
+        "the-hive-4", model="gemini-unclassified", credential_binding_id=binding
+    )
+    assert unknown.action == "reject"
+    assert unknown.diagnostic_code == "gemini_limits_unknown"
+    assert (
+        gate("the-hive-4", model=model, credential_binding_id=binding).action == "allow"
+    )
+
+    for _ in range(5):
+        service.record_gemini_usage("the-hive-4", model=model)
+    exhausted = gate("the-hive-4", model=model, credential_binding_id=binding)
+    assert exhausted.action == "defer_until"
+    assert exhausted.diagnostic_code == "gemini_rpm_exhausted"
+    assert exhausted.target_agent_id is None
+    with pytest.raises(FleetRateLimitError, match="gemini_rpm_exhausted"):
+        service.reserve_gemini_request(
+            "the-hive-4", model=model, pool_credential_binding_id=binding
+        )
+
+    rotated = "hmac-sha256:" + "c" * 64
+    service.commit_snapshot(
+        FleetSnapshotV2(
+            2, 5, (replace(account, credential_binding_id=rotated),), (), ()
+        ),
+        expected_generation=4,
+    )
+    clock = replace(service._io, utc_now=lambda: NOW + timedelta(seconds=61))
+    monkeypatch.setattr(service, "_io", clock)
+    with pytest.raises(FleetRateLimitError, match="gemini_credential_unverified"):
+        service.reserve_gemini_request(
+            "the-hive-4", model=model, pool_credential_binding_id=binding
+        )
+    ticket = service.reserve_gemini_request(
+        "the-hive-4", model=model, pool_credential_binding_id=rotated
+    )
+    assert ticket.model == model
+    service.release_gemini_request(ticket, outcome="completed")
 
 
 def test_known_model_rpm_gate_rotates_to_ready_gemini_account_before_openai(
