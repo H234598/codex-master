@@ -1,5 +1,6 @@
 import ctypes
 from dataclasses import replace
+import errno
 import os
 from pathlib import Path
 import subprocess
@@ -14,6 +15,32 @@ from the_hive.hive.repositories import (
 )
 import the_hive.hive.repositories as repositories
 from lifecycle_owner_fixture import create_owner_fixture
+
+
+def test_acl_identity_reuses_digest_and_reads_live_attributes(monkeypatch):
+    access = "system.posix_acl_access"
+    default = "system.posix_acl_default"
+    values = iter((b"first", b"first", b"second", PermissionError(errno.EACCES, "")))
+    observed = []
+
+    def getxattr(fd, name):
+        observed.append((fd, name))
+        if name == default:
+            raise OSError(errno.ENODATA, "")
+        value = next(values)
+        if isinstance(value, OSError):
+            raise value
+        return value
+
+    monkeypatch.setattr(repositories.os, "getxattr", getxattr)
+    repositories._acl_digest.cache_clear()
+    first = repositories._acl_identity(42)
+    assert repositories._acl_identity(42) == first
+    assert repositories._acl_digest.cache_info().hits == 1
+    assert repositories._acl_identity(42) != first
+    with pytest.raises(RepositoryError, match="metadata_acl_unavailable"):
+        repositories._acl_identity(42)
+    assert observed == [(42, access), (42, default)] * 3 + [(42, access)]
 
 
 def test_unique_mount_id_reuses_only_libc_binding(monkeypatch):

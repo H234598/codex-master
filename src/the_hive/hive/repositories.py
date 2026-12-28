@@ -227,6 +227,11 @@ class NodeIdentity:
         return cls(**data)
 
 
+@lru_cache(maxsize=256)
+def _acl_digest(observed: tuple[tuple[str, str], ...]) -> str:
+    return _metadata_digest(observed)
+
+
 def _acl_identity(fd: int) -> str:
     observations = []
     for name in ("system.posix_acl_access", "system.posix_acl_default"):
@@ -236,7 +241,9 @@ def _acl_identity(fd: int) -> str:
             if error.errno not in {errno.ENODATA, errno.ENOTSUP, errno.EOPNOTSUPP}:
                 raise RepositoryError("metadata_acl_unavailable") from None
             observations.append((name, f"absent_or_unsupported:{error.errno}"))
-    return _metadata_digest(tuple(observations))
+    # Observe both attributes on the held descriptor on every check. Only
+    # reuse serialization for exactly the same bytes or kernel result.
+    return _acl_digest(tuple(observations))
 
 
 def _node_identity(info: os.stat_result, acl_digest: str) -> NodeIdentity:
