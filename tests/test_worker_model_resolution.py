@@ -79,7 +79,8 @@ def test_worker_resolution_uses_the_central_policy_and_qualified_pool_tuples(mod
         resolve_worker_assignment(*args[:-2], stale, profiles, **kwargs)
 
 
-def test_qualified_gemini_route_is_independent_of_the_openai_publisher():
+@pytest.mark.parametrize("root_enrolled", (False, True))
+def test_qualified_gemini_route_is_independent_of_the_openai_publisher(root_enrolled):
     root = Path(__file__).resolve().parents[1]
     classes_json = json.loads((root / "codex-agent-classes.json").read_text())
     worker = next(
@@ -115,7 +116,7 @@ def test_qualified_gemini_route_is_independent_of_the_openai_publisher():
         None,
         None,
         None,
-        credential_binding_id=binding,
+        credential_binding_id=None if root_enrolled else binding,
     )
     snapshot = FleetSnapshotV2(2, 7, (account,), (), ())
     usage = UsageEvidenceV2((), "unavailable", None, None)
@@ -131,8 +132,9 @@ def test_qualified_gemini_route_is_independent_of_the_openai_publisher():
         now + timedelta(minutes=1),
     )
     args = (package, policy, classes, model_catalog, snapshot, usage, ())
+    route_owner = {"gemini_enrollments": {route.account_id: binding}} if root_enrolled else {}
     result = resolve_worker_assignment(
-        *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(route,)
+        *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(route,), **route_owner,
     )
     assert (
         result.decision.model,
@@ -145,7 +147,7 @@ def test_qualified_gemini_route_is_independent_of_the_openai_publisher():
     )
     validate_resolution_decision_offer(result.decision, result.offer)
     other_worker = resolve_worker_assignment(
-        *args, principal_id="dw-" + "8" * 32, now=now, gemini_routes=(route,)
+        *args, principal_id="dw-" + "8" * 32, now=now, gemini_routes=(route,), **route_owner,
     )
     assert other_worker.capability_binding_digest != result.capability_binding_digest
 
@@ -153,10 +155,11 @@ def test_qualified_gemini_route_is_independent_of_the_openai_publisher():
         replace(route, credential_binding_id="hmac-sha256:" + "b" * 64),
         replace(route, registry_generation=6),
         replace(route, expires_at=now),
+        replace(route, reasoning="ultra"),
     ):
         with pytest.raises(
             WorkerPoolUnavailable, match="worker_pool_generation_unavailable"
         ):
             resolve_worker_assignment(
-                *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(rejected,)
+                *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(rejected,), **route_owner,
             )

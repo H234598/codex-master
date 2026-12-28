@@ -1,5 +1,6 @@
 """Use the central Hive resolver with the exact tuples the Worker pool can run."""
 
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from hashlib import sha256
@@ -52,22 +53,26 @@ class QualifiedGeminiWorkerRoute:
     expires_at: datetime
 
 
-def _gemini_worker_bindings(
+def qualified_gemini_worker_routes(
     snapshot: FleetSnapshotV2,
     routes: tuple[QualifiedGeminiWorkerRoute, ...],
     now: datetime,
-) -> dict[tuple[str, str], list[tuple[str, ...]]]:
+    *,
+    enrolled_bindings: Mapping[str, str] | None = None,
+) -> tuple[QualifiedGeminiWorkerRoute, ...]:
     accounts = {
-        row.account_id: row.credential_binding_id
+        row.account_id: (
+            row.credential_binding_id if enrolled_bindings is None
+            else enrolled_bindings.get(row.account_id)
+        )
         for row in snapshot.accounts
         if row.enabled
         and row.provider is Provider.GEMINI_API
         and row.auth_kind is AuthKind.API_KEY
         and row.secret_state is SecretState.CONFIGURED
         and row.limit_state is LimitState.READY
-        and row.credential_binding_id
     }
-    bindings: dict[tuple[str, str], list[tuple[str, ...]]] = {}
+    qualified = []
     seen: set[tuple[str, str, str]] = set()
     for route in routes:
         if (
@@ -82,6 +87,7 @@ def _gemini_worker_bindings(
             or route.expires_at.utcoffset() != timedelta()
             or not route.observed_at <= now < route.expires_at
             or route.expires_at - route.observed_at > timedelta(hours=1)
+            or route.reasoning not in ("low", "medium", "high")
         ):
             continue
         try:
@@ -89,21 +95,12 @@ def _gemini_worker_bindings(
                 continue
         except FleetRunnerError:
             continue
-        key = (route.model, route.reasoning)
-        unique = (route.account_id, *key)
+        unique = (route.account_id, route.model, route.reasoning)
         if unique in seen:
             raise WorkerPoolUnavailable("worker_pool_gemini_binding_ambiguous")
         seen.add(unique)
-        bindings.setdefault(key, []).append(
-            (
-                Provider.GEMINI_API.value,
-                route.account_id,
-                route.credential_binding_id,
-                route.observed_at.isoformat(),
-                route.expires_at.isoformat(),
-            )
-        )
-    return bindings
+        qualified.append(route)
+    return tuple(qualified)
 
 
 def load_worker_selection_policy(
@@ -131,13 +128,21 @@ def resolve_worker_assignment(
     principal_id: str,
     now: datetime,
     gemini_routes: tuple[QualifiedGeminiWorkerRoute, ...] = (),
+    gemini_enrollments: Mapping[str, str] | None = None,
 ) -> WorkerResolutionEvidenceV2:
     if (
         type(principal_id) is not str
         or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(principal_id) is None
     ):
         raise WorkerPoolUnavailable("worker_pool_selection_unavailable")
-    gemini = _gemini_worker_bindings(snapshot, gemini_routes, now)
+    gemini: dict[tuple[str, str], list[tuple[str, ...]]] = {}
+    for route in qualified_gemini_worker_routes(
+        snapshot, gemini_routes, now, enrolled_bindings=gemini_enrollments,
+    ):
+        gemini.setdefault((route.model, route.reasoning), []).append((
+            Provider.GEMINI_API.value, route.account_id, route.credential_binding_id,
+            route.observed_at.isoformat(), route.expires_at.isoformat(),
+        ))
     if not usage.generation_id and not gemini:
         raise WorkerPoolUnavailable("worker_pool_generation_unavailable")
     gpt = frozenset(

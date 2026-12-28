@@ -2317,6 +2317,107 @@ def test_worker_pool_uses_enabled_accounts_with_dormant_teamleaders():
         assert system_bus.registered_worker_account_profiles(changed) == (expected,)
 
 
+@pytest.mark.parametrize("drift", (None, "occupied", "rotated_key", "stale_proof", "new_registry", "not_offered"))
+def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(monkeypatch, drift):
+    from the_hive.agent_resolver import (
+        AgentClassPolicy, ModelPolicy, ResolutionRequest, build_selection_offer, resolve_agent_selection,
+    )
+    from the_hive.fleet_registry import AuthKind, FleetAccountV2, LimitState, Provider, SecretState
+    from the_hive import fleet_worker_credential_enrollment as enrollment
+    from the_hive import runtime_account_allocator as allocation
+    from the_hive.worker_model_resolution import QualifiedGeminiWorkerRoute
+    from test_dynamic_worker_coordinator import _build_harness
+    from test_runtime_account_allocator import _central_ticket
+
+    principal = "dw-" + "7" * 32
+    model = "gemini-3.1-flash-lite"
+    classes = (AgentClassPolicy("worker.research", "ephemeral", ("ephemeral",), ("gemini",), "low", "high", ("read",)),)
+    models = (ModelPolicy(model, "gemini", 20, ("low", "high"), ("read",)),)
+    options = dict(classes=classes, models=models, available_models={model})
+    decision = resolve_agent_selection(ResolutionRequest("read", "simple"), **options)
+    offer = build_selection_offer(**options)
+    ticket = _central_ticket(
+        allocation, resolution_decision=decision, selection_offer=offer, resolver_offer_generation=offer.generation,
+    )
+    accounts = tuple(FleetAccountV2(
+        name, "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+    ) for name in ("gemini-a", "gemini-b"))
+    snapshot = replace(registry_snapshot(), accounts=accounts, runtime_principals=())
+    registry = SimpleNamespace(_lease_current_snapshot=lambda: nullcontext(snapshot))
+    now = datetime.now(UTC)
+    enrolled = {row.account_id: "hmac-sha256:" + digit * 64 for row, digit in zip(accounts, ("a", "b"), strict=True)}
+    routes = tuple(QualifiedGeminiWorkerRoute(
+        row.account_id, enrolled[row.account_id], model, "low", snapshot.generation, now - timedelta(minutes=1),
+        now + timedelta(minutes=2),
+    ) for row in accounts)
+    current_routes = routes
+    monkeypatch.setattr(enrollment, "_read_gemini_enrollments_locked", lambda _: (b"fixture", enrolled))
+
+    with closing(system_bus._RootManagedPoolSessions(reconciled_host())) as sessions:
+        provider = system_bus._RootWorkerUsageProvider(
+            registry, sessions, lambda: pytest.fail("Gemini must not require Codex Usage"),
+            (), principal,
+            read_gemini_routes=lambda value: tuple(replace(row, registry_generation=value.generation) for row in current_routes),
+        )
+        provider._offered_gemini_routes = routes[:1] if drift == "not_offered" else routes
+        provider._capacity_deadline_ns = monotonic_ns() + 30_000_000_000
+        capacity = provider._issue_worker_capacity(ticket)
+        assert capacity.provider_adapter_id == "hive-gemini-worker"
+
+        @contextmanager
+        def guard(deadline, *, qualify_profiles):
+            assert deadline == provider._capacity_deadline_ns
+            assert not qualify_profiles
+            yield None
+
+        monkeypatch.setattr(provider, "_lease_worker_capacity", guard)
+        if drift == "rotated_key":
+            enrolled.clear()
+        if drift == "stale_proof":
+            current_routes = tuple(replace(row, expires_at=now) for row in routes)
+        if drift == "new_registry":
+            snapshot = replace(snapshot, generation=snapshot.generation + 1)
+        if drift == "not_offered":
+            current_routes = routes[1:]
+        occupied = sessions.claim(accounts[0].account_id) if drift == "occupied" else None
+        provider.bind_allocation_ticket(ticket)
+        allocator = allocation.RuntimeAccountAllocator(provider)
+        if drift not in (None, "occupied"):
+            with pytest.raises(allocation.AllocationDenied):
+                allocator.allocate(ticket, capacity)
+            assert not sessions._reservations
+            return
+        lease = allocator.allocate(ticket, capacity)
+        receipt = allocator.issue_lease_binding_receipt(lease, ticket, capacity)
+        with provider.lease_account_binding(allocator, lease, receipt) as (binding, reference):
+            selected = binding.gemini_selection
+            assert selected.account_id == accounts[1 if occupied else 0].account_id
+            assert binding.profile is binding.registered_profile is None
+            assert lease.account_binding_digest == enrollment.gemini_worker_account_digest(selected)
+        harness = _build_harness(principal_id=principal)
+        harness.port.coordinate(harness.ticket, harness.carrier)
+        (row,) = harness.registry.snapshot.runtime_principals
+        worker = replace(
+            row, model=selected.model, reasoning=selected.reasoning,
+            lease_binding_reference=reference, reservation_lease_binding_reference=reference,
+        )
+        snapshot = replace(snapshot, generation=snapshot.generation + 1, runtime_principals=(worker,))
+        pin = system_bus.WorkerPermissionReceipt("d" * 64, 413)
+        with provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin) as (prepared, bound):
+            assert prepared.gemini_selection == selected and prepared.permissions == pin
+            assert bound is binding
+        enrolled.pop(selected.account_id)
+        with pytest.raises(system_bus.RootSystemBusError, match="root_worker_model_evidence_changed"):
+            with provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin):
+                pytest.fail("an enrollment was removed before launch")
+        allocator.revoke(lease, "confirmed-pre-start-rejection")
+        assert allocator.revocation_confirmed(lease)
+        if occupied:
+            assert sessions.release(accounts[0].account_id, occupied)
+        assert not sessions._reservations
+
+
 @pytest.mark.parametrize(
     "scenario", ["highest", "occupied", "uncertified", "no_capability", "worker_exit",
                  "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded",
