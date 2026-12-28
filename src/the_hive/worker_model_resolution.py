@@ -164,10 +164,20 @@ def resolve_worker_assignment(
     policy_offer = build_selection_offer(
         classes=classes, models=models, available_models=available
     )
+    scope = "write" if package.write_paths else "read"
+    complexity = package.resource_profile.get("complexity", "unknown")
+    if type(complexity) is not str:
+        raise ValueError("invalid_complexity")
+    required = ("tools", scope)
+    if complexity == "complex":
+        required += ("complex_task_eligible",)
+    task_models = {
+        model.model_id for model in models if set(required).issubset(model.capabilities)
+    }
     defaults = {item.class_id: item.default_lifecycle for item in classes}
     eligible: dict[SelectionOption, list[tuple[str, ...]]] = {}
     for option in policy_offer.options:
-        if option.lifecycle != defaults[option.class_id]:
+        if option.lifecycle != defaults[option.class_id] or option.model not in task_models:
             continue
         if option.model not in gpt:
             bindings = gemini.get((option.model, option.reasoning))
@@ -204,13 +214,7 @@ def resolve_worker_assignment(
     if not eligible:
         raise WorkerPoolUnavailable("worker_pool_selection_unavailable")
 
-    scope = "write" if package.write_paths else "read"
-    complexity = package.resource_profile.get("complexity", "unknown")
-    if type(complexity) is not str:
-        raise ValueError("invalid_complexity")
-    request = ResolutionRequest(
-        scope, complexity, required_capabilities=("tools", scope)
-    )
+    request = ResolutionRequest(scope, complexity, required_capabilities=required)
     admitted = frozenset(eligible)
     decision = resolve_agent_selection(
         request,

@@ -1,6 +1,8 @@
 from contextlib import nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
+import json
 from pathlib import Path
 import runpy
 from time import monotonic_ns
@@ -245,3 +247,62 @@ def test_gemini_enrollment_anchors_existing_account_without_rewriting_pool(worke
     assert rotated != binding
     assert path.read_bytes() == expected_pool
     assert checks == []
+
+
+@pytest.mark.parametrize("condition", ("ready", "no_baseline", "quota_used", "stale", "rotated", "bad_quota"))
+def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker_authority, condition):
+    from the_hive import fleet_gemini_worker_evidence as evidence
+    from the_hive.fleet_home_broker_protocol import AgentStartGeminiSelection
+    from the_hive.fleet_worker_credential_enrollment import publish_gemini_worker_enrollment_locked
+
+    authority, path, _, _ = worker_authority
+    registry = authority.registry
+    account = FleetAccountV2(
+        "the-hive-1", "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+    )
+    with registry._lease_current_snapshot() as snapshot:
+        snapshot = replace(snapshot, accounts=(*snapshot.accounts, account))
+    expected_pool = _canonical_bytes(snapshot)
+    path.write_bytes(expected_pool)
+    now = datetime.now(UTC)
+    observed = now - timedelta(seconds=901 if condition == "stale" else 1)
+    key = b"fixture-gemini-key"
+    model = "gemini-3.1-flash-lite"
+    with registry._state.existing_pinned_locked(registry._lock_identity, exclusive=True):
+        publish_gemini_worker_enrollment_locked(
+            registry, GeminiWorkerEnrollmentRequest(account.account_id), key,
+            prepare_staged=lambda _: None,
+        )
+        binding = require_gemini_worker_enrollment_locked(registry, account.account_id, key)
+        selection = AgentStartGeminiSelection(account.account_id, binding, model, "low")
+        proof = evidence.GeminiWorkerModelProof(selection, observed)
+        evidence.publish_gemini_worker_model_proof_locked(
+            registry, proof, now=observed, prepare_staged=lambda _: None,
+        )
+        if condition != "no_baseline":
+            events = [{
+                "at_utc": observed.isoformat(), "model": model, "input_tokens": 4_000_000,
+                "status": "completed",
+            }] if condition == "quota_used" else []
+            usage = json.dumps({"schema_version": 1, "accounts": {account.account_id: events}}).encode()
+            rate = b"invalid rate data" if condition == "bad_quota" else b'{"schema_version":2,"accounts":{}}'
+            registry._state._replace_private_bytes_locked(evidence._USAGE, usage)
+            registry._state._replace_private_bytes_locked(evidence._RATE, rate)
+        if condition == "rotated":
+            publish_gemini_worker_enrollment_locked(
+                registry, GeminiWorkerEnrollmentRequest(account.account_id, binding),
+                b"replacement-fixture-key", prepare_staged=lambda _: None,
+            )
+    with registry._lease_current_snapshot() as current:
+        routes = evidence.read_root_gemini_routes(registry, current)
+    if condition == "ready":
+        (route,) = routes
+        assert (route.account_id, route.model, route.credential_binding_id, route.reasoning) == (
+            account.account_id, model, binding, "low",
+        )
+        assert route.expires_at == observed + timedelta(minutes=15)
+    else:
+        assert not routes
+    assert key not in (path.parent / evidence._PROOFS).read_bytes()
+    assert path.read_bytes() == expected_pool

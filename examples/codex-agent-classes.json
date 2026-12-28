@@ -102,7 +102,7 @@
       "max_delegation_depth": 0,
       "public_lifecycle": "ephemeral",
       "allowed_lifecycles": ["ephemeral", "binding", "persistent"],
-      "allowed_model_families": ["luna", "sol", "astra"],
+      "allowed_model_families": ["luna", "sol", "astra", "gemini"],
       "min_reasoning": "low",
       "max_reasoning": "xhigh",
       "introduces_to_user": false

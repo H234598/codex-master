@@ -10427,6 +10427,8 @@ def _serve_installed_regular_v1(
                 expires: int,
                 project_rollback: ExitStack,
             ) -> dict[str, str]:
+                from the_hive.fleet_gemini_worker_evidence import read_root_gemini_routes
+
                 with registry._lease_current_snapshot() as snapshot:
                     profiles = registered_worker_account_profiles(snapshot)
                 approval = sessions.read_worker_assignment(
@@ -10441,6 +10443,7 @@ def _serve_installed_regular_v1(
                     ),
                     approval.worker_id,
                     release=release,
+                    read_gemini_routes=partial(read_root_gemini_routes, registry),
                 )
                 projected: tuple[UseLease, WorkerStartProjection, bytes] | None = None
 

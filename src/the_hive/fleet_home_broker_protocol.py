@@ -799,10 +799,14 @@ def validate_agent_start_codex_selection(
 def validate_agent_start_gemini_selection(
     value: object, *, principal_id: str,
 ) -> AgentStartGeminiSelection:
+    if type(principal_id) is not str or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(principal_id):
+        _fail(ChpbValidationCode.INVALID_FIELD)
+    return validate_gemini_worker_parameters(value)
+
+
+def validate_gemini_worker_parameters(value: object) -> AgentStartGeminiSelection:
     if (
         type(value) is not AgentStartGeminiSelection
-        or type(principal_id) is not str
-        or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(principal_id)
         or type(value.account_id) is not str
         or not _ACCOUNT_ID_RE.fullmatch(value.account_id)
         or type(value.credential_binding_id) is not str

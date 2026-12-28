@@ -1,6 +1,5 @@
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-import json
 from pathlib import Path
 
 import pytest
@@ -82,27 +81,11 @@ def test_worker_resolution_uses_the_central_policy_and_qualified_pool_tuples(mod
 @pytest.mark.parametrize("root_enrolled", (False, True))
 def test_qualified_gemini_route_is_independent_of_the_openai_publisher(root_enrolled):
     root = Path(__file__).resolve().parents[1]
-    classes_json = json.loads((root / "codex-agent-classes.json").read_text())
-    worker = next(
-        row for row in classes_json["classes"] if row["class_id"] == "arbeitsbiene"
+    policy = WorkerSelectionPolicy(
+        (root / "codex-agent-classes.json").read_text(),
+        (root / "codex-model-policy.json").read_text(),
     )
-    worker["allowed_model_families"].append("gemini")
-    models_json = json.loads((root / "codex-model-policy.json").read_text())
-    model_id = "gemini-3-flash"
-    models_json["models"].append(
-        {
-            **models_json["models"][0],
-            "model_id": model_id,
-            "aliases": [],
-            "provider": "gemini",
-            "budget_key": "gemini",
-            "family": "gemini",
-            "rank": 30,
-            "reasoning_levels": ["low"],
-            "default_reasoning": "low",
-        }
-    )
-    policy = WorkerSelectionPolicy(json.dumps(classes_json), json.dumps(models_json))
+    model_id = "gemini-3.1-flash-lite"
     classes, model_catalog = load_worker_selection_policy(policy)
     binding = "hmac-sha256:" + "a" * 64
     account = FleetAccountV2(
@@ -150,6 +133,11 @@ def test_qualified_gemini_route_is_independent_of_the_openai_publisher(root_enro
         *args, principal_id="dw-" + "8" * 32, now=now, gemini_routes=(route,), **route_owner,
     )
     assert other_worker.capability_binding_digest != result.capability_binding_digest
+    with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
+        resolve_worker_assignment(
+            replace(package, resource_profile={"complexity": "complex"}), *args[1:],
+            principal_id="dw-" + "7" * 32, now=now, gemini_routes=(route,), **route_owner,
+        )
 
     for rejected in (
         replace(route, credential_binding_id="hmac-sha256:" + "b" * 64),

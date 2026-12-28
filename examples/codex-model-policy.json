@@ -2,6 +2,20 @@
   "schema_version": 1,
   "models": [
     {
+      "model_id": "gemini-3.1-flash-lite",
+      "aliases": [],
+      "role": "primary",
+      "provider": "gemini",
+      "capabilities": ["tools", "read", "write"],
+      "budget_key": "gemini-flash-lite",
+      "family": "gemini",
+      "rank": 20,
+      "reasoning_levels": ["low"],
+      "default_reasoning": "low",
+      "cost_tier": "standard",
+      "spawn_behavior": "manual"
+    },
+    {
       "model_id": "gpt-6-luna",
       "aliases": ["luna"],
       "role": "primary",
