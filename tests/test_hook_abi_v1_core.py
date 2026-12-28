@@ -13,6 +13,7 @@ import sys
 import pytest
 
 import the_hive.hook_abi_v1_core as hook_core
+from the_hive import native_registry
 from the_hive.hook_abi_v1_core import HookAbiV1Error, dispatch_hook_v1
 from the_hive.hook_session_pin_store import HookSessionPinStoreV1
 from the_hive.runtime_layout import dispatch_allowlist_bytes
@@ -317,7 +318,7 @@ def test_core_reactivates_only_pinned_sessionstart_resume(tmp_path: Path) -> Non
     with pytest.raises(HookAbiV1Error, match="hook_abi_v1_invalid"):
         send("SessionStart", 50, "resume")
     assert store.bindings()["session-one"] == resumed
-    send("SessionEnd", 60)
+    send("SessionEnd", 60, pin_only=True)
     assert store.bindings()["session-one"]["state"] == "ended"
 
 
@@ -1201,14 +1202,46 @@ def test_core_uses_verified_root_archives_only_for_retained_pins(
         try:
             assert dispatched.generation == ("two" if case == "pretool" else "one")
             if case == "retained_end":
-                assert not dispatched.session_end_committed
-                assert dispatched.hook_fd > 2
+                assert dispatched.session_end_committed
+                assert (dispatched.hook_fd, dispatched.bundle_fd) == (-1, -1)
                 assert HookSessionPinStoreV1.open_at(state_root).bindings()["session-one"]["state"] == "ended"
         finally:
             dispatched.close()
     else:
         with pytest.raises(HookAbiV1Error):
             _dispatch(**options, payload=payload, now=now, hook_name=hook_name)
+
+
+@pytest.mark.parametrize("stale_cache", [False, True])
+def test_session_end_keeps_synchronous_writer_without_current_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_cache: bool,
+) -> None:
+    installer, release_root, plugin_root, abi_root, state_root = _fixture(tmp_path)
+    options = dict(
+        release_root=release_root, plugin_root=plugin_root, abi_root=abi_root,
+        state_root=state_root,
+    )
+    _dispatch(
+        **options, payload=b'{"session_id":"session-one","hook_event_name":"SessionStart"}',
+        now=10,
+    ).close()
+    if stale_cache:
+        second = _stage(installer, tmp_path, "two")
+        second.rename(release_root / "generations" / "two")
+        _write_pointers(release_root, current="two", previous="one")
+    else:
+        monkeypatch.delattr(native_registry, "SESSION_END_PIN_REPLAY_V1")
+
+    dispatched = _dispatch(
+        **options, payload=b'{"session_id":"session-one","hook_event_name":"SessionEnd"}',
+        now=20,
+    )
+    try:
+        assert not dispatched.session_end_committed
+        assert dispatched.hook_fd > 2
+        assert HookSessionPinStoreV1.open_at(state_root).bindings()["session-one"]["state"] == "ended"
+    finally:
+        dispatched.close()
 
 
 def test_core_rejects_a_root_plan_core_digest_mismatch_before_dispatch(

@@ -727,10 +727,10 @@ def _pointer_binding(value: object) -> dict[str, str] | None:
     }
 
 
-def _attest_first_session_start_pointer(
+def _attest_current_release_pointer(
     *, release_root: Path, descriptor: dict[str, object]
 ) -> None:
-    """Bind a new session only to the one current transactional generation.
+    """Verify the current transactional generation.
 
     D319's stable launcher treated the pointer file as its release authority.
     Existing session pins are separately attestable retained generations, but
@@ -934,8 +934,9 @@ def _pin_owner_store(bundle: Path, manifest: dict[str, Any], companion: bytes):
             # dependencies before create_at() can create a directory or lock.
             importlib.import_module("the_hive.hive.lifecycle_owner")
             importlib.import_module("the_hive.worktree_lifecycle")
-            importlib.import_module("the_hive.native_registry")
-            yield store.HookSessionPinStoreV1
+            registry = importlib.import_module("the_hive.native_registry")
+            end_replay = getattr(registry, "SESSION_END_PIN_REPLAY_V1", False) is True
+            yield store.HookSessionPinStoreV1, end_replay
         except (ImportError, OSError) as exc:
             raise _invalid() from exc
         finally:
@@ -1179,8 +1180,9 @@ def dispatch_hook_v1(
         root_install_plan=current_plan_raw,
     )
     if event_name == "PreToolUse":
-        _attest_first_session_start_pointer(release_root=release_root, descriptor=descriptor)
-    with _pin_owner_store(current_bundle, current_manifest, companion_raw) as store_type:
+        _attest_current_release_pointer(release_root=release_root, descriptor=descriptor)
+    session_end_committed = False
+    with _pin_owner_store(current_bundle, current_manifest, companion_raw) as (store_type, end_replay):
         try:
             store = (
                 store_type.create_at(state_root)
@@ -1193,7 +1195,7 @@ def dispatch_hook_v1(
         if existing is None:
             if event_name != "SessionStart" or source == "resume":
                 raise _invalid()
-            _attest_first_session_start_pointer(
+            _attest_current_release_pointer(
                 release_root=release_root, descriptor=descriptor
             )
             selected = descriptor
@@ -1239,6 +1241,16 @@ def dispatch_hook_v1(
             try:
                 if event_name == "SessionEnd":
                     store.end_session(session_id=session_id, now_unix_ns=now_unix_ns)
+                    if end_replay:
+                        try:
+                            _attest_current_release_pointer(
+                                release_root=release_root, descriptor=descriptor,
+                            )
+                        except HookAbiV1Error:
+                            # A stale cache cannot speak for the current writer.
+                            pass
+                        else:
+                            session_end_committed = True
                 elif event_name == "SessionStart" and source == "resume":
                     store.resume_session(
                         session_id=session_id,
@@ -1280,8 +1292,7 @@ def dispatch_hook_v1(
         generation=generation,
         runtime_manifest_digest=manifest_digest,
         hook_name=hook_name,
-        # A retained release may still rely on its own synchronous writer.
-        session_end_committed=event_name == "SessionEnd" and selected == descriptor,
+        session_end_committed=session_end_committed,
     )
     if not result.session_end_committed:
         # Only hooks that execute import code from the release source tree.
