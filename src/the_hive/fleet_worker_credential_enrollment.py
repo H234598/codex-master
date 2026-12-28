@@ -1,5 +1,6 @@
 """Backend anchors for existing Worker accounts, protected by the Registry lock."""
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 import json
 from pathlib import PurePosixPath
@@ -58,6 +59,10 @@ def read_worker_credential_enrollments_locked(
         if str(error) == "state_not_found":
             return ()
         raise
+    return decode_worker_credential_enrollments(raw)
+
+
+def decode_worker_credential_enrollments(raw: bytes) -> tuple[WorkerCredentialEnrollment, ...]:
     rows = json.loads(raw)
     if type(rows) is not list or any(type(row) is not dict for row in rows):
         raise ValueError("worker_credential_enrollment_invalid")
@@ -70,9 +75,23 @@ def read_worker_credential_enrollments_locked(
     return entries
 
 
+def worker_credential_route_conflicts(
+    enrollments: tuple[WorkerCredentialEnrollment, ...], *,
+    account_id: str, profile_id: str, usage_account_id: str, backend_account_sha256: str,
+) -> bool:
+    return any(
+        entry.account_id == account_id or entry.profile_id == profile_id
+        or entry.usage_account_id == usage_account_id or entry.backend_account_sha256 == backend_account_sha256
+        for entry in enrollments
+    )
+
+
 def publish_worker_credential_enrollment_locked(
-    registry: RootFleetV2RegistryStore, entry: WorkerCredentialEnrollment,
+    registry: RootFleetV2RegistryStore, entry: WorkerCredentialEnrollment, *,
+    prepare_staged: Callable[[int], None],
 ) -> None:
     entries = read_worker_credential_enrollments_locked(registry)
     if entry not in entries:
-        registry._state._replace_private_bytes_locked(_PATH, _encode((*entries, entry)))
+        registry._state._replace_private_bytes_locked(
+            _PATH, _encode((*entries, entry)), prepare_staged=prepare_staged,
+        )

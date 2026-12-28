@@ -219,7 +219,7 @@ def test_managed_runner_allocation_skips_a_slot_with_a_retained_role_overlay(
         os.close(parent)
 
 
-@pytest.mark.parametrize("drift", (None, "already_enabled", "credential_profile", "slot_unavailable"))
+@pytest.mark.parametrize("drift", (None, "already_enabled", "credential_profile", "slot_unavailable", "worker_backend"))
 def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, monkeypatch, drift):
     from test_dynamic_worker_coordinator import _coordinate_success
     from test_fleet_control_release_v2 import SPEC
@@ -227,6 +227,9 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
     from the_hive.dynamic_teamlead_a3_registry import _decode_pool_snapshot
     from the_hive.fleet_v1_boot_owner import ProfileCredentialBinding, root
     from the_hive.fleet_registry import FleetSnapshotV2
+    from the_hive.fleet_worker_credential_enrollment import (
+        WorkerCredentialEnrollment, publish_worker_credential_enrollment_locked,
+    )
 
     owner = fleet_v1_boot_owner
     account = FleetAccountV2(
@@ -242,6 +245,12 @@ def test_plan_teamlead_enrollment_preserves_the_installed_registry(state_root, m
     path = state_root / "registry.json"
     _write_private(path, raw)
     registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    if drift == "worker_backend":
+        with registry._state.existing_pinned_locked(registry._lock_identity, exclusive=True):
+            publish_worker_credential_enrollment_locked(registry, WorkerCredentialEnrollment(
+                "other-worker", "other_profile", "hmac-sha256:" + "d" * 64, "other_meter",
+                sha256(b"backend-id").hexdigest(),
+            ), prepare_staged=lambda fd: None)
     authority = SimpleNamespace(
         registry=registry, operator_owner=(1000, 1000), pid1_root=7, home_parent=8,
         read_selected_pool_base=lambda observed: base if observed == raw else pytest.fail("unexpected registry"),

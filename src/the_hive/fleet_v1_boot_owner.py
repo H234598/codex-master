@@ -65,6 +65,7 @@ from the_hive.fleet_control_release_v2 import (
     verify_systemd_units_payload,
 )
 from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent, _read_receipt, _systemctl
+from the_hive.fleet_home_broker_install_labels_v2 import _STATE_CONTEXT
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS as _INSTALL_DIRECTORY_FLAGS,
     _ControlReleaseHostAsset,
@@ -83,6 +84,7 @@ from the_hive.fleet_worker_credential_enrollment import (
     WorkerCredentialEnrollment,
     publish_worker_credential_enrollment_locked,
     read_worker_credential_enrollments_locked,
+    worker_credential_route_conflicts,
 )
 from the_hive.fleet_home_broker_selection_v2 import (
     _POOL_SELECTION_RECEIPT,
@@ -1841,13 +1843,19 @@ def plan_installed_teamlead_enrollment(
             root._fail("root_teamlead_pool_scope_unverified")
         with registry._lease_current_snapshot() as snapshot:
             current = registry._read_bytes()
-            return _plan_teamlead_pool_enrollment(
+            evidence = _plan_teamlead_pool_enrollment(
                 authority.pid1_root, authority.home_parent, authority.operator_owner,
                 release, snapshot, current, read_base(current), account_id=account_id,
                 profile_id=profile_id, principal_id=principal_id, model=model, reasoning=reasoning,
                 excluded_slots=frozenset(entry.slot.mcs_pair for entry in authority.teamlead_slots),
                 deadline_ns=deadline_ns,
             ).evidence
+            if worker_credential_route_conflicts(
+                read_worker_credential_enrollments_locked(registry), account_id=account_id, profile_id=profile_id,
+                usage_account_id=evidence["usage_account_id"], backend_account_sha256=evidence["backend_account_sha256"],
+            ):
+                root._fail("root_teamlead_pool_scope_unverified")
+            return evidence
 
 
 def _plan_teamlead_pool_enrollment(
@@ -2220,7 +2228,14 @@ def enroll_installed_worker_credentials(
                 access_verifier=_worker_openai_access_verifier(authority.pid1_root),
             ),))
             root._pid1_now(deadline_ns)
-            publish_worker_credential_enrollment_locked(registry, enrollment)
+
+            def label_enrollment(descriptor: int) -> None:
+                context = _STATE_CONTEXT.encode("ascii")
+                os.setxattr(descriptor, "security.selinux", context + b"\0")
+                if os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != context:
+                    root._fail(error)
+
+            publish_worker_credential_enrollment_locked(registry, enrollment, prepare_staged=label_enrollment)
 
 
 def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:

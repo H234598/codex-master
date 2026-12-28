@@ -49,6 +49,12 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_legacy_admission_fence import lease_legacy_admission_fence
 from the_hive.fleet_registry import MAX_DOCUMENT_BYTES
 from the_hive.fleet_v1_admission_mount import require_admission_mount
+from the_hive.fleet_worker_credential_enrollment import (
+    _MAX_BYTES as _WORKER_CREDENTIAL_ENROLLMENT_MAX_BYTES,
+    _PATH as _WORKER_CREDENTIAL_ENROLLMENT_PATH,
+    decode_worker_credential_enrollments,
+    worker_credential_route_conflicts,
+)
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.worker_spawn_ledger import SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state, _encode_state
@@ -395,6 +401,18 @@ def _publish_prepared_teamlead_enrollment(
         "usage_account_id": evidence["usage_account_id"],
         "plan_sha256": sha256(host._encoded(evidence)).hexdigest(),
     }
+    worker_asset = _read_pool_state_asset(
+        root, _WORKER_CREDENTIAL_ENROLLMENT_PATH.name, max_bytes=_WORKER_CREDENTIAL_ENROLLMENT_MAX_BYTES,
+    )
+    try:
+        worker_enrollments = () if worker_asset is None else decode_worker_credential_enrollments(worker_asset.member.data)
+    except (ValueError, RecursionError):
+        raise stage._InstallStageError(error) from None
+    if worker_credential_route_conflicts(
+        worker_enrollments, account_id=route["account_id"], profile_id=route["profile_id"],
+        usage_account_id=route["usage_account_id"], backend_account_sha256=route["backend_account_sha256"],
+    ):
+        raise stage._InstallStageError(error)
 
     registry = _registry_asset(root)
     pin = stage._read_host_asset_pin(root, registry, _OWNER)

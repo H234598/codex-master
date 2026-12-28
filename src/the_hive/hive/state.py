@@ -1898,6 +1898,7 @@ class HiveStateStore:
         *,
         create_only: bool = False,
         before_create: Callable[[], None] | None = None,
+        prepare_staged: Callable[[int], None] | None = None,
     ) -> None:
         self._ensure_writable()
         with self._private_parent(relative) as (parent_descriptor, name):
@@ -1930,6 +1931,8 @@ class HiveStateStore:
                 offset = 0
                 while offset < len(payload):
                     offset += os.write(descriptor, payload[offset:])
+                if prepare_staged is not None:
+                    prepare_staged(descriptor)
                 os.fsync(descriptor)
                 os.close(descriptor)
                 descriptor = None

@@ -60,7 +60,12 @@ def worker_authority(tmp_path, monkeypatch):
         checks.append(entry)
         return ((entry.fleet_account_ref, ProfileCredentialBinding(entry.profile_id, BINDING)),)
 
-    monkeypatch.setattr(owner, "os", SimpleNamespace(geteuid=lambda: 0, getegid=lambda: 0))
+    labels = {}
+    monkeypatch.setattr(owner, "os", SimpleNamespace(
+        geteuid=lambda: 0, getegid=lambda: 0,
+        setxattr=lambda descriptor, name, value: labels.__setitem__((descriptor, name), value),
+        getxattr=lambda descriptor, name: labels[descriptor, name],
+    ))
     monkeypatch.setattr(owner.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_gid=uid, pw_dir="/operator"))
     monkeypatch.setattr(owner, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
     monkeypatch.setattr(owner, "_worker_openai_access_verifier", lambda fd: fd)
