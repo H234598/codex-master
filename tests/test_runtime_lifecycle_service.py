@@ -2978,6 +2978,8 @@ def test_public_install_rejects_unavailable_or_untrusted_lifecycle_lock(
         "observe_failure",
         "root_receipt_missing",
         "plugin_receipt_missing",
+        "live_pin_after_observation",
+        "foreign_pin_after_observation",
         "candidate_manifest_mismatch",
     ],
 )
@@ -2985,6 +2987,7 @@ def test_public_install_persists_intent_before_installer_effects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     crash_point: str | None,
+    request: pytest.FixtureRequest,
 ) -> None:
     bound, old_states = _bound_failure_fixture(tmp_path)
     absent_legacy_units = crash_point == "absent_legacy_units"
@@ -3906,6 +3909,26 @@ def test_public_install_persists_intent_before_installer_effects(
     ) == len(runtime_lifecycle._V2_FILE_PATHS) + len(
         observed_journal.payload["post"]["extra_effects"]
     ) + len(runtime_lifecycle._V2_MANAGER_UNITS)
+    if crash_point in {"live_pin_after_observation", "foreign_pin_after_observation"}:
+        request.getfixturevalue("private_pin_host")
+        sealed = observed_journal.payload["sealed"]
+        pins = HookSessionPinStoreV1.open_at(
+            home / ".local/state/the-hive/hook-session-pins-v1"
+        )
+        pin = pins.bind_session(
+            session_id="started-after-observation",
+            generation=sealed["generation"],
+            runtime_manifest_digest=(
+                sealed["manifest_digest"]
+                if crash_point == "live_pin_after_observation"
+                else "sha256:" + "0" * 64
+            ),
+            hooks={
+                "native_bee_event": "sha256:" + "a" * 64,
+                "native_spawn_admission": "sha256:" + "b" * 64,
+            },
+            now_unix_ns=10,
+        )
     if crash_point == "plugin_receipt_missing":
         monkeypatch.setattr(
             runtime_lifecycle,
@@ -3922,6 +3945,12 @@ def test_public_install_persists_intent_before_installer_effects(
         phase="commit",
         systemctl=systemctl,
     )
+    if crash_point in {"live_pin_after_observation", "foreign_pin_after_observation"}:
+        assert pins.bindings()[pin["session_id"]] == pin
+    if crash_point == "foreign_pin_after_observation":
+        assert committed["status"] == "runtime_lifecycle_plan_changed"
+        assert runtime_lifecycle._v2_load_journal(home).payload["phase"] == "OBSERVED"
+        return
     if crash_point == "plugin_receipt_missing":
         assert committed["status"] == "runtime_lifecycle_plugin_effect_unverified"
         assert runtime_lifecycle._v2_load_journal(home).payload["phase"] == "OBSERVED"
