@@ -1495,6 +1495,7 @@ def generate_gemini_worker_content(
     secret: str,
     opener: Callable[..., object],
     timeout_seconds: float,
+    max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
 ) -> dict[str, object]:
     """Send one reserved request through the already qualified provider relay."""
 
@@ -1520,7 +1521,7 @@ def generate_gemini_worker_content(
         with opener(request, timeout=timeout_seconds) as response:
             if response.status != 200:
                 _fail(_gemini_worker_http_error(response.status))
-            raw = _provider_json_body(response, request.full_url)
+            raw = _provider_json_body(response, request.full_url, max_bytes=max_response_bytes)
     except HTTPError as exc:
         exc.close()
         raise FleetRunnerError(_gemini_worker_http_error(exc.code)) from None
@@ -1529,6 +1530,26 @@ def generate_gemini_worker_content(
     if not isinstance(raw, dict):
         _fail("provider_response_invalid")
     return raw
+
+
+def generate_gemini_worker_qualification(
+    secret: str, *, model: str, reasoning: str, timeout_seconds: float,
+) -> dict[str, object]:
+    """Make one small request from the explicitly invoked enrollment owner."""
+    if reasoning not in ("low", "medium", "high"):
+        _fail("gemini_worker_request_invalid")
+    return generate_gemini_worker_content(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "Say OK."}]}],
+            "generationConfig": {
+                "maxOutputTokens": 32, "thinkingConfig": {"thinkingLevel": reasoning},
+            },
+        },
+        model=model, secret=secret,
+        opener=build_opener(ProxyHandler({}), _RejectRedirectHandler()).open,
+        timeout_seconds=min(timeout_seconds, PROVIDER_HTTP_TIMEOUT_SECONDS),
+        max_response_bytes=MAX_GEMINI_PROBE_RESPONSE_BYTES,
+    )
 
 
 def _gemini_worker_http_error(status: int) -> str:

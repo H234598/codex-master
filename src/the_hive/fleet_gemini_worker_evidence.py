@@ -15,7 +15,7 @@ from .fleet_home_broker_protocol import (
     AgentStartGeminiSelection,
     validate_gemini_worker_parameters,
 )
-from .fleet_registry import FleetSnapshotV2, Provider, fleet_document
+from .fleet_registry import FleetSnapshotV2, LimitState, Provider, fleet_document
 from .fleet_service import (
     MAX_LIMIT_BYTES,
     MAX_RATE_LIMIT_BYTES,
@@ -26,6 +26,8 @@ from .fleet_service import (
     FleetService,
     GeminiRequestReservation,
 )
+from .fleet_gemini_worker import _model_response
+from .fleet_runners import FleetRunnerError
 from .fleet_worker_credential_enrollment import (
     _read_gemini_enrollments_locked,
     require_gemini_worker_enrollment_locked,
@@ -311,6 +313,9 @@ def _project_proven_accounts(
             row,
             credential_binding_id=proof.selection.credential_binding_id,
             last_probe_at_utc=proof.observed_at.isoformat(),
+            limit_state=LimitState.READY
+            if row.limit_state is LimitState.UNKNOWN
+            else row.limit_state,
         )
 
     return replace(snapshot, accounts=tuple(project(row) for row in snapshot.accounts))
@@ -322,6 +327,7 @@ def root_gemini_quota_service(
     *,
     read_legacy_key: Callable[[str], bytes],
     prepare_staged: Callable[[int], None],
+    qualification: bool = False,
 ) -> FleetService:
     """Reserve and charge the existing limiter under the native Registry lock."""
     validate_gemini_worker_parameters(selection)
@@ -367,8 +373,28 @@ def root_gemini_quota_service(
                     for row in _fresh_gemini_proofs_locked(registry, datetime.now(UTC))
                     if row.selection == selection
                 )
-                if not proofs:
+                if not proofs and not qualification:
                     raise FleetSecretError("gemini_credential_unverified")
+                if qualification:
+                    _, enrolled = _read_gemini_enrollments_locked(registry)
+                    if (
+                        enrolled.get(selection.account_id)
+                        != selection.credential_binding_id
+                    ):
+                        raise FleetSecretError("gemini_credential_unverified")
+                    snapshot = replace(
+                        snapshot,
+                        accounts=tuple(
+                            replace(
+                                row,
+                                credential_binding_id=selection.credential_binding_id,
+                            )
+                            if row.account_id == selection.account_id
+                            and row.provider is Provider.GEMINI_API
+                            else row
+                            for row in snapshot.accounts
+                        ),
+                    )
                 return json.dumps(
                     fleet_document(_project_proven_accounts(snapshot, proofs))
                 )
@@ -424,7 +450,96 @@ def root_gemini_quota_service(
         probe_max_age_seconds=_PROOF_SECONDS,
         gemini_pool_credential_reader=read_credential,
         gemini_pool_selection=selection,
+        gemini_pool_qualification=qualification,
     )
+
+
+def qualify_root_gemini_model(
+    registry: RootFleetV2RegistryStore,
+    selection: AgentStartGeminiSelection,
+    *,
+    read_legacy_key: Callable[[str], bytes],
+    prepare_staged: Callable[[int], None],
+    generate: Callable[[str], dict[str, object]],
+    require_current: Callable[[], None],
+) -> GeminiWorkerModelProof:
+    """Run at most one explicitly requested and metered model qualification."""
+    with registry._lease_current_snapshot():
+        existing = next(
+            (
+                row
+                for row in _fresh_gemini_proofs_locked(registry, datetime.now(UTC))
+                if row.selection == selection
+            ),
+            None,
+        )
+    require_current()
+    if existing is not None:
+        return existing
+    quota = root_gemini_quota_service(
+        registry,
+        selection,
+        read_legacy_key=read_legacy_key,
+        prepare_staged=prepare_staged,
+        qualification=True,
+    )
+    reservation = quota.reserve_gemini_request(
+        selection.account_id,
+        model=selection.model,
+        pool_credential_binding_id=selection.credential_binding_id,
+    )
+    outcome = "provider_error"
+    settled = True
+    try:
+        key = quota.read_gemini_pool_secret(reservation)
+        require_current()
+        settled = False
+        try:
+            response = generate(key)
+        except FleetRunnerError as error:
+            if error.code == "account_limited":
+                outcome = "rate_limited"
+            quota.record_gemini_usage(
+                selection.account_id,
+                model=selection.model,
+                status="failed",
+                include_status=False,
+            )
+            settled = True
+            raise
+        quota.record_gemini_provider_response(
+            selection.account_id,
+            selection.model,
+            response,
+            status="probe",
+        )
+        settled = True
+        outcome = "completed"
+        _, parts = _model_response(response)
+        if any("functionCall" in part for part in parts) or not any(
+            part.get("thought") is not True
+            and isinstance(part.get("text"), str)
+            and part["text"].strip()
+            for part in parts
+        ):
+            raise FleetRunnerError("gemini_worker_completion_unverified")
+        observed = datetime.now(UTC)
+        require_current()
+        proof = GeminiWorkerModelProof(selection, observed)
+        with registry._state.existing_pinned_locked(
+            registry._lock_identity, exclusive=True
+        ):
+            require_current()
+            publish_gemini_worker_model_proof_locked(
+                registry,
+                proof,
+                now=datetime.now(UTC),
+                prepare_staged=prepare_staged,
+            )
+        return proof
+    finally:
+        if settled:
+            quota.release_gemini_request(reservation, outcome=outcome)
 
 
 def read_root_gemini_routes(

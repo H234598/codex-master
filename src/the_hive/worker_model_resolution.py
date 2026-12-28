@@ -70,7 +70,10 @@ def qualified_gemini_worker_routes(
         and row.provider is Provider.GEMINI_API
         and row.auth_kind is AuthKind.API_KEY
         and row.secret_state is SecretState.CONFIGURED
-        and row.limit_state is LimitState.READY
+        and (
+            row.limit_state is LimitState.READY
+            or enrolled_bindings is not None and row.limit_state is LimitState.UNKNOWN
+        )
     }
     qualified = []
     seen: set[tuple[str, str, str]] = set()

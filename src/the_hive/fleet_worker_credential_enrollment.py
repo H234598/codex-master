@@ -116,6 +116,8 @@ def publish_worker_credential_enrollment_locked(
 class GeminiWorkerEnrollmentRequest:
     account_id: str
     expected_binding_id: str | None = None
+    probe_model: str | None = None
+    probe_reasoning: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -125,6 +127,15 @@ class GeminiWorkerEnrollmentRequest:
             raise ValueError("worker_gemini_enrollment_invalid")
         if self.expected_binding_id is not None:
             _binding_id(self.expected_binding_id)
+        if self.probe_model is None and self.probe_reasoning is None:
+            return
+        from the_hive.fleet_runners import validate_gemini_probe_model
+
+        if (
+            self.probe_model is None or self.probe_model != validate_gemini_probe_model(self.probe_model)
+            or self.probe_reasoning not in ("low", "medium", "high")
+        ):
+            raise ValueError("worker_gemini_enrollment_invalid")
 
 
 def _encode_gemini_enrollments(salt: bytes, bindings: dict[str, str]) -> bytes:

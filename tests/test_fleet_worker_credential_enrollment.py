@@ -252,6 +252,96 @@ def test_gemini_enrollment_anchors_existing_account_without_rewriting_pool(worke
     assert checks == []
 
 
+@pytest.mark.parametrize("condition", ("ready", "limited", "rejected_response", "provider_429", "accounting_failed"))
+def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_authority, monkeypatch, condition):
+    from the_hive import fleet_gemini_worker_evidence as evidence, fleet_runners
+    from the_hive.fleet_service import FleetRateLimitError, FleetService
+
+    authority, path, _, _ = worker_authority
+    registry = authority.registry
+    account = FleetAccountV2(
+        "the-hive-1", "Fixture", Provider.GEMINI_API, AuthKind.API_KEY, SecretState.CONFIGURED,
+        LimitState.LIMITED if condition == "limited" else LimitState.UNKNOWN, True,
+        (datetime.now(UTC) + timedelta(minutes=5)).isoformat() if condition == "limited" else None,
+        None, None,
+    )
+    with registry._lease_current_snapshot() as snapshot:
+        snapshot = replace(snapshot, accounts=(*snapshot.accounts, account))
+    expected_pool = _canonical_bytes(snapshot)
+    path.write_bytes(expected_pool)
+    authority.read_legacy_gemini_credential = lambda account_id: b"fixture-gemini-key"
+    authority.read_legacy_gemini_quota = lambda: {
+        "limits.json": None, "rate-limits.json": None, "usage.json": None,
+    }
+    calls = []
+
+    def generate(secret, *, model, reasoning, timeout_seconds):
+        assert secret == "fixture-gemini-key"
+        assert (model, reasoning) == ("gemini-3.1-flash-lite", "low")
+        assert 0 < timeout_seconds <= 10
+        # Another owner can read the durable reservation while the provider call runs.
+        with registry._lease_current_snapshot():
+            ledgers = evidence._quota_documents_locked(registry)
+        claim = json.loads(ledgers["rate-limits.json"])["accounts"][account.account_id]
+        assert claim["in_flight"] == claim["models"][model]["in_flight"]
+        calls.append(True)
+        if condition == "provider_429":
+            raise fleet_runners.FleetRunnerError("account_limited")
+        return {
+            "candidates": [{
+                "finishReason": "MAX_TOKENS" if condition == "rejected_response" else "STOP",
+                "content": {"role": "model", "parts": [{"text": "OK"}]},
+            }],
+            "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 1, "thoughtsTokenCount": 2},
+        }
+
+    monkeypatch.setattr(fleet_runners, "generate_gemini_worker_qualification", generate)
+    request = GeminiWorkerEnrollmentRequest(account.account_id)
+
+    def enroll(entry):
+        return owner.enroll_installed_gemini_worker_credentials(
+            SPEC, entry, deadline_ns=monotonic_ns() + 10_000_000_000,
+        )
+
+    assert enroll(request) is None
+    assert calls == []
+    with pytest.raises(ValueError, match="worker_gemini_enrollment_invalid"):
+        replace(request, probe_model="gemini-3.1-flash-lite")
+    requested = replace(request, probe_model="gemini-3.1-flash-lite", probe_reasoning="low")
+    if condition == "accounting_failed":
+        def fail_accounting(*_args, **_kwargs):
+            raise OSError("fixture disk write failed")
+
+        monkeypatch.setattr(FleetService, "record_gemini_provider_response", fail_accounting)
+    if condition == "limited":
+        with pytest.raises(FleetRateLimitError, match="gemini_account_limited"):
+            enroll(requested)
+        assert calls == []
+    elif condition == "ready":
+        proof = enroll(requested)
+        assert (proof.selection.account_id, proof.selection.model, proof.selection.reasoning) == (
+            account.account_id, requested.probe_model, requested.probe_reasoning,
+        )
+        assert enroll(requested) == proof
+    else:
+        with pytest.raises((fleet_runners.FleetRunnerError, OSError)):
+            enroll(requested)
+    assert len(calls) == int(condition != "limited")
+    with registry._lease_current_snapshot():
+        proofs = evidence._read_proofs_locked(registry)
+        ledgers = evidence._quota_documents_locked(registry)
+    assert len(proofs) == int(condition == "ready")
+    assert path.read_bytes() == expected_pool
+    recorded = json.loads(ledgers["usage.json"])["accounts"].get(account.account_id, [])
+    assert len(recorded) == int(condition not in ("limited", "accounting_failed"))
+    if condition in ("ready", "rejected_response"):
+        assert (recorded[0]["input_tokens"], recorded[0]["output_tokens"], recorded[0]["status"]) == (4, 3, "probe")
+    if condition != "limited":
+        rate = json.loads(ledgers["rate-limits.json"])["accounts"][account.account_id]
+        assert (rate["in_flight"] is not None) == (condition == "accounting_failed")
+        assert (rate["models"][requested.probe_model]["cooldown_until_utc"] is not None) == (condition == "provider_429")
+
+
 @pytest.mark.parametrize("condition", ("fresh", "resume", "conflict", "corrupt"))
 def test_root_quota_initializes_from_legacy_without_resetting_current_usage(worker_authority, condition):
     from the_hive import fleet_gemini_worker_evidence as evidence
@@ -321,7 +411,7 @@ def test_root_quota_initializes_from_legacy_without_resetting_current_usage(work
     assert path.read_bytes() == expected_pool
 
 
-@pytest.mark.parametrize("condition", ("ready", "no_baseline", "quota_used", "stale", "rotated", "bad_quota"))
+@pytest.mark.parametrize("condition", ("ready", "unknown_proven", "no_baseline", "quota_used", "stale", "rotated", "bad_quota"))
 def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker_authority, condition):
     from the_hive import fleet_gemini_worker_evidence as evidence
     from the_hive.fleet_home_broker_protocol import AgentStartGeminiSelection
@@ -332,7 +422,8 @@ def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker
     registry = authority.registry
     account = FleetAccountV2(
         "the-hive-1", "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
-        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+        SecretState.CONFIGURED, LimitState.UNKNOWN if condition == "unknown_proven" else LimitState.READY,
+        True, None, None, None,
     )
     with registry._lease_current_snapshot() as snapshot:
         snapshot = replace(snapshot, accounts=(*snapshot.accounts, account))
@@ -372,7 +463,7 @@ def test_native_gemini_route_requires_exact_model_proof_and_current_quota(worker
             )
     with registry._lease_current_snapshot() as current:
         routes = evidence.read_root_gemini_routes(registry, current)
-    if condition == "ready":
+    if condition in ("ready", "unknown_proven"):
         (route,) = routes
         assert (route.account_id, route.model, route.credential_binding_id, route.reasoning) == (
             account.account_id, model, binding, "low",

@@ -94,7 +94,7 @@ def test_qualified_gemini_route_is_independent_of_the_openai_publisher(root_enro
         Provider.GEMINI_API,
         AuthKind.API_KEY,
         SecretState.CONFIGURED,
-        LimitState.READY,
+        LimitState.UNKNOWN if root_enrolled else LimitState.READY,
         True,
         None,
         None,

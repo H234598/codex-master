@@ -241,11 +241,17 @@ def _enroll_worker(manifest, archives, enrollment_path, enrollment_sha256):
                 deadline = monotonic_ns() + 30_000_000_000
                 provider = request.pop("provider", "openai_chatgpt")
                 if provider == "gemini_api":
-                    enroll_installed_gemini_worker_credentials(
+                    proof = enroll_installed_gemini_worker_credentials(
                         release,
                         GeminiWorkerEnrollmentRequest(**request),
                         deadline_ns=deadline,
                     )
+                    if proof is not None:
+                        return {
+                            "model": proof.selection.model,
+                            "reasoning": proof.selection.reasoning,
+                            "observed_at": proof.observed_at.isoformat(),
+                        }
                 elif provider == "openai_chatgpt":
                     enroll_installed_worker_credentials(
                         release,
@@ -315,7 +321,10 @@ def main():
     parser.add_argument("--teamlead", nargs=5, metavar=("ACCOUNT", "PROFILE", "PRINCIPAL", "MODEL", "REASONING"))
     parser.add_argument("--teamlead-plan")
     parser.add_argument("--teamlead-plan-sha256")
-    parser.add_argument("--worker-enrollment", help="Private JSON containing the verified Worker account binding.")
+    parser.add_argument(
+        "--worker-enrollment",
+        help="Private Worker account JSON. An explicit Gemini probe requires probe_model and probe_reasoning.",
+    )
     parser.add_argument("--worker-enrollment-sha256")
     args = parser.parse_args()
     if args.phase not in {"prepare", "publish-review", "host-plan-teamlead", "host-enroll-worker"} and args.canary_mcs_pair is None:
@@ -385,11 +394,14 @@ def main():
     if args.phase == "host-enroll-worker":
         with _operator_receipt() as receipt:
             try:
-                _enroll_worker(manifest, archives, args.worker_enrollment, args.worker_enrollment_sha256)
+                proof = _enroll_worker(manifest, archives, args.worker_enrollment, args.worker_enrollment_sha256)
             except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError):
                 print(json.dumps({"status": "broker_worker_enrollment_unconfirmed"}), file=receipt)
                 return 1
-            print(json.dumps({"status": "broker_worker_enrolled"}), file=receipt)
+            result = {"status": "broker_worker_enrolled"}
+            if proof is not None:
+                result["model_proof"] = proof
+            print(json.dumps(result), file=receipt)
             return 0
     if args.phase == "host-enroll-teamlead":
         with _operator_receipt() as receipt:

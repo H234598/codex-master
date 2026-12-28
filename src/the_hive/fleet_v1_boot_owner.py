@@ -16,9 +16,13 @@ import pwd
 from secrets import token_hex
 import socket
 import stat
+from typing import TYPE_CHECKING
 from zipfile import ZipFile
 
 from dbus import DBusException
+
+if TYPE_CHECKING:
+    from the_hive.fleet_gemini_worker_evidence import GeminiWorkerModelProof
 
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
@@ -2411,9 +2415,13 @@ def enroll_installed_gemini_worker_credentials(
     enrollment: GeminiWorkerEnrollmentRequest,
     *,
     deadline_ns: int,
-) -> None:
+) -> "GeminiWorkerModelProof | None":
     """Anchor a configured legacy Gemini key for an existing native Pool account."""
-    from the_hive.fleet_gemini_worker_evidence import initialize_root_gemini_quota_locked
+    from the_hive.fleet_gemini_worker_evidence import (
+        initialize_root_gemini_quota_locked, qualify_root_gemini_model,
+    )
+    from the_hive.fleet_runners import generate_gemini_worker_qualification
+    from the_hive.fleet_worker_credential_enrollment import require_gemini_worker_enrollment_locked
 
     error = "root_worker_gemini_credential_enrollment_unverified"
     if (os.geteuid(), os.getegid()) != (0, 0) or type(
@@ -2461,6 +2469,24 @@ def enroll_installed_gemini_worker_credentials(
                 registry, base, read_legacy=read_quota,
                 prepare_staged=_label_worker_credential_enrollment,
             )
+            if enrollment.probe_model is None:
+                return None
+            binding = require_gemini_worker_enrollment_locked(registry, account.account_id, key)
+        selection = AgentStartGeminiSelection(
+            account.account_id, binding, enrollment.probe_model, enrollment.probe_reasoning,
+        )
+
+        def generate(secret: str) -> dict[str, object]:
+            remaining = (deadline_ns - root._pid1_now(deadline_ns)) / 1e9
+            return generate_gemini_worker_qualification(
+                secret, model=selection.model, reasoning=selection.reasoning, timeout_seconds=remaining,
+            )
+
+        return qualify_root_gemini_model(
+            registry, selection, read_legacy_key=read_key,
+            prepare_staged=_label_worker_credential_enrollment,
+            generate=generate, require_current=partial(root._pid1_now, deadline_ns),
+        )
 
 
 def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:

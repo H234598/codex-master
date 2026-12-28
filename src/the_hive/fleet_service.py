@@ -680,6 +680,7 @@ class FleetService:
         | None = None,
         gemini_pool_credential_reader: Callable[[GeminiRequestReservation], str] | None = None,
         gemini_pool_selection: AgentStartGeminiSelection | None = None,
+        gemini_pool_qualification: bool = False,
     ) -> None:
         self._paths = paths
         self._io = private_io
@@ -689,6 +690,11 @@ class FleetService:
         self._read_only = read_only
         self._gemini_pool_credential_reader = gemini_pool_credential_reader
         self._gemini_pool_selection = gemini_pool_selection
+        if type(gemini_pool_qualification) is not bool or (
+            gemini_pool_qualification and (gemini_pool_selection is None or gemini_pool_credential_reader is None)
+        ):
+            raise ValueError("invalid_gemini_pool_qualification")
+        self._gemini_pool_qualification = gemini_pool_qualification
         if (
             isinstance(probe_max_age_seconds, bool)
             or not isinstance(probe_max_age_seconds, int)
@@ -3450,7 +3456,11 @@ class FleetService:
         account_gate = self._account_decision(
             snapshot, account_id=account.account_id, provider=Provider.GEMINI_API
         )
-        if not account_gate.allowed:
+        qualification_allowed = self._gemini_pool_qualification and (
+            account_gate.reason == "probe_stale"
+            or account_gate.reason == "limit_unknown" and account.limit_state is LimitState.UNKNOWN
+        )
+        if not account_gate.allowed and not qualification_allowed:
             code = account_gate.reason
             defer_until = account.reset_at_utc if code == "limit_active" else None
         else:
@@ -4080,23 +4090,7 @@ class FleetService:
                     if error.code == "account_limited":
                         outcome = "rate_limited"
                     raise
-                usage = response.get("usageMetadata")
-
-                def tokens(primary: str, extra: str) -> int | None:
-                    if not isinstance(usage, dict):
-                        return None
-                    base, additional = usage.get(primary), usage.get(extra, 0)
-                    if any(type(value) is not int or value < 0 for value in (base, additional)):
-                        return None
-                    return base + additional
-
-                self.record_gemini_usage(
-                    account_id,
-                    model=model,
-                    input_tokens=tokens("promptTokenCount", "toolUsePromptTokenCount"),
-                    output_tokens=tokens("candidatesTokenCount", "thoughtsTokenCount"),
-                    include_status=False,
-                )
+                self.record_gemini_provider_response(account_id, model, response)
                 outcome = "completed"
                 return response
             finally:
@@ -4107,6 +4101,29 @@ class FleetService:
             declarations=files.declarations(),
             generate=generate,
             execute=files.execute,
+        )
+
+    def record_gemini_provider_response(
+        self, account_id: str, model: str, response: dict[str, object], *, status: str = "completed",
+    ) -> None:
+        """Record provider usage without retaining request or response content."""
+        usage = response.get("usageMetadata")
+
+        def tokens(primary: str, extra: str) -> int | None:
+            if not isinstance(usage, dict):
+                return None
+            base, additional = usage.get(primary), usage.get(extra, 0)
+            if any(type(value) is not int or value < 0 for value in (base, additional)):
+                return None
+            return base + additional
+
+        self.record_gemini_usage(
+            account_id,
+            model=model,
+            input_tokens=tokens("promptTokenCount", "toolUsePromptTokenCount"),
+            output_tokens=tokens("candidatesTokenCount", "thoughtsTokenCount"),
+            status=status,
+            include_status=False,
         )
 
     def _read_configured_secret_locked(
