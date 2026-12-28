@@ -152,6 +152,7 @@ from the_hive.fleet_control_release_v2 import (
 )
 from the_hive.fleet_openai_canary_relay_service import (
     OpenAICanaryRelayBinding,
+    RelayUpstream,
     encode_openai_canary_relay_binding,
 )
 from the_hive.fleet_home_broker_client import AttestedHome
@@ -6041,6 +6042,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 _fail("root_agent_openai_scope_invalid")
         if (
             type(relay) is not OpenAICanaryRelayBinding
+            or relay.upstream is not RelayUpstream.OPENAI
             or type(self._source) is not _RootRegistryAgentStartSource
             or not self._source.allows_openai_relay(
                 binding.logical_principal_id, stdio.worker_permissions,

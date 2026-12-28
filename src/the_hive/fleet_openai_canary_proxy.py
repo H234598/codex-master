@@ -1,10 +1,11 @@
-"""Attempt-scoped CONNECT tunnels for the already qualified GPT1 canary."""
+"""Attempt-scoped CONNECT tunnels for qualified worker and canary relays."""
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
+from enum import Enum
 import ipaddress
 import json
 import select
@@ -28,7 +29,20 @@ _NETNS_COOKIE = struct.Struct("=Q")
 
 # The agent can hold a ChatGPT WSS tunnel open while refreshing auth.
 _RELAY_WORKERS = 2
-_HOSTS = {b"chatgpt.com:443": "chatgpt.com", b"auth.openai.com:443": "auth.openai.com"}
+class RelayUpstream(str, Enum):
+    OPENAI = "openai"
+    GEMINI = "gemini"
+
+
+_HOSTS = {
+    RelayUpstream.OPENAI: {
+        b"chatgpt.com:443": "chatgpt.com",
+        b"auth.openai.com:443": "auth.openai.com",
+    },
+    RelayUpstream.GEMINI: {
+        b"generativelanguage.googleapis.com:443": "generativelanguage.googleapis.com",
+    },
+}
 _CONNECTED = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 _HEADER_LIMIT = 4096
 _HELLO_LIMIT = 65536
@@ -123,7 +137,9 @@ def _send(
         view = view[sent:]
 
 
-def _read_connect(client: socket.socket, deadline_ns: int, cancelled: Event) -> str:
+def _read_connect(
+    client: socket.socket, deadline_ns: int, cancelled: Event, upstream: RelayUpstream
+) -> str:
     data = bytearray()
     while b"\r\n\r\n" not in data:
         if len(data) >= _HEADER_LIMIT:
@@ -139,7 +155,8 @@ def _read_connect(client: socket.socket, deadline_ns: int, cancelled: Event) -> 
     if extra or len(parts) != 3 or parts[0] != b"CONNECT" or parts[2] != b"HTTP/1.1":
         raise CanaryProxyError("connect_invalid")
     authority = parts[1]
-    if authority not in _HOSTS:
+    hosts = _HOSTS[upstream]
+    if authority not in hosts:
         raise CanaryProxyError("connect_invalid")
 
     headers: dict[bytes, bytes] = {}
@@ -162,7 +179,7 @@ def _read_connect(client: socket.socket, deadline_ns: int, cancelled: Event) -> 
         headers[name] = value
     if headers.get(b"host") != authority:
         raise CanaryProxyError("connect_invalid")
-    return _HOSTS[authority]
+    return hosts[authority]
 
 
 def _read_exact(
@@ -394,7 +411,19 @@ def resolve_openai_canary_ipv4(
     host: str, deadline_ns: int, cancelled: Event
 ) -> tuple[str, ...]:
     """Resolve one fixed hostname through the system manager's local resolver."""
-    if type(host) is not str or host not in _HOSTS.values():
+    return _resolve_relay_ipv4(host, deadline_ns, cancelled, RelayUpstream.OPENAI)
+
+
+def _resolve_gemini_worker_ipv4(
+    host: str, deadline_ns: int, cancelled: Event
+) -> tuple[str, ...]:
+    return _resolve_relay_ipv4(host, deadline_ns, cancelled, RelayUpstream.GEMINI)
+
+
+def _resolve_relay_ipv4(
+    host: str, deadline_ns: int, cancelled: Event, upstream: RelayUpstream
+) -> tuple[str, ...]:
+    if type(host) is not str or host not in _HOSTS[upstream].values():
         raise CanaryProxyError("resolver_unavailable")
     request = (
         json.dumps(
@@ -515,6 +544,7 @@ def relay_openai_canary_connection(
     deadline_ns: int,
     cancelled: Event,
     resolve: _Resolver,
+    upstream: RelayUpstream = RelayUpstream.OPENAI,
 ) -> None:
     """Consume one TCP socket accepted by the owner's qualified v1 listener.
 
@@ -527,6 +557,8 @@ def relay_openai_canary_connection(
         raise CanaryProxyError("socket_invalid")
     try:
         with client:
+            if type(upstream) is not RelayUpstream:
+                raise CanaryProxyError("activation_scope_invalid")
             _remaining_ms(deadline_ns, cancelled)
             if (
                 client.family != socket.AF_INET
@@ -539,7 +571,7 @@ def relay_openai_canary_connection(
                 raise CanaryProxyError("socket_invalid")
             client.setblocking(False)
             setup_deadline = min(deadline_ns, monotonic_ns() + _SETUP_NS)
-            host = _read_connect(client, setup_deadline, cancelled)
+            host = _read_connect(client, setup_deadline, cancelled, upstream)
             # CONNECT clients wait for this status before sending the TLS hello.
             _send(client, _CONNECTED, setup_deadline, cancelled)
             wire, hello = _read_client_hello(client, setup_deadline, cancelled)
@@ -556,9 +588,18 @@ def relay_openai_canary_connection(
 
 
 def _run_relay_worker(
-    listener: socket.socket, poller: select.poll, deadline_ns: int, cancelled: Event
+    listener: socket.socket,
+    poller: select.poll,
+    deadline_ns: int,
+    cancelled: Event,
+    upstream: RelayUpstream,
 ) -> None:
     reported = False
+    resolve = (
+        resolve_openai_canary_ipv4
+        if upstream is RelayUpstream.OPENAI
+        else _resolve_gemini_worker_ipv4
+    )
     try:
         while True:
             try:
@@ -577,7 +618,8 @@ def _run_relay_worker(
                     client,
                     deadline_ns=deadline_ns,
                     cancelled=cancelled,
-                    resolve=resolve_openai_canary_ipv4,
+                    resolve=resolve,
+                    upstream=upstream,
                 )
             except CanaryProxyError as error:
                 # Record one bounded result per worker without exposing request data.
@@ -611,6 +653,7 @@ def serve_openai_canary_attempt(
     cancelled: Event,
     ready: Callable[[], None] | None = None,
     stopping: Callable[[], bool] | None = None,
+    upstream: RelayUpstream = RelayUpstream.OPENAI,
 ) -> None:
     """Consume one exclusively transferred activation listener for one attempt.
 
@@ -627,7 +670,7 @@ def serve_openai_canary_attempt(
     if type(listener) is not socket.socket:
         raise CanaryProxyError("listener_invalid")
     with listener:
-        if type(deadline_ns) is not int or type(cancelled) is not Event:
+        if type(deadline_ns) is not int or type(cancelled) is not Event or type(upstream) is not RelayUpstream:
             raise CanaryProxyError("lifetime_invalid")
         try:
             if (
@@ -655,7 +698,7 @@ def serve_openai_canary_attempt(
         def relay(poller: select.poll) -> None:
             launch.wait()
             if not cancelled.is_set():
-                _run_relay_worker(listener, poller, deadline_ns, cancelled)
+                _run_relay_worker(listener, poller, deadline_ns, cancelled, upstream)
 
         with ThreadPoolExecutor(max_workers=_RELAY_WORKERS) as workers:
             try:
@@ -700,6 +743,7 @@ def serve_activated_openai_canary_attempt(
     cancelled: Event,
     ready: Callable[[], None] | None = None,
     stopping: Callable[[], bool] | None = None,
+    upstream: RelayUpstream = RelayUpstream.OPENAI,
 ) -> None:
     """Claim the live socket for the qualified v1/GPT1 owner."""
     if (
@@ -707,6 +751,8 @@ def serve_activated_openai_canary_attempt(
         or not 1 <= expected_agent_namespace_cookie < 2**64
         or (deadline_ns is not None and type(deadline_ns) is not int)
         or type(cancelled) is not Event
+        or type(upstream) is not RelayUpstream
+        or (upstream is RelayUpstream.GEMINI and deadline_ns is None)
     ):
         raise CanaryProxyError("activation_scope_invalid")
     # A managed listener is stopped by its Root session owner and systemd.
@@ -731,6 +777,7 @@ def serve_activated_openai_canary_attempt(
                 cancelled=cancelled,
                 ready=ready,
                 stopping=stopping,
+                upstream=upstream,
             )
     except (ValueError, OSError, struct.error):
         raise CanaryProxyError("activation_unavailable") from None

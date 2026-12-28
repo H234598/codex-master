@@ -19,6 +19,7 @@ from time import monotonic_ns
 from the_hive.fleet_home_broker_protocol import ManagedTeamleadSlot, worker_openai_relay_unit_names
 from the_hive.fleet_openai_canary_proxy import (
     CanaryProxyError,
+    RelayUpstream,
     _socket_network_namespace_cookie,
     serve_activated_openai_canary_attempt,
 )
@@ -125,6 +126,7 @@ class OpenAICanaryRelayBinding:
     worker_principal_id: str | None = None
     worker_mcs_pair: str | None = None
     teamlead_slot: ManagedTeamleadSlot | None = None
+    upstream: RelayUpstream = RelayUpstream.OPENAI
 
     @property
     def slot_mcs_pair(self) -> str | None:
@@ -149,6 +151,11 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
         or type(binding.deadline_ns) is not int
         or not 1 <= binding.deadline_ns < 2**63
         or type(binding.managed) is not bool
+        or type(binding.upstream) is not RelayUpstream
+        or (
+            binding.upstream is RelayUpstream.GEMINI
+            and (binding.worker_principal_id is None or binding.worker_mcs_pair is None)
+        )
     ):
         raise CanaryProxyError("relay_binding_invalid")
     document = {
@@ -186,8 +193,11 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
         except ValueError:
             raise CanaryProxyError("relay_binding_invalid") from None
         document.update(
-            schema_version=3, agent=binding.worker_principal_id, mcs_pair=binding.worker_mcs_pair,
+            schema_version=5 if binding.upstream is RelayUpstream.GEMINI else 3,
+            agent=binding.worker_principal_id, mcs_pair=binding.worker_mcs_pair,
         )
+        if binding.upstream is RelayUpstream.GEMINI:
+            document["upstream"] = binding.upstream.value
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
@@ -256,13 +266,14 @@ def _decode_binding(
             release_manifest_sha256=document["release_manifest_sha256"],
             agent_namespace_cookie=document["agent_namespace_cookie"],
             deadline_ns=document["deadline_ns"],
-            managed=schema in (2, 3, 4),
-            worker_principal_id=document["agent"] if schema == 3 else None,
-            worker_mcs_pair=document["mcs_pair"] if schema == 3 else None,
+            managed=schema in (2, 3, 4, 5),
+            worker_principal_id=document["agent"] if schema in (3, 5) else None,
+            worker_mcs_pair=document["mcs_pair"] if schema in (3, 5) else None,
             teamlead_slot=(
                 ManagedTeamleadSlot(document["agent"], document["profile"], document["mcs_pair"])
                 if schema == 4 else None
             ),
+            upstream=RelayUpstream.GEMINI if schema == 5 else RelayUpstream.OPENAI,
         )
         if raw != encode_openai_canary_relay_binding(binding):
             raise ValueError
@@ -343,10 +354,14 @@ def main(release_sha256: str, *, worker_mcs_pair: str | None = None) -> int:
             restrict_relay_to_tls_port()
             serve_activated_openai_canary_attempt(
                 expected_agent_namespace_cookie=binding.agent_namespace_cookie,
-                deadline_ns=None if binding.managed else binding.deadline_ns,
+                deadline_ns=(
+                    None if binding.managed and binding.upstream is RelayUpstream.OPENAI
+                    else binding.deadline_ns
+                ),
                 cancelled=cancelled,
                 ready=_notify_ready,
                 stopping=stopping,
+                upstream=binding.upstream,
             )
         return 0
     except (OSError, RuntimeError, ValueError):
