@@ -23,8 +23,8 @@ from .fleet_home_broker_protocol import (
     validate_gemini_worker_parameters,
 )
 from .fleet_registry import (
-    FleetDynamicWorkerPrincipalV2, FleetSnapshotV2, LimitState, Provider,
-    fleet_document, worker_registry_intent_matches,
+    FleetAccountV2, FleetDynamicWorkerPrincipalV2, FleetSnapshotV2, LimitState, Provider,
+    fleet_document, plan_account_upsert, worker_registry_intent_matches,
 )
 from .fleet_service import (
     MAX_LIMIT_BYTES,
@@ -401,6 +401,35 @@ def _project_proven_accounts(
     return replace(snapshot, accounts=tuple(project(row) for row in snapshot.accounts))
 
 
+def _expired_gemini_limit(account: FleetAccountV2, at: datetime) -> bool:
+    reset = account.reset_at_utc
+    return (
+        account.provider is Provider.GEMINI_API
+        and account.limit_state is LimitState.LIMITED
+        and reset is not None
+        and datetime.fromisoformat(reset.replace("Z", "+00:00")) <= at
+    )
+
+
+def _clear_proven_gemini_registry_limit(
+    registry: RootFleetV2RegistryStore,
+    selection: AgentStartGeminiSelection,
+    *,
+    probe_started_at: datetime,
+) -> None:
+    snapshot = _decode_pool_snapshot(registry._read_bytes())
+    account = next((row for row in snapshot.accounts if row.account_id == selection.account_id), None)
+    if account is None or account.provider is not Provider.GEMINI_API or not account.enabled:
+        raise FleetSecretError("gemini_credential_unverified")
+    if _expired_gemini_limit(account, probe_started_at):
+        updated = plan_account_upsert(
+            snapshot,
+            replace(account, limit_state=LimitState.READY, reset_at_utc=None, limit_reason=None),
+            expected_generation=snapshot.generation,
+        )
+        registry._publish_pool_update_locked(registry._encode_pool_update(updated, snapshot.generation))
+
+
 def _require_running_gemini_worker(
     registry: RootFleetV2RegistryStore,
     snapshot: FleetSnapshotV2,
@@ -441,6 +470,7 @@ def root_gemini_quota_service(
 ) -> FleetService:
     """Reserve and charge the existing limiter under the native Registry lock."""
     validate_gemini_worker_parameters(selection)
+    qualification_started_at = datetime.now(UTC) if qualification else None
     state = registry._state
     paths = FleetPaths.from_state_root(state._root)
     store = {
@@ -501,6 +531,13 @@ def root_gemini_quota_service(
                             replace(
                                 row,
                                 credential_binding_id=selection.credential_binding_id,
+                                limit_state=(
+                                    LimitState.UNKNOWN
+                                    if qualification_started_at is not None and _expired_gemini_limit(
+                                        row, qualification_started_at,
+                                    )
+                                    else row.limit_state
+                                ),
                             )
                             if row.account_id == selection.account_id
                             and row.provider is Provider.GEMINI_API
@@ -591,6 +628,7 @@ def qualify_root_gemini_model(
     require_current()
     if existing is not None:
         return existing
+    probe_started_at = datetime.now(UTC)
     quota = root_gemini_quota_service(
         registry,
         selection,
@@ -648,9 +686,10 @@ def qualify_root_gemini_model(
             _, enrolled = _read_gemini_enrollments_locked(registry)
             if enrolled.get(selection.account_id) != selection.credential_binding_id:
                 raise FleetSecretError("gemini_credential_unverified")
+            _clear_proven_gemini_registry_limit(registry, selection, probe_started_at=probe_started_at)
             limits = quota._load_limits()
             reset_at = limits.get(selection.account_id, {}).get("reset_at_utc")
-            if reset_at is not None and datetime.fromisoformat(reset_at.replace("Z", "+00:00")) <= observed:
+            if reset_at is not None and datetime.fromisoformat(reset_at.replace("Z", "+00:00")) <= probe_started_at:
                 del limits[selection.account_id]
                 quota._write_limits(limits)
             publish_gemini_worker_model_proof_locked(

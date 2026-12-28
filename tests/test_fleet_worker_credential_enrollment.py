@@ -253,7 +253,8 @@ def test_gemini_enrollment_anchors_existing_account_without_rewriting_pool(worke
 
 
 @pytest.mark.parametrize(
-    "condition", ("ready", "expired_limit", "limited", "rejected_response", "provider_429", "accounting_failed"),
+    "condition",
+    ("ready", "expired_limit", "expired_registry_limit", "limited", "rejected_response", "provider_429", "accounting_failed"),
 )
 def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_authority, monkeypatch, condition):
     from the_hive import fleet_gemini_worker_evidence as evidence, fleet_runners
@@ -261,11 +262,13 @@ def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_aut
 
     authority, path, _, _ = worker_authority
     registry = authority.registry
+    expired = (datetime.now(UTC) - timedelta(minutes=5)).isoformat()
+    expired_limit = condition in ("expired_limit", "expired_registry_limit")
     account = FleetAccountV2(
         "the-hive-1", "Fixture", Provider.GEMINI_API, AuthKind.API_KEY, SecretState.CONFIGURED,
-        LimitState.LIMITED if condition == "limited" else LimitState.UNKNOWN, True,
-        (datetime.now(UTC) + timedelta(minutes=5)).isoformat() if condition == "limited" else None,
-        None, None,
+        LimitState.LIMITED if expired_limit or condition == "limited" else LimitState.UNKNOWN, True,
+        (datetime.now(UTC) + timedelta(minutes=5)).isoformat() if condition == "limited" else
+        expired if expired_limit else None, None, "provider_429" if expired_limit else None,
     )
     with registry._lease_current_snapshot() as snapshot:
         snapshot = replace(snapshot, accounts=(*snapshot.accounts, account))
@@ -276,7 +279,7 @@ def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_aut
     if condition == "expired_limit":
         imported_limits = evidence._quota_document({
             account.account_id: {
-                "reset_at_utc": (datetime.now(UTC) - timedelta(minutes=5)).isoformat(), "reason": "manual",
+                "reset_at_utc": expired, "reason": "provider_429",
             },
         }, 1)
     authority.read_legacy_gemini_quota = lambda: {
@@ -326,7 +329,7 @@ def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_aut
         with pytest.raises(FleetRateLimitError, match="gemini_account_limited"):
             enroll(requested)
         assert calls == []
-    elif condition in ("ready", "expired_limit"):
+    elif condition == "ready" or expired_limit:
         proof = enroll(requested)
         assert (proof.selection.account_id, proof.selection.model, proof.selection.reasoning) == (
             account.account_id, requested.probe_model, requested.probe_reasoning,
@@ -339,11 +342,30 @@ def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_aut
     with registry._lease_current_snapshot():
         proofs = evidence._read_proofs_locked(registry)
         ledgers = evidence._quota_documents_locked(registry)
-    assert len(proofs) == int(condition in ("ready", "expired_limit"))
-    assert path.read_bytes() == expected_pool
+    assert len(proofs) == int(condition == "ready" or expired_limit)
+    if expired_limit:
+        from the_hive.worker_model_resolution import qualified_gemini_worker_routes
+
+        with registry._state.existing_pinned_locked(registry._lock_identity, exclusive=True):
+            current = evidence._decode_pool_snapshot(registry._read_bytes())
+            expected_account = replace(account, limit_state=LimitState.READY, reset_at_utc=None, limit_reason=None)
+            assert current == replace(snapshot, generation=snapshot.generation + 1,
+                                      accounts=(*snapshot.accounts[:-1], expected_account))
+            rate = json.loads(ledgers["rate-limits.json"])["accounts"]
+            state = rate[account.account_id]
+            state["next_allowed_at_utc"] = expired
+            state["models"][requested.probe_model]["next_allowed_at_utc"] = expired
+            registry._state._replace_private_bytes_locked(evidence._RATE, evidence._quota_document(rate, 2))
+            routes = evidence.read_root_gemini_routes(registry, current)
+        assert len(routes) == 1
+        assert qualified_gemini_worker_routes(
+            current, routes, datetime.now(UTC), enrolled_bindings={account.account_id: proof.selection.credential_binding_id},
+        ) == routes
+    else:
+        assert path.read_bytes() == expected_pool
     recorded = json.loads(ledgers["usage.json"])["accounts"].get(account.account_id, [])
     assert len(recorded) == int(condition not in ("limited", "accounting_failed"))
-    if condition in ("ready", "expired_limit", "rejected_response"):
+    if expired_limit or condition in ("ready", "rejected_response"):
         assert (recorded[0]["input_tokens"], recorded[0]["output_tokens"], recorded[0]["status"]) == (4, 3, "probe")
     if condition == "expired_limit":
         assert account.account_id not in json.loads(ledgers["limits.json"])["accounts"]
