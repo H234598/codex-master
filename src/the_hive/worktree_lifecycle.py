@@ -762,6 +762,10 @@ def _runtime_scope_is_empty(identity: G5ScopeIdentity | WorkerServiceScopeIdenti
         return worker_service_scope_is_empty(identity)
     return g5_scope_is_empty(identity)
 
+def _worker_artifact_run_id(lease: UseLease) -> str:
+    return "worker-" + hashlib.sha256(lease.lease_id.encode("ascii")).hexdigest()[:32]
+
+
 def _lease_payload(lease: UseLease) -> dict[str, object]:
     return {
         "lease_id": lease.lease_id,
@@ -2845,6 +2849,24 @@ class WorktreeLifecycleStore:
             ),
         )
 
+    @staticmethod
+    def _is_bound_worker_scratch(lease: UseLease, tree: dict, run_id: str) -> bool:
+        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+        from the_hive.runtime_process import WorkerServiceScopeIdentity
+
+        # The broker has already bound this exclusive worktree to the Worker.
+        # Its private producer belongs to the exact lease. Opaque native
+        # references still block maintenance and generic producer operations.
+        origin = tree.get("origin")
+        return (
+            type(lease.runtime_scope) is WorkerServiceScopeIdentity
+            and _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(lease.principal_id) is not None
+            and origin is not None
+            and origin["agent_id"] == lease.principal_id
+            and tree["active_uses"] == [_lease_payload(lease)]
+            and run_id == _worker_artifact_run_id(lease)
+        )
+
     def create_temporary_producer(
         self,
         lease: UseLease,
@@ -2886,7 +2908,9 @@ class WorktreeLifecycleStore:
             tree = self._get_tree(document, key, lease.binding, create=False)
             if tree is None or tree.get("maintenance_claim") is not None:
                 raise WorktreeLifecycleError("use_lease_inactive")
-            if self._prospective_native_references(document):
+            if self._prospective_native_references(document) and not self._is_bound_worker_scratch(
+                lease, tree, run_id
+            ):
                 raise WorktreeLifecycleError("temporary_producer_reference_conflict")
             expected = _lease_payload(lease)
             if sum(row == expected for row in tree["active_uses"]) != 1:
@@ -3084,6 +3108,8 @@ class WorktreeLifecycleStore:
             if any(
                 row["reference_id"] != own_reference_id
                 for row in self._prospective_native_references(document)
+            ) and not (
+                native_association is None and self._is_bound_worker_scratch(lease, tree, run_id)
             ):
                 raise WorktreeLifecycleError("temporary_producer_reference_conflict")
             rows = [
