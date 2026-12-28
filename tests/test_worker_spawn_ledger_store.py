@@ -2754,8 +2754,12 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
             order = TeamleadWorkerOrder("project-worker", use.binding.repository_id, use.assignment_id, 1)
             assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) == answer.text
             assert registry.read_completed_worker_answer(order, teamlead_id="foreign") is None
-            for other in (replace(order, repo_id="foreign"), replace(order, work_package_id="foreign")):
-                assert registry.read_completed_worker_answer(other, teamlead_id=harness.teamlead.principal_id) is None
+            assert registry.read_completed_worker_answer(
+                replace(order, repo_id="foreign"), teamlead_id=harness.teamlead.principal_id,
+            ) is None
+            assert registry.read_completed_worker_answer(
+                replace(order, work_package_id="foreign"), teamlead_id=harness.teamlead.principal_id,
+            ) is None
             registry.retire_completed_worker(reserved_worker, completion)
             assert registry.load() == remove
     elif not configured:

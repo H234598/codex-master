@@ -1046,6 +1046,30 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
     )
 
 
+@dataclass(slots=True, repr=False)
+class _WorkerAnswerCapture:
+    final: str | None = None
+    unclassified: str | None = None
+    ambiguous: bool = False
+
+    def observe(self, item: object) -> None:
+        if type(item) is not dict or item.get("type") != "agentMessage":
+            return
+        phase, answer = item.get("phase"), item.get("text")
+        if type(answer) is not str or not answer.strip():
+            return
+        if phase == "final_answer":
+            self.ambiguous |= self.final is not None
+            self.final = answer
+        elif phase is None:
+            self.unclassified = answer
+
+    def publish(self, status: str, receiver: Callable[[str], None]) -> None:
+        answer = self.final if self.final is not None else self.unclassified
+        if status == "completed" and not self.ambiguous and answer is not None:
+            receiver(answer)
+
+
 def wait_managed_worker_turn(
     channel, credentials, thread_id, accepted, *, cancelled, agent_pidfd=None,
     on_completed_answer: Callable[[str], None] | None = None,
@@ -1054,9 +1078,7 @@ def wait_managed_worker_turn(
     with _lease_exchange(channel, credentials, None, cancelled, agent_pidfd=agent_pidfd) as exchange:
         exchange._buffer.extend(accepted.buffered)
         pending = iter(accepted.notifications)
-        final = None
-        last_unclassified = None
-        ambiguous = False
+        answer = _WorkerAnswerCapture()
         while True:
             event = next(pending, None)
             if event is None:
@@ -1074,28 +1096,11 @@ def wait_managed_worker_turn(
                     _readback_error()
                 if turn.get("status") not in {"completed", "failed", "interrupted"}:
                     _readback_error()
-                answer = final if final is not None else last_unclassified
-                if (
-                    on_completed_answer is not None
-                    and turn["status"] == "completed"
-                    and not ambiguous
-                    and answer is not None
-                ):
-                    on_completed_answer(answer)
+                if on_completed_answer is not None:
+                    answer.publish(turn["status"], on_completed_answer)
                 return tuple(pending), bytes(exchange._buffer)
-            if on_completed_answer is None or method != "item/completed" or params.get("turnId") != accepted.turn_id:
-                continue
-            item = params.get("item")
-            if type(item) is not dict or item.get("type") != "agentMessage":
-                continue
-            phase, answer = item.get("phase"), item.get("text")
-            if type(answer) is not str or not answer.strip():
-                continue
-            if phase == "final_answer":
-                ambiguous |= final is not None
-                final = answer
-            elif phase is None:
-                last_unclassified = answer
+            if on_completed_answer is not None and method == "item/completed" and params.get("turnId") == accepted.turn_id:
+                answer.observe(params.get("item"))
 
 
 def read_managed_review_result(

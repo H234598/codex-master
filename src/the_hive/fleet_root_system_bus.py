@@ -7458,7 +7458,7 @@ class HomeBrokerControlService(dbus.service.Object):
     def lease_worker_order_ingress(
         self, runtime_fd: int, broker_group: int, sessions: _RootManagedPoolSessions,
         dispatch: Callable[[_AcceptedWorkerOrder, int, ExitStack], dict[str, str]],
-        *, read_answer: Callable[[_AcceptedWorkerOrder, int], str | None] | None = None,
+        *, read_answer: Callable[[_AcceptedWorkerOrder, int], str | None],
     ) -> Iterator[None]:
         """Serve orders alongside the regular control loop using the existing broker process."""
         from the_hive.native_mcp_service import _root_service_listener
@@ -7493,8 +7493,6 @@ class HomeBrokerControlService(dbus.service.Object):
                         if reply_deadline is None:
                             raise RootSystemBusError("root_worker_requester_unverified")
                         if request.read_answer:
-                            if read_answer is None:
-                                _fail("root_worker_requester_unverified")
                             answer = read_answer(request, reply_deadline)
                             sessions.require_teamlead_origin(request.runtime_teamlead_id, request.peer, request.pidfd)
                             send_worker_answer(connection, request.pidfd, answer, deadline_ns=reply_deadline)
