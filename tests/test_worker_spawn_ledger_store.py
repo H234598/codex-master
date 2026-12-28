@@ -2721,10 +2721,11 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
             object.__setattr__(completion, "lease", use)
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
                 registry.retire_completed_worker(reserved_worker, completion)
-            order = TeamleadWorkerOrder("project-worker", use.binding.repository_id, use.assignment_id, 1)
+            order = TeamleadWorkerOrder("project-worker", "codex-master", use.assignment_id, 1)
+            assert order.repo_id != use.binding.repository_id
             assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
-                registry.retain_worker_answer(reserved_worker, replace(use, session_id="unassigned"), answer)
+                registry.retain_worker_answer(reserved_worker, replace(use, session_id="unassigned"), answer, order=order)
             write = registry._state._replace_private_bytes_locked
 
             def lost_answer_acknowledgement(path, raw, **options):
@@ -2733,10 +2734,10 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
 
             with monkeypatch.context() as patch:
                 patch.setattr(registry._state, "_replace_private_bytes_locked", lost_answer_acknowledgement)
-                registry.retain_worker_answer(reserved_worker, use, answer)
-            registry.retain_worker_answer(reserved_worker, use, answer)
+                registry.retain_worker_answer(reserved_worker, use, answer, order=order)
+            registry.retain_worker_answer(reserved_worker, use, answer, order=order)
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
-                registry.retain_worker_answer(reserved_worker, use, replace(answer, text="Different result"))
+                registry.retain_worker_answer(reserved_worker, use, replace(answer, text="Different result"), order=order)
             assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
             foreign = object.__new__(WorkerUseCompletion)
             object.__setattr__(foreign, "_seal", _WORKER_USE_COMPLETION_SEAL)

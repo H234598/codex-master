@@ -726,7 +726,7 @@ class RootFleetV2RegistryStore:
 
     def retain_worker_answer(
         self, worker: FleetDynamicWorkerPrincipalV2, lease: UseLease,
-        answer: WorkerTerminalAnswer,
+        answer: WorkerTerminalAnswer, *, order: TeamleadWorkerOrder,
     ) -> None:
         """Retain the answer from the live turn before the Worker is drained."""
         try:
@@ -734,6 +734,8 @@ class RootFleetV2RegistryStore:
                 type(worker) is not FleetDynamicWorkerPrincipalV2
                 or type(lease) is not UseLease
                 or lease.principal_id != worker.principal_id
+                or type(order) is not TeamleadWorkerOrder
+                or (order.request_id, order.work_package_id) != (lease.session_id, lease.assignment_id)
                 or type(answer) is not WorkerTerminalAnswer
                 or str(UUID(answer.thread_id)) != answer.thread_id
                 or type(answer.turn_id) is not str or not 1 <= len(answer.turn_id) <= 128
@@ -759,7 +761,7 @@ class RootFleetV2RegistryStore:
                     "schema_version": 1,
                     "request_id": request_id,
                     "work_package_id": ticket.work_package_id,
-                    "repository_id": lease.binding.repository_id,
+                    "repository_id": order.repo_id,
                     "teamlead_id": ticket.authorized_teamlead_id,
                     "requester_principal_id": ticket.requester_principal_id,
                     "thread_id": answer.thread_id,

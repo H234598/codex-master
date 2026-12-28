@@ -10295,7 +10295,7 @@ def _serve_installed_regular_v1(
                         def capture_answer(text: str) -> None:
                             answer = WorkerTerminalAnswer(session.thread.thread_id, turn_id, text)
                             try:
-                                registry.retain_worker_answer(worker, use, answer)
+                                registry.retain_worker_answer(worker, use, answer, order=request.order)
                             except RootFleetV2RegistryError as error:
                                 _report_control2_failure(error)
 
