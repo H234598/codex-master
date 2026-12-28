@@ -597,7 +597,6 @@ def qualify_root_gemini_model(
     require_current()
     if existing is not None:
         return existing
-    probe_started_at = datetime.now(UTC)
     quota = root_gemini_quota_service(
         registry,
         selection,
@@ -657,7 +656,7 @@ def qualify_root_gemini_model(
                 raise FleetSecretError("gemini_credential_unverified")
             limits = quota._load_limits()
             reset_at = limits.get(selection.account_id, {}).get("reset_at_utc")
-            if reset_at is not None and datetime.fromisoformat(reset_at.replace("Z", "+00:00")) <= probe_started_at:
+            if reset_at is not None and datetime.fromisoformat(reset_at.replace("Z", "+00:00")) <= observed:
                 del limits[selection.account_id]
                 quota._write_limits(limits)
             publish_gemini_worker_model_proof_locked(
