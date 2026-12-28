@@ -1269,6 +1269,15 @@ def _pid1_now(deadline_ns: int) -> int:
     return now
 
 
+def _worker_account_start_deadline(deadline_ns: int, expires_at: datetime) -> int:
+    now_ns = _pid1_now(deadline_ns)
+    remaining = expires_at - datetime.now(UTC)
+    if remaining <= timedelta():
+        _fail("root_worker_account_lease_expired")
+    remaining_ns = remaining // timedelta(microseconds=1) * 1_000
+    return min(deadline_ns, now_ns + remaining_ns)
+
+
 def _pid1_invocation(value: object, *, allow_empty: bool) -> str | None:
     if type(value) is dbus.ByteArray:
         if len(value) not in (0, 16):
@@ -8754,6 +8763,7 @@ def _start_managed_v1_pool_attempt(
     worker_project: tuple[DirectoryIdentity, NativeWorkerWorkspace] | None = None,
     worker_permissions: WorkerPermissionReceipt | None = None,
     prepared_worker_use: UseLease | None = None,
+    worker_start_deadline_ns: int | None = None,
 ) -> _RootManagedAgentSession | None:
     """Start a bound managed agent and transfer its restricted network lease."""
     if (
@@ -8786,8 +8796,12 @@ def _start_managed_v1_pool_attempt(
         (worker_project is None) != (worker_permissions is None)
         or (worker_project is None) != (prepared_worker_use is None)
         or worker_project is not None and review_assignment is not None
+        or worker_start_deadline_ns is not None and (
+            worker_project is None or worker_start_deadline_ns > deadline_ns
+        )
     ):
         _fail("root_worker_project_start_unverified")
+    start_deadline_ns = deadline_ns if worker_start_deadline_ns is None else worker_start_deadline_ns
     if (
         type(staged) is not _StagedV1CanaryAuth
         or type(prepared) is not PendingStartBinding
@@ -8816,6 +8830,8 @@ def _start_managed_v1_pool_attempt(
         ):
             _fail("pid1_worker_openai_overlay_unverified")
     def require_current_start() -> None:
+        if worker_start_deadline_ns is not None and monotonic_ns() >= start_deadline_ns:
+            _fail("root_worker_start_deadline_expired")
         require_current()
         if type(proof) is _ManagedWorkerStartAuthorization:
             proof.require_current()
@@ -8826,7 +8842,7 @@ def _start_managed_v1_pool_attempt(
         proof.worker.pidfs_device, proof.worker.pidfs_inode,
     ):
         _fail("root_worker_project_start_unverified")
-    source.require_prepared_home(deadline_ns=deadline_ns)
+    source.require_prepared_home(deadline_ns=start_deadline_ns)
 
     @contextmanager
     def authorize_submission() -> Iterator[None]:
@@ -8865,7 +8881,7 @@ def _start_managed_v1_pool_attempt(
         relay_bus = lifetime.enter_context(_RootAgentStartAttempt._lease_native_system_bus())
         manager_owner = str(relay_bus.call_blocking(
             _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner", "s", (_SYSTEMD_NAME,),
-            timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9,
+            timeout=(start_deadline_ns - _pid1_now(start_deadline_ns)) / 1e9,
         ))
         manager = _Pid1BootManager(
             _Pid1StartObserver(relay_bus, manager_owner, service._host, view.runner_units),
@@ -8874,9 +8890,9 @@ def _start_managed_v1_pool_attempt(
         observer = _Pid1StartObserver(
             observe_bus, manager_owner, service._host, view.runner_units, pid1_unit_view=view,
         )
-        observer._check_owner(deadline_ns)
+        observer._check_owner(start_deadline_ns)
         pin = observer.qualify_unit_release_pin(
-            None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=deadline_ns,
+            None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=start_deadline_ns,
         )
         stop_worker = None
         if isolated_relay:
@@ -8884,8 +8900,8 @@ def _start_managed_v1_pool_attempt(
                 view.profile.unit_name, view.profile.fragment.path,
                 tuple(item.path for item in view.profile.drop_ins),
             )
-            manager.unit_state(worker_unit, deadline_ns)
-            lifetime.enter_context(manager.lease_unit(worker_unit, deadline_ns))
+            manager.unit_state(worker_unit, start_deadline_ns)
+            lifetime.enter_context(manager.lease_unit(worker_unit, start_deadline_ns))
 
             def stop_worker(post: Pid1PostStart) -> None:
                 cleanup_deadline = monotonic_ns() + 10_000_000_000
@@ -8923,7 +8939,7 @@ def _start_managed_v1_pool_attempt(
         attempt = _RootAgentStartAttempt(
             source, activity, _RootAgentStartResources(observer, job_bus), pin,
             observer._process, None, observer._process,
-            deadline_ns=deadline_ns, listener=listener,
+            deadline_ns=start_deadline_ns, listener=listener,
             stdio=_RootV1StdioHandoff(
                 runtime_directory, broker_group, prepared.logical_principal_id, relay,
                 native_executable_mode, staged.auth_sha256,
@@ -8948,7 +8964,7 @@ def _start_managed_v1_pool_attempt(
                         )
                         session.worker_use = proof.bind_project_runtime(
                             prepared_worker_use, session, binding=prepared,
-                            executor_listener=executor_listener, deadline_ns=deadline_ns,
+                            executor_listener=executor_listener, deadline_ns=start_deadline_ns,
                         )
                         session.finish_worker_project = partial(
                             proof.finish_project_runtime, prepared_worker_use, session.worker_use, binding=prepared,
@@ -10186,6 +10202,9 @@ def _serve_installed_regular_v1(
                     lease, projection, permissions = projected
                     attempt = proof._start._attempt
                     require_slot(attempt.ticket, projection.home_projection)
+                    start_deadline = _worker_account_start_deadline(
+                        expires, attempt.lease_binding.lease.expires_at_utc,
+                    )
                     auth = attempt.home_receipt.auth
                     worker = selection.principal
                     binding = PendingStartBinding(
@@ -10199,7 +10218,7 @@ def _serve_installed_regular_v1(
                     ):
                         worker_view, workspace = proof.handoff_project(
                             lease, broker_pidfd, permissions, binding=binding, host=service._host,
-                            runner_units=runner, runtime_fd=runtime_fd, deadline_ns=expires,
+                            runner_units=runner, runtime_fd=runtime_fd, deadline_ns=start_deadline,
                         )
                         source = _RootRegistryAgentStartSource(
                             registry, selection, selection.profile, binding, home_fd, parent,
@@ -10211,6 +10230,7 @@ def _serve_installed_regular_v1(
                             runtime_directory=runtime, broker_group=broker_group,
                             native_executable_mode=inputs["executable_mode"], worker_project=workspace,
                             worker_permissions=selection.permissions, prepared_worker_use=lease,
+                            worker_start_deadline_ns=start_deadline,
                         )
                     if session is None:
                         return None
