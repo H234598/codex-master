@@ -768,6 +768,7 @@ def _managed_role_parameters(
         if worker_workspace is not None:
             _readback_error()
         from the_hive.fleet_worker_order_ingress import (
+            WORKER_ANSWER_MCP_TOOL,
             WORKER_ORDER_MCP_NAME,
             WORKER_ORDER_MCP_TOOL,
             WORKER_ORDER_REPLY_RESERVE_SECONDS,
@@ -780,7 +781,10 @@ def _managed_role_parameters(
                 "command": "/usr/libexec/the-hive-agent-launcher",
                 "args": ["worker-order-mcp"],
                 "tool_timeout_sec": timeout,
-                "tools": {WORKER_ORDER_MCP_TOOL: {"approval_mode": "approve"}},
+                "tools": {
+                    WORKER_ORDER_MCP_TOOL: {"approval_mode": "approve"},
+                    WORKER_ANSWER_MCP_TOOL: {"approval_mode": "approve"},
+                },
             },
         }}
     return {}
@@ -1035,6 +1039,8 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
         _readback_error()
     task = (
         "Übernimm dieses zugewiesene WorkPackage. "
+        "Die Bestätigung meldet den Start. Frage das Ergebnis bei Bedarf nach Abschluss "
+        "mit mcp__the_hive_worker_order.read_worker_answer und denselben Feldern ab. "
         "Rufe das direkte Werkzeug mcp__the_hive_worker_order.submit_worker_order mit diesen Feldern auf: "
     )
     task += order.encode().decode("utf-8")
@@ -1044,11 +1050,39 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
     )
 
 
-def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled, agent_pidfd=None):
+@dataclass(slots=True, repr=False)
+class _WorkerAnswerCapture:
+    final: str | None = None
+    unclassified: str | None = None
+    ambiguous: bool = False
+
+    def observe(self, item: object) -> None:
+        if type(item) is not dict or item.get("type") != "agentMessage":
+            return
+        phase, answer = item.get("phase"), item.get("text")
+        if type(answer) is not str or not answer.strip():
+            return
+        if phase == "final_answer":
+            self.ambiguous |= self.final is not None
+            self.final = answer
+        elif phase is None:
+            self.unclassified = answer
+
+    def publish(self, status: str, receiver: Callable[[str], None]) -> None:
+        answer = self.final if self.final is not None else self.unclassified
+        if status == "completed" and not self.ambiguous and answer is not None:
+            receiver(answer)
+
+
+def wait_managed_worker_turn(
+    channel, credentials, thread_id, accepted, *, cancelled, agent_pidfd=None,
+    on_completed_answer: Callable[[str], None] | None = None,
+):
     """Wait for this turn's terminal event while the broker still owns the channel."""
     with _lease_exchange(channel, credentials, None, cancelled, agent_pidfd=agent_pidfd) as exchange:
         exchange._buffer.extend(accepted.buffered)
         pending = iter(accepted.notifications)
+        answer = _WorkerAnswerCapture()
         while True:
             event = next(pending, None)
             if event is None:
@@ -1066,7 +1100,11 @@ def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cance
                     _readback_error()
                 if turn.get("status") not in {"completed", "failed", "interrupted"}:
                     _readback_error()
+                if on_completed_answer is not None:
+                    answer.publish(turn["status"], on_completed_answer)
                 return tuple(pending), bytes(exchange._buffer)
+            if on_completed_answer is not None and method == "item/completed" and params.get("turnId") == accepted.turn_id:
+                answer.observe(params.get("item"))
 
 
 def read_managed_review_result(

@@ -33,7 +33,7 @@ from the_hive.fleet_registry import (
     worker_registry_row_digest,
 )
 from the_hive.fleet_registry_v2_migration import _canonical_bytes
-from the_hive.hive.state import HiveStateStore
+from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive.runtime_account_allocator import _lease_binding_reference_from_document
 from the_hive.worker_resume import CapsuleGeneration, WorkerResumeCapsuleV2
 from the_hive.worker_spawn_ledger import (
@@ -2463,7 +2463,7 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
     from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
     from the_hive.dynamic_worker_start import start_reserved_worker
     from the_hive.fleet_home_broker_selection_v2 import require_worker_project_start
-    from the_hive.worker_spawn_ledger import WorkerPermissionReceipt, WorkerProjectStartConfirmation
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder, WorkerPermissionReceipt, WorkerProjectStartConfirmation
     from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
 
     def prepare(_bound):
@@ -2706,19 +2706,39 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
         assert registry.load() == running
         if direct_assignment:
             from the_hive import fleet_root_system_bus as root
+            from the_hive.dynamic_teamlead_a3_registry import WorkerTerminalAnswer
             from the_hive.worktree_lifecycle import WorkerUseCompletion, _WORKER_USE_COMPLETION_SEAL
 
             info = state_root.stat()
             use = UseLease(
                 "finished-use", WorktreeBinding("repo:1:2", state_root, state_root, info.st_dev, info.st_ino, 1),
-                reserved_worker.principal_id, "worker-session", harness.ticket.work_package_id,
+                reserved_worker.principal_id, "project-worker", harness.ticket.work_package_id,
                 3, 3, _current_process_identity(), None, None, 1,
             )
+            answer = WorkerTerminalAnswer("11111111-2222-4333-8444-555555555555", "turn-1", "Worker result")
             completion = object.__new__(WorkerUseCompletion)
             object.__setattr__(completion, "_seal", _WORKER_USE_COMPLETION_SEAL)
             object.__setattr__(completion, "lease", use)
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
                 registry.retire_completed_worker(reserved_worker, completion)
+            order = TeamleadWorkerOrder("project-worker", "codex-master", use.assignment_id, 1)
+            assert order.repo_id != use.binding.repository_id
+            assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
+            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
+                registry.retain_worker_answer(reserved_worker, replace(use, session_id="unassigned"), answer, order=order)
+            write = registry._state._replace_private_bytes_locked
+
+            def lost_answer_acknowledgement(path, raw, **options):
+                write(path, raw, **options)
+                raise HiveStateError("state_write_failed")
+
+            with monkeypatch.context() as patch:
+                patch.setattr(registry._state, "_replace_private_bytes_locked", lost_answer_acknowledgement)
+                registry.retain_worker_answer(reserved_worker, use, answer, order=order)
+            registry.retain_worker_answer(reserved_worker, use, answer, order=order)
+            with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_answer_unavailable"):
+                registry.retain_worker_answer(reserved_worker, use, replace(answer, text="Different result"), order=order)
+            assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
             foreign = object.__new__(WorkerUseCompletion)
             object.__setattr__(foreign, "_seal", _WORKER_USE_COMPLETION_SEAL)
             object.__setattr__(foreign, "lease", replace(use, assignment_id="other"))
@@ -2735,10 +2755,22 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
             monkeypatch.setattr(WorkerSpawnLedger, "append_phase", lost_acknowledgement)
             root._record_completed_worker(port, receipt, completion)
             assert _store(state_root).read().tickets[0].phase is SpawnPhase.STOPPED
+            assert registry.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) is None
             with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_worker_registry_scope_denied"):
                 registry.retire_completed_worker(reserved_worker, foreign)
             registry.retire_completed_worker(reserved_worker, completion)
             assert registry.load() == remove
+            saved_answer, = state_root.glob("completed-worker-*.json")
+            assert json.loads(saved_answer.read_bytes())["text"] == answer.text
+            reopened = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+            assert reopened.read_completed_worker_answer(order, teamlead_id=harness.teamlead.principal_id) == answer.text
+            assert registry.read_completed_worker_answer(order, teamlead_id="foreign") is None
+            assert registry.read_completed_worker_answer(
+                replace(order, repo_id="foreign"), teamlead_id=harness.teamlead.principal_id,
+            ) is None
+            assert registry.read_completed_worker_answer(
+                replace(order, work_package_id="foreign"), teamlead_id=harness.teamlead.principal_id,
+            ) is None
             registry.retire_completed_worker(reserved_worker, completion)
             assert registry.load() == remove
     elif not configured:

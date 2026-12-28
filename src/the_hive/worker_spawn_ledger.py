@@ -47,6 +47,7 @@ if TYPE_CHECKING:
 _DIGEST_RE: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TEAMLEAD_ASSIGNMENT_PREFIX: Final = "teamlead-assignment:"
 TEAMLEAD_WORKER_ORDER_MAX_BYTES: Final = 4096
+WORKER_ANSWER_MAX_BYTES: Final = 65_536
 
 
 class SpawnDenied(ValueError):
