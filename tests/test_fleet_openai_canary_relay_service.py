@@ -167,7 +167,7 @@ def test_codex_start_rejects_gemini_relay_credential(binding):
     start = object.__new__(_RootAgentStartAttempt)
     start._deadline_ns = binding.deadline_ns
     with pytest.raises(RootSystemBusError, match="root_agent_openai_scope_invalid"):
-        start._require_stdio_openai_relay(
+        start._require_stdio_relay(
             None,
             SimpleNamespace(worker_relay_deadline_ns=None),
             replace(binding, upstream=relay.RelayUpstream.GEMINI),

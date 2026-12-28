@@ -277,7 +277,10 @@ def launch_prepared_gemini(
     allow_writes: bool,
 ) -> None:
     """Run the Gemini stream in the verified launcher interpreter."""
-    from the_hive.fleet_gemini_worker_stream import serve_gemini_worker_stream
+    from the_hive.fleet_gemini_worker_stream import (
+        serve_gemini_worker_stream,
+        signal_gemini_worker_ready,
+    )
 
     selection = expected.gemini_selection
     try:
@@ -324,8 +327,10 @@ def launch_prepared_gemini(
             ) as home:
                 _check_v2_home(home, home, expected.home_directory, pins)
             finish_verification()
+            credentials = (responder.pid, responder.uid, responder.gid)
+            signal_gemini_worker_ready(channel, credentials, deadline_ns=deadline_ns)
             serve_gemini_worker_stream(
-                channel, (responder.pid, responder.uid, responder.gid), selection,
+                channel, credentials, selection,
                 mcs_pair=expected.mcs_pair, tls_context=tls, allow_writes=allow_writes,
             )
     except Exception:

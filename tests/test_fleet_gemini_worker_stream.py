@@ -18,6 +18,43 @@ from the_hive.fleet_native_codex_readback import NativeCodexReadbackError
 from the_hive.fleet_runners import FleetRunnerError
 
 
+@pytest.mark.parametrize("kind", ("valid", "wrong_peer", "wrong_marker"))
+def test_gemini_ready_requires_marker_from_the_verified_process(kind):
+    agent, broker = socket.socketpair()
+    credentials = (os.getpid(), os.getuid(), os.getgid())
+    deadline = monotonic_ns() + 5_000_000_000
+    with agent, broker:
+        broker.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        if kind == "wrong_marker":
+            agent.sendall(b"invalid!!!")
+        else:
+            stream.signal_gemini_worker_ready(agent, credentials, deadline_ns=deadline)
+        expected = (
+            (credentials[0] + 1, *credentials[1:])
+            if kind == "wrong_peer"
+            else credentials
+        )
+        pidfd = os.pidfd_open(os.getpid())
+        try:
+
+            def confirm():
+                stream.confirm_gemini_worker_ready(
+                    broker,
+                    expected,
+                    agent_pidfd=pidfd,
+                    deadline_ns=deadline,
+                    cancelled=Event(),
+                )
+
+            if kind == "valid":
+                confirm()
+            else:
+                with pytest.raises(NativeCodexReadbackError):
+                    confirm()
+        finally:
+            os.close(pidfd)
+
+
 @pytest.mark.parametrize("authorized", [True, False])
 def test_gemini_stream_accepts_only_the_verified_peer(monkeypatch, authorized):
     calls = []

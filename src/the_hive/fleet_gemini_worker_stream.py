@@ -26,6 +26,7 @@ from .fleet_worker_executor_files import lease_worker_executor_files
 
 GEMINI_WORKER_MAX_FRAME_BYTES = 2 * MAX_PROVIDER_RESPONSE_BYTES
 _MAX_PROVIDER_CALL_SECONDS = 120
+_READY = b"THGEMINI\x01"
 _PROVIDER_ERROR_CODES = frozenset(
     {
         "account_limited",
@@ -39,6 +40,37 @@ _PROVIDER_ERROR_CODES = frozenset(
         "secret_invalid",
     }
 )
+
+
+def signal_gemini_worker_ready(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    *,
+    deadline_ns: int,
+) -> None:
+    """Signal readiness after the launcher has installed its network restriction."""
+    _NativeReadbackExchange(channel, credentials, deadline_ns, Event()).send_bytes(
+        _READY
+    )
+
+
+def confirm_gemini_worker_ready(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    *,
+    agent_pidfd: int,
+    deadline_ns: int,
+    cancelled: Event,
+) -> None:
+    """Require the ready marker from the same process that claimed the Worker."""
+    exchange = _NativeReadbackExchange(
+        channel, credentials, deadline_ns, cancelled, agent_pidfd
+    )
+    observed = bytearray()
+    while len(observed) < len(_READY):
+        observed.extend(exchange.receive(len(_READY) - len(observed)))
+    if observed != _READY:
+        raise NativeCodexReadbackError("native_gemini_worker_not_ready")
 
 
 class GeminiWorkerStreamClient:

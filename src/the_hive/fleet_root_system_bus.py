@@ -179,6 +179,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartGeminiSelection,
     BindingExpectation,
     DirectoryIdentity,
     ManagedTeamleadEnrollment,
@@ -196,6 +197,7 @@ from the_hive.fleet_home_broker_protocol import (
     agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
     validate_agent_start_codex_selection,
+    validate_agent_start_gemini_selection,
 )
 from the_hive.fleet_home_broker_runtime import (
     BrokerReleaseSpec,
@@ -248,9 +250,12 @@ from the_hive.fleet_openai_canary_boot import (
     qualify_v1_gateway_boot_units,
 )
 from the_hive.fleet_registry import (
+    AuthKind,
     FleetDynamicWorkerPrincipalV2,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
+    Provider,
+    SecretState,
     _RUNTIME_PRINCIPAL_ID_RE,
     is_dynamic_teamlead_sol_model,
 )
@@ -3655,8 +3660,9 @@ class _PreparedRootWorkerSelection:
     principal: FleetDynamicWorkerPrincipalV2
     registry_generation: int
     permissions: WorkerPermissionReceipt
-    profile: ProfileBinding
+    profile: ProfileBinding | None
     lease_reference: LeaseBindingReferenceV1
+    gemini_selection: AgentStartGeminiSelection | None = None
 
 
 @contextmanager
@@ -3872,7 +3878,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self,
         registry: RootFleetV2RegistryStore,
         selection: DynamicTeamleadRequest | _PreparedRootWorkerSelection,
-        profile: ProfileBinding,
+        profile: ProfileBinding | None,
         binding: PendingStartBinding,
         parent_fd: int,
         parent_identity: DirectoryIdentity,
@@ -3944,7 +3950,9 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             _fail("root_agent_start_selection_invalid")
         return selection
 
-    def require_worker_selection(self, snapshot: FleetSnapshotV2) -> AgentStartCodexSelection:
+    def require_worker_selection(
+        self, snapshot: FleetSnapshotV2,
+    ) -> AgentStartCodexSelection | AgentStartGeminiSelection:
         expected = self._selection
         binding = self._binding
         if type(expected) is not _PreparedRootWorkerSelection:
@@ -3957,7 +3965,6 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             )
         except (OSError, ValueError, RecursionError):
             raise RootSystemBusError("root_worker_project_start_unverified") from None
-        selection = AgentStartCodexSelection(worker.model, worker.reasoning)
         if (
             worker != expected.principal
             or self._profile != expected.profile
@@ -3965,7 +3972,36 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             or snapshot.generation != expected.registry_generation
             or binding.snapshot_generation != snapshot.generation
             or binding.identity.agent_id != worker.principal_id
-            or validate_agent_start_codex_selection(binding.codex_selection, principal_id=worker.principal_id) != selection
+        ):
+            _fail("root_worker_project_start_unverified")
+        gemini = expected.gemini_selection
+        if gemini is not None:
+            from the_hive.fleet_worker_credential_enrollment import _read_gemini_enrollments_locked
+
+            validate_agent_start_gemini_selection(gemini, principal_id=worker.principal_id)
+            account = next((row for row in snapshot.accounts if row.account_id == gemini.account_id), None)
+            _, enrolled = _read_gemini_enrollments_locked(self._registry)
+            if (
+                expected.profile is not None
+                or binding.codex_selection is not None
+                or binding.gemini_selection != gemini
+                or (worker.model, worker.reasoning) != (gemini.model, gemini.reasoning)
+                or account is None
+                or account.enabled is not True
+                or account.provider is not Provider.GEMINI_API
+                or account.auth_kind is not AuthKind.API_KEY
+                or account.secret_state is not SecretState.CONFIGURED
+                or enrolled.get(gemini.account_id) != gemini.credential_binding_id
+            ):
+                _fail("root_worker_project_start_unverified")
+            return gemini
+        selection = AgentStartCodexSelection(worker.model, worker.reasoning)
+        if (
+            type(expected.profile) is not ProfileBinding
+            or getattr(binding, "gemini_selection", None) is not None
+            or validate_agent_start_codex_selection(
+                binding.codex_selection, principal_id=worker.principal_id,
+            ) != selection
         ):
             _fail("root_worker_project_start_unverified")
         return selection
@@ -3975,15 +4011,33 @@ class _RootRegistryAgentStartSource(_NonTransferable):
     ) -> bool:
         if permissions is None:
             if self._teamlead_slot is None:
-                return self._profile.profile_id == "GPT1"
+                return type(self._profile) is ProfileBinding and self._profile.profile_id == "GPT1"
             return self._teamlead_slot.principal_id == principal_id
         selection = self._selection
         return (
             type(selection) is _PreparedRootWorkerSelection
+            and selection.gemini_selection is None
             and selection.permissions == permissions
             and selection.principal.principal_id == principal_id
             and selection.principal.lease_binding_reference == selection.lease_reference
             and selection.profile == self._profile
+        )
+
+    def allows_gemini_worker_relay(
+        self, binding: PendingStartBinding, permissions: WorkerPermissionReceipt,
+    ) -> bool:
+        selection = self._selection
+        return (
+            type(selection) is _PreparedRootWorkerSelection
+            and selection.gemini_selection is not None
+            and binding.gemini_selection == selection.gemini_selection
+            and binding.codex_selection is None
+            and selection.profile is None
+            and self._profile is None
+            and self._teamlead_slot is None
+            and selection.permissions == permissions
+            and selection.principal.principal_id == binding.logical_principal_id
+            and selection.principal.lease_binding_reference == selection.lease_reference
         )
 
     def require_prepared_home(self, *, deadline_ns: int) -> None:
@@ -4037,17 +4091,21 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             self._used = True
         with self._registry._lease_current_snapshot() as snapshot:
             if type(self._selection) is _PreparedRootWorkerSelection:
-                codex_selection = self.require_worker_selection(snapshot)
+                selection = self.require_worker_selection(snapshot)
             else:
                 plan = prepare_dynamic_teamlead(
                     snapshot, self._selection, self._profile, allow_sol_revision=self._allow_sol_revision,
                 )
-                codex_selection = self.require_plan_binding(plan)
+                selection = self.require_plan_binding(plan)
             raw = self._registry._read_bytes()
             if _decode_pool_snapshot(raw) != snapshot:
                 _fail("root_agent_start_selection_changed")
             _pid1_now(deadline_ns)
-            self._binding = replace(self._binding, codex_selection=codex_selection)
+            self._binding = replace(
+                self._binding,
+                codex_selection=selection if type(selection) is AgentStartCodexSelection else None,
+                gemini_selection=selection if type(selection) is AgentStartGeminiSelection else None,
+            )
             self._owner = (os.getpid(), thread)
             self._registry_bytes = raw
             try:
@@ -4144,11 +4202,16 @@ class _RootNativeCanaryProof:
     turn_invocation_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _RootManagedGeminiWorker:
+    selection: AgentStartGeminiSelection
+
+
 @dataclass(slots=True, repr=False, eq=False)
 class _RootManagedAgentSession(_NonTransferable):
     """The authenticated native transport and process pin after start cleanup."""
 
-    thread: NativeCodexManagedThread
+    thread: NativeCodexManagedThread | _RootManagedGeminiWorker
     process: Pid1PostStart
     stream: socket.socket
     pidfd: int
@@ -5363,7 +5426,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     type(session) is not _RootManagedAgentSession
                     or session.worker_permissions != permissions
                     or not _pid1_fd_valid(session.worker_cgroup_fd)
-                    or session.thread.selection != AgentStartCodexSelection(worker.model, worker.reasoning)
+                    or session.thread.selection != (
+                        selection.gemini_selection or AgentStartCodexSelection(worker.model, worker.reasoning)
+                    )
                 ):
                     _fail("root_worker_project_start_unverified")
                 use = session.worker_use
@@ -5449,7 +5514,10 @@ class _RootWorkerUsageProvider(_NonTransferable):
             type(session) is not _RootManagedAgentSession
             or session.confirm_worker_exit is not None
             or session.collect_review is not None
-            or session.thread.review_workspace
+            or (
+                type(session.thread) is not _RootManagedGeminiWorker
+                and session.thread.review_workspace
+            )
             or not _pid1_fd_valid(session.worker_cgroup_fd)
             or not callable(session.observe_worker_family_end)
             or not callable(finish)
@@ -6015,7 +6083,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                 raise RootSystemBusError("root_agent_stdio_binding_invalid")
         relay = stdio.openai_relay
         if relay is not None:
-            self._require_stdio_openai_relay(binding, stdio, relay)
+            self._require_stdio_relay(binding, stdio, relay)
+        elif getattr(binding, "gemini_selection", None) is not None:
+            _fail("root_agent_gemini_scope_invalid")
         listener = lease_v1_stdio_listener(
             stdio.directory,
             stdio.group_id,
@@ -6028,9 +6098,11 @@ class _RootAgentStartAttempt(_NonTransferable):
             return listener
         return self._lease_launcher_stdio(binding, stdio, relay, listener)
 
-    def _require_stdio_openai_relay(
+    def _require_stdio_relay(
         self, binding: PendingStartBinding, stdio: _RootV1StdioHandoff, relay: OpenAICanaryRelayBinding,
     ) -> None:
+        gemini = getattr(binding, "gemini_selection", None) is not None
+        denied = "root_agent_gemini_scope_invalid" if gemini else "root_agent_openai_scope_invalid"
         relay_deadline = self._deadline_ns
         if stdio.worker_relay_deadline_ns is not None:
             relay_deadline = stdio.worker_relay_deadline_ns
@@ -6039,23 +6111,37 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or type(relay_deadline) is not int
                 or relay_deadline < self._deadline_ns
             ):
-                _fail("root_agent_openai_scope_invalid")
+                _fail(denied)
         if (
             type(relay) is not OpenAICanaryRelayBinding
-            or relay.upstream is not RelayUpstream.OPENAI
+            or relay.upstream is not (RelayUpstream.GEMINI if gemini else RelayUpstream.OPENAI)
             or type(self._source) is not _RootRegistryAgentStartSource
-            or not self._source.allows_openai_relay(
-                binding.logical_principal_id, stdio.worker_permissions,
-            )
             or relay.deadline_ns != relay_deadline
             or type(stdio.native_executable_mode) is not int
             or stdio.native_executable_mode not in (0o555, 0o755)
-            or type(stdio.staged_auth_sha256) is not str
-            or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
             or relay.release_manifest_sha256
             != sha256(encode_control_release_v2(binding.release)).hexdigest()
         ):
-            _fail("root_agent_openai_scope_invalid")
+            _fail(denied)
+        if gemini:
+            if (
+                not relay.managed
+                or stdio.worker_project is None
+                or type(stdio.worker_permissions) is not WorkerPermissionReceipt
+                or stdio.staged_auth_sha256 is not None
+                or stdio.review_assignment is not None
+                or relay.worker_principal_id != binding.logical_principal_id
+                or relay.worker_mcs_pair != binding.identity.mcs_pair
+                or relay.teamlead_slot is not None
+                or not self._source.allows_gemini_worker_relay(binding, stdio.worker_permissions)
+            ):
+                _fail(denied)
+        elif (
+            not self._source.allows_openai_relay(binding.logical_principal_id, stdio.worker_permissions)
+            or type(stdio.staged_auth_sha256) is not str
+            or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
+        ):
+            _fail(denied)
         approval = self._activation_binding
         if relay.managed:
             if (
@@ -6065,7 +6151,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or relay.boot_id != _control2_boot_id()
                 or self._managed_check is None
             ):
-                _fail("root_agent_openai_scope_invalid")
+                _fail(denied)
             self._managed_check()
         elif (
             getattr(self, "_managed", False)
@@ -6075,7 +6161,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             or relay.activation_id != approval.activation_id
             or relay.boot_id != approval.boot_id
         ):
-            _fail("root_agent_openai_scope_invalid")
+            _fail(denied)
         encode_openai_canary_relay_binding(relay)
 
     @contextmanager
@@ -6127,7 +6213,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         if (
             binding.snapshot_generation != snapshot.generation
             or binding.logical_principal_id != source._selection.principal.principal_id
-            or binding.codex_selection != selection
+            or (binding.gemini_selection or binding.codex_selection) != selection
         ):
             _fail("root_worker_project_start_unverified")
 
@@ -6210,6 +6296,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 worker_principal_id=stdio.logical_principal_id if stdio.worker_project is not None else None,
                 worker_write_roots=stdio.worker_project[1].write_roots if stdio.worker_project is not None else (),
                 teamlead_slot=teamlead_slot,
+                gemini_selection=binding.gemini_selection,
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -6245,6 +6332,9 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._require_active()
         credentials = post.main_process.pid, post.agent_uid, post.agent_gid
         if stdio.openai_relay is not None:
+            if envelope.gemini_selection is not None:
+                # The launcher's ready marker can arrive immediately after the relay grant.
+                stream.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             allow_prequalified_v1_proxy(
                 stream,
                 credentials,
@@ -6353,18 +6443,35 @@ class _RootAgentStartAttempt(_NonTransferable):
                                         _fail("root_agent_managed_cleanup_unconfirmed")
                                     worker_cgroup_fd = os.dup(group)
                                     handoff.callback(os.close, worker_cgroup_fd)
-                            thread = start_managed_thread(
-                                stream, credentials, envelope.codex_selection, mcs_pair,
-                                agent_id=envelope.principal.agent_id,
-                                resume_thread_id=self._managed_resume_thread_id,
-                                deadline_ns=self._deadline_ns,
-                                cancelled=self._stdio_cancelled,
-                                authorize=partial(self._authorize_native_request, stream, pidfd),
-                                review_workspace=stdio.review_assignment is not None,
-                                worker_workspace=worker_workspace,
-                                defer_worker_executor=worker_workspace is not None,
-                                teamlead_worker_orders=stdio.review_assignment is None and worker_workspace is None,
-                            )
+                            if envelope.gemini_selection is not None:
+                                if (
+                                    worker_workspace is None
+                                    or stdio.openai_relay is None
+                                    or stdio.openai_relay.upstream is not RelayUpstream.GEMINI
+                                    or self._managed_resume_thread_id is not None
+                                    or not _pid1_fd_valid(worker_cgroup_fd)
+                                ):
+                                    _fail("root_agent_gemini_scope_invalid")
+                                from the_hive.fleet_gemini_worker_stream import confirm_gemini_worker_ready
+
+                                confirm_gemini_worker_ready(
+                                    stream, credentials, agent_pidfd=pidfd, deadline_ns=self._deadline_ns,
+                                    cancelled=self._stdio_cancelled,
+                                )
+                                thread = _RootManagedGeminiWorker(envelope.gemini_selection)
+                            else:
+                                thread = start_managed_thread(
+                                    stream, credentials, envelope.codex_selection, mcs_pair,
+                                    agent_id=envelope.principal.agent_id,
+                                    resume_thread_id=self._managed_resume_thread_id,
+                                    deadline_ns=self._deadline_ns,
+                                    cancelled=self._stdio_cancelled,
+                                    authorize=partial(self._authorize_native_request, stream, pidfd),
+                                    review_workspace=stdio.review_assignment is not None,
+                                    worker_workspace=worker_workspace,
+                                    defer_worker_executor=worker_workspace is not None,
+                                    teamlead_worker_orders=stdio.review_assignment is None and worker_workspace is None,
+                                )
                             self._check_started_stdio(stream, pidfd)
                             owned_stream = handoff.enter_context(stream.dup())
                             owned_stream.setblocking(False)
@@ -8781,7 +8888,7 @@ def _start_managed_v1_pool_attempt(
     activity: RootRuntimeActivityOwnership,
     *,
     listener: socket.socket,
-    staged: _StagedV1CanaryAuth,
+    staged: _StagedV1CanaryAuth | None,
     relay_assets: tuple[_ControlReleaseHostAssetPin, ...],
     runtime_directory: DirectoryIdentity,
     broker_group: int,
@@ -8799,6 +8906,10 @@ def _start_managed_v1_pool_attempt(
     ):
         _fail("root_agent_openai_scope_invalid")
     prepared = source._binding
+    if type(prepared) is not PendingStartBinding:
+        _fail("root_agent_openai_scope_invalid")
+    gemini = prepared.gemini_selection is not None
+    mcs_pair = prepared.identity.mcs_pair
     view = source._runner_view
     teamlead_slot = source._teamlead_slot
     isolated_relay = worker_project is not None or teamlead_slot is not None
@@ -8830,26 +8941,36 @@ def _start_managed_v1_pool_attempt(
         _fail("root_worker_project_start_unverified")
     start_deadline_ns = deadline_ns if worker_start_deadline_ns is None else worker_start_deadline_ns
     if (
-        type(staged) is not _StagedV1CanaryAuth
-        or type(prepared) is not PendingStartBinding
-        or prepared.logical_principal_id.startswith("dw-") != (worker_project is not None)
+        prepared.logical_principal_id.startswith("dw-") != (worker_project is not None)
         or type(view) is not _Pid1UnitViewAttestation
         or prepared.release is not service._release
         or view.release is not prepared.release
+        or type(native_executable_mode) is not int
+        or native_executable_mode not in (0o555, 0o755)
+    ):
+        _fail("root_agent_gemini_scope_invalid" if gemini else "root_agent_openai_scope_invalid")
+    if gemini:
+        if (
+            staged is not None
+            or worker_project is None
+            or type(worker_permissions) is not WorkerPermissionReceipt
+            or not source.allows_gemini_worker_relay(prepared, worker_permissions)
+        ):
+            _fail("root_agent_gemini_scope_invalid")
+    elif (
+        type(staged) is not _StagedV1CanaryAuth
         or not source.allows_openai_relay(prepared.logical_principal_id, worker_permissions)
         or (
             staged.profile != ProfileCredentialBinding(source._profile.profile_id, source._profile.credential_binding_id)
             and (teamlead_slot is None or source._teamlead_auth is not staged)
         )
         or staged.home != prepared.home
-        or staged.mcs_pair != prepared.identity.mcs_pair
+        or staged.mcs_pair != mcs_pair
         or not _valid_v1_auth_digests(staged.auth_sha256, staged.account_sha256)
-        or type(native_executable_mode) is not int
-        or native_executable_mode not in (0o555, 0o755)
     ):
         _fail("root_agent_openai_scope_invalid")
     if isolated_relay:
-        unit = agent_unit_name_for_mcs(staged.mcs_pair)
+        unit = agent_unit_name_for_mcs(mcs_pair)
         worker_overlay = _worker_openai_drop_in_path(unit)
         if view.profile.unit_name != unit or tuple(spec.path for spec in view.profile.drop_ins) not in (
             (worker_overlay,),
@@ -8874,7 +8995,7 @@ def _start_managed_v1_pool_attempt(
     @contextmanager
     def authorize_submission() -> Iterator[None]:
         require_current_start()
-        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
+        _verify_root_review_view(runtime_fd, mcs_pair, review_assignment)
         yield
 
     process = _NativePid1ProcessOperations()
@@ -8891,9 +9012,9 @@ def _start_managed_v1_pool_attempt(
         )
         if observed_runtime != runtime_directory:
             _fail("root_review_project_view_unbound")
-        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
+        _verify_root_review_view(runtime_fd, mcs_pair, review_assignment)
         review_input = (
-            _read_root_review_input(runtime_fd, staged.mcs_pair, review_assignment)
+            _read_root_review_input(runtime_fd, mcs_pair, review_assignment)
             if review_assignment is not None else None
         )
         selected_relay_assets = tuple(
@@ -8919,7 +9040,7 @@ def _start_managed_v1_pool_attempt(
         )
         observer._check_owner(start_deadline_ns)
         pin = observer.qualify_unit_release_pin(
-            None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=start_deadline_ns,
+            None, prepared.release, view.profile, mcs_pair, deadline_ns=start_deadline_ns,
         )
         stop_worker = None
         if isolated_relay:
@@ -8952,15 +9073,16 @@ def _start_managed_v1_pool_attempt(
             )
         else:
             relay_units = qualify_worker_openai_boot_units(
-                staged.mcs_pair, selected_relay_assets, **relay_options,
+                mcs_pair, selected_relay_assets, **relay_options,
             )
             relay_context = _lease_openai_relay(
                 proof.request_id, view.boot_id, release_digest, relay_units,
                 runtime_directory, broker_group, deadline_ns=deadline_ns,
                 manager=manager, managed=True,
                 worker_principal_id=prepared.logical_principal_id if worker_project is not None else None,
-                worker_mcs_pair=staged.mcs_pair if worker_project is not None else None,
+                worker_mcs_pair=mcs_pair if worker_project is not None else None,
                 teamlead_slot=teamlead_slot,
+                upstream=RelayUpstream.GEMINI if gemini else RelayUpstream.OPENAI,
             )
         relay = lifetime.enter_context(relay_context)
         attempt = _RootAgentStartAttempt(
@@ -8969,7 +9091,7 @@ def _start_managed_v1_pool_attempt(
             deadline_ns=start_deadline_ns, listener=listener,
             stdio=_RootV1StdioHandoff(
                 runtime_directory, broker_group, prepared.logical_principal_id, relay,
-                native_executable_mode, staged.auth_sha256,
+                native_executable_mode, staged.auth_sha256 if staged is not None else None,
                 review_assignment=review_assignment,
                 worker_project=worker_project,
                 worker_permissions=worker_permissions,
@@ -8988,7 +9110,7 @@ def _start_managed_v1_pool_attempt(
                     if worker_project is not None:
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
                         executor_listener = lifetime.enter_context(
-                            lease_worker_executor_listener(runtime_fd, staged.mcs_pair, broker_group),
+                            lease_worker_executor_listener(runtime_fd, mcs_pair, broker_group),
                         )
                         session.worker_use = proof.bind_project_runtime(
                             prepared_worker_use, session, binding=prepared,
@@ -9002,10 +9124,10 @@ def _start_managed_v1_pool_attempt(
                         session.teamlead_scope = proof.repository_id, proof.principal_id
                     if review_assignment is not None:
                         session.verify_review_view = partial(
-                            _verify_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                            _verify_root_review_view, runtime_fd, mcs_pair, review_assignment,
                         )
                         session.retire_review_view = partial(
-                            _retire_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                            _retire_root_review_view, runtime_fd, mcs_pair, review_assignment,
                         )
                         session.review_input = review_input
                     session.retain_launch_resources(lifetime)
