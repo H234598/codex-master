@@ -2978,9 +2978,12 @@ def test_public_install_rejects_unavailable_or_untrusted_lifecycle_lock(
         "observe_failure",
         "root_receipt_missing",
         "plugin_receipt_missing",
+        "live_pin_after_observation",
+        "foreign_pin_after_observation",
         "candidate_manifest_mismatch",
     ],
 )
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_install_persists_intent_before_installer_effects(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2988,6 +2991,10 @@ def test_public_install_persists_intent_before_installer_effects(
 ) -> None:
     bound, old_states = _bound_failure_fixture(tmp_path)
     absent_legacy_units = crash_point == "absent_legacy_units"
+    pin_after_observation = crash_point in {
+        "live_pin_after_observation",
+        "foreign_pin_after_observation",
+    }
     if absent_legacy_units:
         originals = []
         for path, content, mode in bound.files:
@@ -3034,6 +3041,10 @@ def test_public_install_persists_intent_before_installer_effects(
             else "after_manager_reload_before_activation"
         )
     home = bound.home
+    if pin_after_observation:
+        pins = HookSessionPinStoreV1.create_at(
+            home / ".local/state/the-hive/hook-session-pins-v1"
+        )
     monkeypatch.setattr(
         runtime_lifecycle,
         "_source_tree_binding",
@@ -3162,6 +3173,8 @@ def test_public_install_persists_intent_before_installer_effects(
 
     def ready_fixture_plan(**kwargs: object) -> dict[str, object]:
         refreshed = real_plan(**kwargs)
+        if "plan" not in refreshed:
+            return refreshed
         refreshed["plan"]["compatibility"] = {
             "status": "qualified",
             "sha256": hashlib.sha256(_CUTOVER_TEST_PROFILE).hexdigest(),
@@ -3739,7 +3752,7 @@ def test_public_install_persists_intent_before_installer_effects(
             home / ".local/lib/the-hive-runtime/generations" / ("a" * 40)
         ).rmdir(),
     )
-    if crash_point not in {None, "observe_failure"}:
+    if crash_point not in {None, "observe_failure"} and not pin_after_observation:
         manager_crash_effects = {
             "after_manager_reload_before_activation": "manager:"
             + runtime_lifecycle._NEW_SERVICE,
@@ -3906,6 +3919,22 @@ def test_public_install_persists_intent_before_installer_effects(
     ) == len(runtime_lifecycle._V2_FILE_PATHS) + len(
         observed_journal.payload["post"]["extra_effects"]
     ) + len(runtime_lifecycle._V2_MANAGER_UNITS)
+    if pin_after_observation:
+        sealed = observed_journal.payload["sealed"]
+        pin = pins.bind_session(
+            session_id="started-after-observation",
+            generation=sealed["generation"],
+            runtime_manifest_digest=(
+                sealed["manifest_digest"]
+                if crash_point == "live_pin_after_observation"
+                else "sha256:" + "0" * 64
+            ),
+            hooks={
+                "native_bee_event": "sha256:" + "a" * 64,
+                "native_spawn_admission": "sha256:" + "b" * 64,
+            },
+            now_unix_ns=10,
+        )
     if crash_point == "plugin_receipt_missing":
         monkeypatch.setattr(
             runtime_lifecycle,
@@ -3922,6 +3951,15 @@ def test_public_install_persists_intent_before_installer_effects(
         phase="commit",
         systemctl=systemctl,
     )
+    if pin_after_observation:
+        assert pins.bindings()[pin["session_id"]] == pin
+    if crash_point == "foreign_pin_after_observation":
+        assert committed["status"] == "runtime_lifecycle_plan_changed"
+        assert runtime_lifecycle.plan(home=home, systemctl=systemctl)["reason_codes"] == [
+            "runtime_lifecycle_observation_changed"
+        ]
+        assert runtime_lifecycle._v2_load_journal(home).payload["phase"] == "OBSERVED"
+        return
     if crash_point == "plugin_receipt_missing":
         assert committed["status"] == "runtime_lifecycle_plugin_effect_unverified"
         assert runtime_lifecycle._v2_load_journal(home).payload["phase"] == "OBSERVED"

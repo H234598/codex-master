@@ -4788,9 +4788,12 @@ def _v2_capture_managed_file(path: Path, mode: int) -> dict[str, object]:
 
 
 def _v2_post_matches(
-    current: Mapping[str, object], recorded: Mapping[str, object]
+    current: Mapping[str, object],
+    recorded: Mapping[str, object],
+    *,
+    live_pin_release: tuple[str, str] | None = None,
 ) -> bool:
-    """Compare all post-state except the journal inode, which this write replaces."""
+    """Compare the observation, allowing the journal write and qualified live Pin growth."""
 
     current_copy = dict(current)
     recorded_copy = dict(recorded)
@@ -4801,7 +4804,66 @@ def _v2_post_matches(
     recorded_copy["extra_effects"] = [
         item for item in recorded_copy["extra_effects"] if item["kind"] != "journal"
     ]
-    return current_copy == recorded_copy
+    if current_copy == recorded_copy:
+        return True
+    if live_pin_release is None:
+        return False
+    current_effects = current_copy.pop("extra_effects")
+    recorded_effects = recorded_copy.pop("extra_effects")
+    return (
+        current_copy == recorded_copy
+        and len(current_effects) == len(recorded_effects)
+        and all(
+            actual == expected
+            or _v2_post_pin_growth_matches(actual, expected, live_pin_release)
+            for actual, expected in zip(current_effects, recorded_effects, strict=True)
+        )
+    )
+
+
+def _v2_post_pin_growth_matches(
+    current: Mapping[str, object],
+    recorded: Mapping[str, object],
+    release: tuple[str, str],
+) -> bool:
+    """Admit new pins from this release while retaining the observed store identity."""
+    from .hook_session_pin_store import (
+        HookSessionPinStoreError,
+        HookSessionPinStoreV1,
+        _binding_name,
+    )
+
+    if current["kind"] != "hook_pin_authority" or recorded["kind"] != "hook_pin_authority":
+        return False
+    actual = dict(current["identity"])
+    expected = dict(recorded["identity"])
+    children = set(actual.pop("children"))
+    prior = set(expected.pop("children"))
+    if (
+        actual != expected
+        or actual["type"] != "directory"
+        or current["path"] != recorded["path"]
+        or not current["present"]
+        or not recorded["present"]
+        or not prior < children
+    ):
+        return False
+    directory = Path(current["path"])
+    try:
+        with HookSessionPinStoreV1.open_at(directory).hold_bindings() as guard:
+            bindings = guard.session_bindings()
+            observed = directory.lstat()
+            return (
+                (observed.st_dev, observed.st_ino) == (actual["dev"], actual["ino"])
+                and {child.name for child in directory.iterdir()} == children
+                and children - prior <= {
+                    _binding_name(session_id)
+                    for session_id, binding in bindings.items()
+                    if (binding["generation"], binding["runtime_manifest_digest"]) == release
+                }
+            )
+    except (HookSessionPinStoreError, OSError):
+        return False
 
 
 def _v2_digest(value: object) -> str:
@@ -5029,7 +5091,11 @@ def _v2_phase_plan(
             observed = _v2_capture_post(
                 home, payload["source"]["commit"], payload["stage_name"], bound
             )
-            if not _v2_post_matches(observed, payload["post"]):
+            if not _v2_post_matches(
+                observed,
+                payload["post"],
+                live_pin_release=(str(sealed["generation"]), str(sealed["manifest_digest"])),
+            ):
                 raise _error("runtime_lifecycle_observation_changed")
     except RuntimeLifecycleError as exc:
         return {
@@ -6035,11 +6101,15 @@ def _v2_commit_phase(
         observed = _v2_capture_post(
             home, payload["source"]["commit"], payload["stage_name"], bound
         )
-        if not _v2_post_matches(observed, payload["post"]):
-            raise _error("runtime_lifecycle_observation_changed")
         sealed = payload["sealed"]
         if not isinstance(sealed, Mapping):
             raise _error("runtime_lifecycle_journal_invalid")
+        if not _v2_post_matches(
+            observed,
+            payload["post"],
+            live_pin_release=(str(sealed["generation"]), str(sealed["manifest_digest"])),
+        ):
+            raise _error("runtime_lifecycle_observation_changed")
         plugin_receipt_digest = _verify_plugin_release_effect_receipt(
             home=home,
             generation=str(sealed["generation"]),
