@@ -38,6 +38,7 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_openai_canary_proxy import CanaryProxyError
 from the_hive.fleet_openai_canary_relay_service import (
     OpenAICanaryRelayBinding,
+    RelayUpstream,
     _BOOT_ID_PATH,
     encode_openai_canary_relay_binding,
 )
@@ -723,9 +724,15 @@ def _lease_openai_relay(
     worker_principal_id: str | None = None,
     worker_mcs_pair: str | None = None,
     teamlead_slot: ManagedTeamleadSlot | None = None,
+    upstream: RelayUpstream = RelayUpstream.OPENAI,
 ) -> Iterator[OpenAICanaryRelayBinding]:
     """Lease the authenticated socket and credential for one Root launch."""
     if (worker_principal_id is None) != (worker_mcs_pair is None):
+        raise CanaryProxyError("relay_boot_attempt_unverified")
+    if type(upstream) is not RelayUpstream or (
+        upstream is RelayUpstream.GEMINI
+        and (not managed or worker_mcs_pair is None or teamlead_slot is not None)
+    ):
         raise CanaryProxyError("relay_boot_attempt_unverified")
     if teamlead_slot is not None and (
         type(teamlead_slot) is not ManagedTeamleadSlot or not managed or worker_mcs_pair is not None
@@ -753,6 +760,7 @@ def _lease_openai_relay(
             worker_principal_id=worker_principal_id,
             worker_mcs_pair=worker_mcs_pair,
             teamlead_slot=teamlead_slot,
+            upstream=upstream,
         )
         with _lease_invocation(
             relay_unit,

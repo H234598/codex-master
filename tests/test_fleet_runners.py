@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -1246,6 +1247,39 @@ class FakeProviderResponse:
 
     def close(self) -> None:
         self.closed = True
+
+
+def test_gemini_worker_qualification_sends_one_bounded_request_without_proxy_or_redirects(monkeypatch):
+    class Opener:
+        @contextmanager
+        def open(self, request, *, timeout):
+            requests.append(request)
+            assert timeout == fleet_runners.PROVIDER_HTTP_TIMEOUT_SECONDS
+            yield response
+
+    def build(proxy, redirect):
+        assert proxy.proxies == {}
+        assert isinstance(redirect, fleet_runners._RejectRedirectHandler)
+        return Opener()
+
+    model = GEMINI_DEFAULT_LIGHT_MODEL
+    expected_url = f"{GEMINI_MODELS_URL}/{model}:generateContent"
+    payload = {"candidates": [{"finishReason": "STOP"}]}
+    response = FakeProviderResponse(expected_url, json.dumps(payload).encode())
+    requests = []
+    monkeypatch.setattr(fleet_runners, "build_opener", build)
+    assert fleet_runners.generate_gemini_worker_qualification(
+        "fixture-key", model=model, reasoning="low", timeout_seconds=18,
+    ) == payload
+    (request,) = requests
+    assert request.full_url == expected_url and request.get_method() == "POST"
+    assert request.get_header("X-goog-api-key") == "fixture-key"
+    body = json.loads(request.data)
+    assert body["contents"][0]["parts"] == [{"text": "Say OK."}]
+    assert body["generationConfig"] == {
+        "maxOutputTokens": 32, "thinkingConfig": {"thinkingLevel": "low"},
+    }
+    assert response.read_sizes == [MAX_GEMINI_PROBE_RESPONSE_BYTES + 1]
 
 
 def _gemini_models_response(

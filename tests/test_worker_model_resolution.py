@@ -14,7 +14,7 @@ from the_hive.usage_snapshot import (
     PoolAuthorityV2, UsageEvidenceV2,
 )
 from the_hive.worker_model_resolution import (
-    WorkerPoolUnavailable, load_worker_selection_policy, resolve_worker_assignment,
+    QualifiedGeminiWorkerRoute, WorkerPoolUnavailable, load_worker_selection_policy, resolve_worker_assignment,
 )
 
 
@@ -69,6 +69,85 @@ def test_worker_resolution_uses_the_central_policy_and_qualified_pool_tuples(mod
     assert "gpt-6-astra" not in result.offer.models
     assert result.policy_digest == selection_policy.digest()
     validate_resolution_decision_offer(result.decision, result.offer)
-    stale = replace(usage, model_invocability=replace(usage.model_invocability, status="stale"))
-    with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
+    stale = replace(
+        usage, model_invocability=replace(usage.model_invocability, status="stale")
+    )
+    with pytest.raises(
+        WorkerPoolUnavailable, match="worker_pool_selection_unavailable"
+    ):
         resolve_worker_assignment(*args[:-2], stale, profiles, **kwargs)
+
+
+@pytest.mark.parametrize("root_enrolled", (False, True))
+def test_qualified_gemini_route_is_independent_of_the_openai_publisher(root_enrolled):
+    root = Path(__file__).resolve().parents[1]
+    policy = WorkerSelectionPolicy(
+        (root / "codex-agent-classes.json").read_text(),
+        (root / "codex-model-policy.json").read_text(),
+    )
+    model_id = "gemini-3.1-flash-lite"
+    classes, model_catalog = load_worker_selection_policy(policy)
+    binding = "hmac-sha256:" + "a" * 64
+    account = FleetAccountV2(
+        "gemini-project",
+        "Gemini test",
+        Provider.GEMINI_API,
+        AuthKind.API_KEY,
+        SecretState.CONFIGURED,
+        LimitState.UNKNOWN if root_enrolled else LimitState.READY,
+        True,
+        None,
+        None,
+        None,
+        credential_binding_id=None if root_enrolled else binding,
+    )
+    snapshot = FleetSnapshotV2(2, 7, (account,), (), ())
+    usage = UsageEvidenceV2((), "unavailable", None, None)
+    package = replace(_workpackage(), resource_profile={"complexity": "simple"})
+    now = datetime.now(UTC)
+    route = QualifiedGeminiWorkerRoute(
+        account.account_id,
+        binding,
+        model_id,
+        "low",
+        snapshot.generation,
+        now - timedelta(minutes=1),
+        now + timedelta(minutes=1),
+    )
+    args = (package, policy, classes, model_catalog, snapshot, usage, ())
+    route_owner = {"gemini_enrollments": {route.account_id: binding}} if root_enrolled else {}
+    result = resolve_worker_assignment(
+        *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(route,), **route_owner,
+    )
+    assert (
+        result.decision.model,
+        result.decision.reasoning,
+        result.decision.lifecycle,
+    ) == (
+        model_id,
+        "low",
+        "ephemeral",
+    )
+    validate_resolution_decision_offer(result.decision, result.offer)
+    other_worker = resolve_worker_assignment(
+        *args, principal_id="dw-" + "8" * 32, now=now, gemini_routes=(route,), **route_owner,
+    )
+    assert other_worker.capability_binding_digest != result.capability_binding_digest
+    with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
+        resolve_worker_assignment(
+            replace(package, resource_profile={"complexity": "complex"}), *args[1:],
+            principal_id="dw-" + "7" * 32, now=now, gemini_routes=(route,), **route_owner,
+        )
+
+    for rejected in (
+        replace(route, credential_binding_id="hmac-sha256:" + "b" * 64),
+        replace(route, registry_generation=6),
+        replace(route, expires_at=now),
+        replace(route, reasoning="ultra"),
+    ):
+        with pytest.raises(
+            WorkerPoolUnavailable, match="worker_pool_generation_unavailable"
+        ):
+            resolve_worker_assignment(
+                *args, principal_id="dw-" + "7" * 32, now=now, gemini_routes=(rejected,), **route_owner,
+            )

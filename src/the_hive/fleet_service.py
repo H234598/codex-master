@@ -13,11 +13,15 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace as dataclass_replace
 from datetime import datetime, timedelta, timezone
+from functools import partial
 from pathlib import Path, PurePosixPath
+from ssl import SSLContext
 from types import MappingProxyType
-from typing import ContextManager, Mapping, TypeVar, cast
+from typing import TYPE_CHECKING, ContextManager, Mapping, TypeVar, cast
 
 from .fleet_registry import (
+    GEMINI_CREDENTIAL_BINDING_DOMAIN,
+    MAX_FLEET_SECRET_BYTES as MAX_SECRET_BYTES,
     FleetAccount,
     FleetAccountV2,
     FleetSeries,
@@ -46,6 +50,7 @@ from .fleet_runners import (
     ProbeProcessPhase,
     ProviderErrorQuotaObservation,
     ProbeResult,
+    generate_gemini_worker_content,
     normalize_gemini_probe_diagnostic_code,
     normalize_gemini_probe_output_shape,
     normalize_gemini_probe_stdout_event_class,
@@ -53,6 +58,8 @@ from .fleet_runners import (
     normalize_gemini_probe_process_phase,
     validate_gemini_probe_model,
 )
+from .fleet_gemini_worker import open_gemini_worker_relay, run_gemini_worker_turn
+from .fleet_worker_executor_files import WorkerExecutorFiles
 from .selection import (
     FairnessLedger,
     ModelRole,
@@ -79,17 +86,18 @@ from .ollama_registry import (
 )
 from .ollama_runtime import OllamaReadinessStatus
 
+if TYPE_CHECKING:
+    from .fleet_gemini_worker_stream import GeminiWorkerStreamClient
+    from .fleet_home_broker_protocol import AgentStartGeminiSelection
 
 MAX_REGISTRY_BYTES = 1024 * 1024
 MAX_LIMIT_BYTES = 256 * 1024
 MAX_RATE_LIMIT_BYTES = 256 * 1024
 MAX_USAGE_BYTES = 1024 * 1024
 MAX_EVENT_BYTES = 512 * 1024
-MAX_SECRET_BYTES = 16 * 1024
 _REMOTE_OLLAMA_DOCUMENT = PurePosixPath("remote-ollama-operations.json")
 _REMOTE_OLLAMA_STATE_BYTES = 512 * 1024
 _CREDENTIAL_BINDING_SALT_BYTES = 32
-_CREDENTIAL_BINDING_DOMAIN = b"codex-master:gemini-credential-binding:v1\0"
 GEMINI_MIN_REQUEST_INTERVAL_SECONDS = 60
 GEMINI_TIER1_LOCAL_REQUEST_INTERVAL_SECONDS = 4
 GEMINI_TIER1_SPEND_RATE_LIMIT_USD_PER_10_MINUTES = 10.0
@@ -373,6 +381,7 @@ class GeminiRequestReservation:
     model: str | None
     reservation_id: str
     expires_at_utc: str
+    pool_credential_binding_id: str | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -669,6 +678,9 @@ class FleetService:
         shared_state_gid: int | None = None,
         ollama_resource_snapshot: Callable[[str], OllamaResourceSnapshotV1 | None]
         | None = None,
+        gemini_pool_credential_reader: Callable[[GeminiRequestReservation], str] | None = None,
+        gemini_pool_selection: AgentStartGeminiSelection | None = None,
+        gemini_pool_qualification: bool = False,
     ) -> None:
         self._paths = paths
         self._io = private_io
@@ -676,6 +688,13 @@ class FleetService:
         if not isinstance(read_only, bool):
             raise ValueError("invalid_fleet_read_only")
         self._read_only = read_only
+        self._gemini_pool_credential_reader = gemini_pool_credential_reader
+        self._gemini_pool_selection = gemini_pool_selection
+        if type(gemini_pool_qualification) is not bool or (
+            gemini_pool_qualification and (gemini_pool_selection is None or gemini_pool_credential_reader is None)
+        ):
+            raise ValueError("invalid_gemini_pool_qualification")
+        self._gemini_pool_qualification = gemini_pool_qualification
         if (
             isinstance(probe_max_age_seconds, bool)
             or not isinstance(probe_max_age_seconds, int)
@@ -2479,7 +2498,8 @@ class FleetService:
         gate_code: str | None = None,
         next_reset_at_utc: str | None = None,
         quota_observation: ProviderErrorQuotaObservation | None = None,
-    ) -> dict[str, object]:
+        include_status: bool = True,
+    ) -> dict[str, object] | None:
         if not isinstance(account_id, str) or not _ACCOUNT_ID_RE.fullmatch(account_id):
             raise ValueError("invalid_account")
         if not isinstance(model, str) or not 1 <= len(model) <= 200:
@@ -2579,7 +2599,7 @@ class FleetService:
             events.append(event)
             entries[account_id] = events[-2000:]
             self._write_usage(entries)
-        return self.gemini_usage_status(account_id)
+        return self.gemini_usage_status(account_id) if include_status else None
 
     def gemini_usage_status(
         self, account_id: str, *, model: str | None = None
@@ -2638,11 +2658,11 @@ class FleetService:
         if isinstance(model, str) and model:
             model_names.add(model)
         model_names = sorted(model_names)
-        for model in model_names:
+        for observed_model in model_names:
             model_minute = [
-                event for event in recent_minute if event.get("model") == model
+                event for event in recent_minute if event.get("model") == observed_model
             ]
-            model_day = [event for event in recent_day if event.get("model") == model]
+            model_day = [event for event in recent_day if event.get("model") == observed_model]
             model_observed = {
                 "rpm": len(model_minute),
                 "tpm": sum(int(event.get("input_tokens", 0)) for event in model_minute),
@@ -2651,7 +2671,7 @@ class FleetService:
                     int(event.get("tool_call_count", 0)) for event in model_day
                 ),
             }
-            model_profile = self.gemini_quota_profile(account_id, model=model)
+            model_profile = self.gemini_quota_profile(account_id, model=observed_model)
             model_limits = {
                 "rpm": model_profile.get("rpm_limit"),
                 "tpm": model_profile.get("tpm_limit"),
@@ -2709,8 +2729,8 @@ class FleetService:
                             "at_utc": candidate_event.get("at_utc"),
                         }
                     break
-            model_evaluations[model] = {
-                "model": model,
+            model_evaluations[observed_model] = {
+                "model": observed_model,
                 "observed": model_observed,
                 "limits": model_limits,
                 "resets_at_utc": resets_at_utc,
@@ -3079,16 +3099,56 @@ class FleetService:
                 deadlines.append(parsed.astimezone(timezone.utc))
         return FleetService._rate_text(max(deadlines)) if deadlines else None
 
+    @staticmethod
+    def _gemini_rate_deadlines(
+        entry: Mapping[str, object], model: str | None,
+    ) -> tuple[str, ...]:
+        models = entry.get("models")
+        model_entry = models.get(model) if model is not None and isinstance(models, dict) else None
+        deadlines: list[str] = []
+        for scope in (entry, model_entry):
+            if not isinstance(scope, Mapping):
+                continue
+            active = scope.get("in_flight")
+            deadlines.extend(
+                value for value in (
+                    scope.get("next_allowed_at_utc"),
+                    scope.get("cooldown_until_utc"),
+                    active.get("expires_at_utc") if isinstance(active, dict) else None,
+                )
+                if isinstance(value, str)
+            )
+        return tuple(deadlines)
+
     def reserve_gemini_request(
-        self, account_id: str, *, model: str | None = None
+        self,
+        account_id: str,
+        *,
+        model: str | None = None,
+        pool_credential_binding_id: str | None = None,
     ) -> GeminiRequestReservation:
         if self._read_only:
             raise FleetRateLimitError("rate_limiter_read_only", 60)
         if not isinstance(account_id, str) or not _ACCOUNT_ID_RE.fullmatch(account_id):
             raise FleetRateLimitError("rate_limiter_invalid_account", 60)
         model_key = self._normalize_gemini_model(model)
+        selected = self._gemini_pool_selection
+        if selected is not None and (
+            account_id, model_key, pool_credential_binding_id,
+        ) != (selected.account_id, selected.model, selected.credential_binding_id):
+            raise FleetRateLimitError("gemini_credential_unverified", 0)
         with self._io.lock():
             now = self._rate_now()
+            if pool_credential_binding_id is not None:
+                gate = self.gemini_pool_quota_gate(
+                    account_id,
+                    model=model_key,
+                    credential_binding_id=pool_credential_binding_id,
+                )
+                if gate.action != "allow":
+                    raise FleetRateLimitError(
+                        gate.diagnostic_code, self._retry_after(now, gate.defer_until)
+                    )
             entries = self._load_rate_limits()
             quota = self.gemini_quota_profile(account_id, model=model_key)
             entry = entries.get(account_id)
@@ -3102,53 +3162,9 @@ class FleetService:
                     "models": {},
                 }
                 entries[account_id] = entry
-            if entry is not None:
-                retries: list[str | None] = [
-                    entry.get("next_allowed_at_utc")
-                    if isinstance(entry.get("next_allowed_at_utc"), str)
-                    else None,
-                    entry.get("cooldown_until_utc")
-                    if isinstance(entry.get("cooldown_until_utc"), str)
-                    else None,
-                ]
-                in_flight = entry.get("in_flight")
-                if isinstance(in_flight, dict):
-                    retries.append(
-                        in_flight.get("expires_at_utc")
-                        if isinstance(in_flight.get("expires_at_utc"), str)
-                        else None
-                    )
-                if model_key is not None:
-                    models = entry.get("models")
-                    if isinstance(models, dict):
-                        model_entry = models.get(model_key)
-                        if isinstance(model_entry, dict):
-                            retries.append(
-                                model_entry.get("next_allowed_at_utc")
-                                if isinstance(
-                                    model_entry.get("next_allowed_at_utc"), str
-                                )
-                                else None,
-                            )
-                            retries.append(
-                                model_entry.get("cooldown_until_utc")
-                                if isinstance(
-                                    model_entry.get("cooldown_until_utc"), str
-                                )
-                                else None,
-                            )
-                            model_in_flight = model_entry.get("in_flight")
-                            if isinstance(model_in_flight, dict):
-                                retries.append(
-                                    model_in_flight.get("expires_at_utc")
-                                    if isinstance(
-                                        model_in_flight.get("expires_at_utc"), str
-                                    )
-                                    else None
-                                )
-                retry_after = self._retry_after(now, *retries)
-                if retry_after:
-                    raise FleetRateLimitError("gemini_local_rate_limit", retry_after)
+            retry_after = self._retry_after(now, *self._gemini_rate_deadlines(entry, model_key))
+            if retry_after:
+                raise FleetRateLimitError("gemini_local_rate_limit", retry_after)
             reservation_id = uuid.uuid4().hex
             expires = now + timedelta(seconds=GEMINI_REQUEST_LEASE_SECONDS)
             previous_cooldown = entry.get("cooldown_until_utc")
@@ -3184,7 +3200,11 @@ class FleetService:
                 models[model_key] = model_entry
             self._write_rate_limits(entries)
         return GeminiRequestReservation(
-            account_id, model_key, reservation_id, self._rate_text(expires)
+            account_id,
+            model_key,
+            reservation_id,
+            self._rate_text(expires),
+            pool_credential_binding_id,
         )
 
     def gemini_rate_status(
@@ -3202,43 +3222,7 @@ class FleetService:
                 "retry_after_seconds": 0,
                 **self.gemini_quota_profile(account_id, model=model_key),
             }
-        rates: list[str | None] = [
-            entry.get("next_allowed_at_utc")
-            if isinstance(entry.get("next_allowed_at_utc"), str)
-            else None,
-            entry.get("cooldown_until_utc")
-            if isinstance(entry.get("cooldown_until_utc"), str)
-            else None,
-        ]
-        in_flight = entry.get("in_flight")
-        if isinstance(in_flight, dict):
-            rates.append(
-                in_flight.get("expires_at_utc")
-                if isinstance(in_flight.get("expires_at_utc"), str)
-                else None
-            )
-        if model_key is not None:
-            models = entry.get("models")
-            if isinstance(models, dict):
-                model_entry = models.get(model_key)
-                if isinstance(model_entry, dict):
-                    rates.extend(
-                        [
-                            model_entry.get("next_allowed_at_utc")
-                            if isinstance(model_entry.get("next_allowed_at_utc"), str)
-                            else None,
-                            model_entry.get("cooldown_until_utc")
-                            if isinstance(model_entry.get("cooldown_until_utc"), str)
-                            else None,
-                        ]
-                    )
-                    model_in_flight = model_entry.get("in_flight")
-                    if isinstance(model_in_flight, dict):
-                        rates.append(
-                            model_in_flight.get("expires_at_utc")
-                            if isinstance(model_in_flight.get("expires_at_utc"), str)
-                            else None
-                        )
+        rates = self._gemini_rate_deadlines(entry, model_key)
         retry_after = self._retry_after(now, *rates)
         defer_until = self._latest_deadline(now, *rates)
         return {
@@ -3301,6 +3285,36 @@ class FleetService:
             )
             reset_at = account.reset_at_utc if account is not None else None
             return map_gemini_gate_code(account_gate.reason), reset_at
+        return self._gemini_quota_gate_code(account_id, model)
+
+    def _gemini_observed_quota_limit(
+        self, observation: object,
+    ) -> tuple[str, str | None] | None:
+        if not isinstance(observation, Mapping):
+            return None
+        scope = observation.get("scope")
+        if scope not in {"model", "account", "unknown"}:
+            return None
+        retry = observation.get("retry_after_seconds")
+        observed_at = (
+            self._parse_time(observation.get("at_utc"))
+            if type(retry) is int and 0 < retry <= _GEMINI_MAX_USAGE_QUOTA_RETRY_SECONDS
+            else None
+        )
+        deferred_until = None
+        if observed_at is not None:
+            deferred_at = datetime.fromisoformat(observed_at.replace("Z", "+00:00")) + timedelta(seconds=retry)
+            if self._rate_now() < deferred_at:
+                deferred_until = self._rate_text(deferred_at)
+        if scope != "model" or observed_at is None:
+            return "gemini_account_limited", deferred_until
+        if deferred_until is not None:
+            return "gemini_model_limited", deferred_until
+        return None
+
+    def _gemini_quota_gate_code(
+        self, account_id: str, model: str
+    ) -> tuple[str, str | None]:
         usage = self.gemini_usage_status(account_id, model=model)
         evaluation = usage.get("quota_evaluation")
         if not isinstance(evaluation, Mapping):
@@ -3308,43 +3322,9 @@ class FleetService:
         observed = evaluation.get("observed")
         limits = evaluation.get("limits")
         resets = evaluation.get("resets_at_utc")
-        quota_observation = evaluation.get("quota_observation")
-        if isinstance(quota_observation, Mapping):
-            scope = quota_observation.get("scope")
-            retry_after_seconds = quota_observation.get("retry_after_seconds")
-            observed_at = quota_observation.get("at_utc")
-            if scope in {"model", "account", "unknown"}:
-                deferred_until = None
-                valid_retry_observation = False
-                if (
-                    isinstance(retry_after_seconds, int)
-                    and not isinstance(retry_after_seconds, bool)
-                    and 0 < retry_after_seconds <= _GEMINI_MAX_USAGE_QUOTA_RETRY_SECONDS
-                ):
-                    observed_at_utc = self._parse_time(observed_at)
-                    if observed_at_utc is not None:
-                        try:
-                            defer_at = datetime.fromisoformat(
-                                observed_at_utc.replace("Z", "+00:00")
-                            )
-                        except ValueError:
-                            defer_at = None
-                        else:
-                            if defer_at.tzinfo is not None:
-                                deferred_at = defer_at.astimezone(
-                                    timezone.utc
-                                ) + timedelta(seconds=retry_after_seconds)
-                                now = self._rate_now()
-                                if now < deferred_at:
-                                    deferred_until = self._rate_text(deferred_at)
-                                valid_retry_observation = True
-                if scope == "model":
-                    if deferred_until is not None:
-                        return "gemini_model_limited", deferred_until
-                    if not valid_retry_observation:
-                        return "gemini_account_limited", None
-                else:
-                    return "gemini_account_limited", deferred_until
+        provider_limit = self._gemini_observed_quota_limit(evaluation.get("quota_observation"))
+        if provider_limit is not None:
+            return provider_limit
         rate = self.gemini_rate_status(account_id, model=model)
         if rate["allowed"] is not True:
             return "gemini_local_rate_limited", rate.get("defer_until") if isinstance(
@@ -3372,6 +3352,63 @@ class FleetService:
             else:
                 return "gemini_limits_unknown", None
         return "gemini_ready", None
+
+    def gemini_pool_quota_gate(
+        self, account_id: str, *, model: str | None, credential_binding_id: str
+    ) -> GeminiGateDecision:
+        """Check quota for a resolved V2 route without rotating accounts or models."""
+
+        model_id = self._normalize_gemini_model(model)
+        if model_id is None:
+            return self._gate_decision(
+                "reject", "gemini_model_unavailable", account_id=None, model=None
+            )
+        snapshot = self.load()
+        account = (
+            next(
+                (row for row in snapshot.accounts if row.account_id == account_id), None
+            )
+            if isinstance(snapshot, FleetSnapshotV2)
+            else None
+        )
+        if account is None or account.provider is not Provider.GEMINI_API:
+            return self._gate_decision(
+                "reject", "gemini_account_unavailable", account_id=None, model=model_id
+            )
+        if (
+            not account.credential_binding_id
+            or account.credential_binding_id != credential_binding_id
+        ):
+            return self._gate_decision(
+                "reject",
+                "gemini_credential_unverified",
+                account_id=account.account_id,
+                model=model_id,
+            )
+        account_gate = self._account_decision(
+            snapshot, account_id=account.account_id, provider=Provider.GEMINI_API
+        )
+        qualification_allowed = self._gemini_pool_qualification and (
+            account_gate.reason == "probe_stale"
+            or account_gate.reason == "limit_unknown" and account.limit_state is LimitState.UNKNOWN
+        )
+        if not account_gate.allowed and not qualification_allowed:
+            code = account_gate.reason
+            defer_until = account.reset_at_utc if code == "limit_active" else None
+        else:
+            code, defer_until = self._gemini_quota_gate_code(
+                account.account_id, model_id
+            )
+        action = "allow" if code == "gemini_ready" else "reject"
+        if action == "reject" and defer_until is not None:
+            action = "defer_until"
+        return self._gate_decision(
+            action,
+            code,
+            account_id=account.account_id,
+            model=model_id,
+            defer_until=defer_until,
+        )
 
     def gemini_headless_gate(self, agent_id: str) -> GeminiGateDecision:
         """Decide one Gemini headless start before secret or process access."""
@@ -3708,7 +3745,7 @@ class FleetService:
             raise FleetSecretError("credential_binding_unavailable")
         digest = hmac.new(
             self._credential_binding_salt_locked(allow_create=allow_create_salt),
-            _CREDENTIAL_BINDING_DOMAIN + secret_bytes,
+            GEMINI_CREDENTIAL_BINDING_DOMAIN + secret_bytes,
             hashlib.sha256,
         ).hexdigest()
         return f"hmac-sha256:{digest}"
@@ -3874,24 +3911,188 @@ class FleetService:
             )
             if account is None:
                 raise FleetSecretError("invalid_account")
-            if account.secret_state is SecretState.MISSING:
-                raise FleetSecretError("secret_missing")
-            if account.secret_state is not SecretState.CONFIGURED:
-                raise FleetSecretError("secret_unavailable")
-            raw = self._io.read_bytes(
-                self._paths.secrets / f"{account.account_id}.secret",
-                MAX_SECRET_BYTES,
-                "secret_read_failed",
+            return self._decode_configured_secret(
+                self._read_configured_secret_locked(account)
             )
-            if raw is None:
-                raise FleetSecretError("secret_missing")
+
+    def read_gemini_pool_secret(self, reservation: GeminiRequestReservation) -> str:
+        """Project the current credential for a live, exactly bound pool reservation."""
+
+        binding = reservation.pool_credential_binding_id
+        if not binding or reservation.model is None:
+            raise FleetSecretError("gemini_credential_unverified")
+        with self._io.lock():
+            current = self._load_registry()
+            account = next(
+                (
+                    row
+                    for row in current.accounts
+                    if row.account_id == reservation.account_id
+                ),
+                None,
+            )
+            if (
+                not isinstance(account, FleetAccountV2)
+                or not account.enabled
+                or account.provider is not Provider.GEMINI_API
+                or account.credential_binding_id != binding
+            ):
+                raise FleetSecretError("gemini_credential_unverified")
+            inflight = {
+                "reservation_id": reservation.reservation_id,
+                "expires_at_utc": reservation.expires_at_utc,
+            }
+            entry = self._load_rate_limits().get(account.account_id, {})
+            models = entry.get("models")
+            model = models.get(reservation.model) if isinstance(models, dict) else None
+            if (
+                entry.get("in_flight") != inflight
+                or not isinstance(model, dict)
+                or model.get("in_flight") != inflight
+                or not self._retry_after(self._rate_now(), reservation.expires_at_utc)
+            ):
+                raise FleetSecretError("gemini_reservation_unavailable")
+            if self._gemini_pool_credential_reader is not None:
+                return self._gemini_pool_credential_reader(reservation)
+            raw = self._read_configured_secret_locked(account)
+            observed_binding = self._credential_binding_id_locked(
+                raw, allow_create_salt=False
+            )
+            if not hmac.compare_digest(binding, observed_binding):
+                raise FleetSecretError("gemini_credential_unverified")
+            return self._decode_configured_secret(raw)
+
+    def run_gemini_pool_turn(
+        self,
+        prompt: str,
+        *,
+        account_id: str,
+        model: str,
+        credential_binding_id: str,
+        files: WorkerExecutorFiles | GeminiWorkerStreamClient,
+        tls_context: SSLContext | None = None,
+        wait_for_capacity: Callable[[int], None],
+        timeout_seconds: float,
+        read_reserved_credential: Callable[[GeminiRequestReservation], str] | None = None,
+    ) -> str:
+        """Drive a Gemini Worker using the owner's relay and scoped tool executor."""
+
+        from .fleet_gemini_worker_stream import GeminiWorkerStreamClient
+
+        if not credential_binding_id:
+            raise FleetSecretError("gemini_credential_unverified")
+        if isinstance(files, GeminiWorkerStreamClient):
+            selection = files.selection
+            if (
+                tls_context is not None
+                or (selection.account_id, selection.model, selection.credential_binding_id)
+                != (account_id, model, credential_binding_id)
+            ):
+                raise FleetSecretError("gemini_credential_unverified")
+            generate_content = files.generate
+        else:
+            if tls_context is None or read_reserved_credential is not None:
+                raise FleetRunnerError("gemini_worker_transport_unavailable")
+            opener = partial(open_gemini_worker_relay, tls_context=tls_context)
+            generate_content = partial(generate_gemini_worker_content, model=model, opener=opener)
+
+        def reserve() -> GeminiRequestReservation:
+            return self.reserve_gemini_request(
+                account_id,
+                model=model,
+                pool_credential_binding_id=credential_binding_id,
+            )
+
+        def generate(payload: dict[str, object]) -> dict[str, object]:
             try:
-                secret = raw.decode("utf-8")
-            except UnicodeDecodeError:
-                raise FleetSecretError("secret_read_failed") from None
-            if not 1 <= len(raw) <= MAX_SECRET_BYTES:
-                raise FleetSecretError("secret_read_failed")
-            return secret
+                reservation = reserve()
+            except FleetRateLimitError as error:
+                if error.retry_after_seconds <= 0:
+                    raise
+                wait_for_capacity(error.retry_after_seconds)
+                reservation = reserve()
+            outcome = "provider_error"
+            settled = True
+            try:
+                read_secret = read_reserved_credential or self.read_gemini_pool_secret
+                secret = read_secret(reservation)
+                settled = False
+                try:
+                    response = generate_content(
+                        payload,
+                        secret=secret,
+                        timeout_seconds=timeout_seconds,
+                    )
+                except FleetRunnerError as error:
+                    if error.code == "account_limited":
+                        outcome = "rate_limited"
+                    self.record_gemini_usage(
+                        account_id, model=model, status="failed", include_status=False,
+                    )
+                    settled = True
+                    raise
+                self.record_gemini_provider_response(account_id, model, response)
+                settled = True
+                outcome = "completed"
+                return response
+            finally:
+                if settled:
+                    self.release_gemini_request(reservation, outcome=outcome)
+
+        return run_gemini_worker_turn(
+            prompt,
+            declarations=files.declarations(),
+            generate=generate,
+            execute=files.execute,
+        )
+
+    def record_gemini_provider_response(
+        self, account_id: str, model: str, response: dict[str, object], *, status: str = "completed",
+    ) -> None:
+        """Record provider usage without retaining request or response content."""
+        usage = response.get("usageMetadata")
+
+        def tokens(primary: str, extra: str) -> int | None:
+            if not isinstance(usage, dict):
+                return None
+            base, additional = usage.get(primary), usage.get(extra, 0)
+            if any(type(value) is not int or value < 0 for value in (base, additional)):
+                return None
+            return base + additional
+
+        self.record_gemini_usage(
+            account_id,
+            model=model,
+            input_tokens=tokens("promptTokenCount", "toolUsePromptTokenCount"),
+            output_tokens=tokens("candidatesTokenCount", "thoughtsTokenCount"),
+            status=status,
+            include_status=False,
+        )
+
+    def _read_configured_secret_locked(
+        self, account: FleetAccount | FleetAccountV2
+    ) -> bytes:
+        if account.secret_state is SecretState.MISSING:
+            raise FleetSecretError("secret_missing")
+        if account.secret_state is not SecretState.CONFIGURED:
+            raise FleetSecretError("secret_unavailable")
+        raw = self._io.read_bytes(
+            self._paths.secrets / f"{account.account_id}.secret",
+            MAX_SECRET_BYTES,
+            "secret_read_failed",
+        )
+        if raw is None:
+            raise FleetSecretError("secret_missing")
+        if not 1 <= len(raw) <= MAX_SECRET_BYTES:
+            raise FleetSecretError("secret_read_failed")
+        return raw
+
+    @staticmethod
+    def _decode_configured_secret(raw: bytes) -> str:
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            raise FleetSecretError("secret_read_failed") from None
 
     def delete_account(
         self,

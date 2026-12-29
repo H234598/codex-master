@@ -15,7 +15,7 @@ import pytest
 from the_hive import fleet_agent_launch_service_v2 as launcher
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
 from the_hive.fleet_home_broker_protocol import (
-    AgentStartExecutablePin, DirectoryIdentity, ManagedTeamleadSlot,
+    AgentStartExecutablePin, AgentStartGeminiSelection, DirectoryIdentity, ManagedTeamleadSlot,
 )
 
 from test_fleet_control_release_v2 import SPEC
@@ -124,6 +124,34 @@ def test_worker_workspace_requires_the_prepared_mount(prepared, tmp_path, monkey
             launcher._check_launcher_worker_view(prepared)
     else:
         launcher._check_launcher_worker_view(prepared)
+
+
+def test_gemini_launcher_preparation_has_a_separate_pinned_selection(prepared):
+    selected = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3-flash", "low",
+    )
+    worker = replace(
+        prepared,
+        staged_auth_sha256=None,
+        worker_view=DirectoryIdentity(8, 41, stat.S_IFDIR | 0o775),
+        worker_principal_id="dw-" + "7" * 32,
+        worker_write_roots=((f"{launcher.WORKER_WORKSPACE_PATH}/editable", 8, 42, "directory"),),
+        gemini_selection=selected,
+    )
+    raw = launcher.encode_agent_launcher_preparation(worker)
+    assert launcher.decode_agent_launcher_preparation(raw) == worker
+    fields = json.loads(raw)
+    assert fields["schema_version"] == 5
+    assert fields["gemini_selection"]["credential_binding_id"] == selected.credential_binding_id
+    assert fields["staged_auth_sha256"] is None
+    for changed in (
+        replace(worker, staged_auth_sha256="e" * 64),
+        replace(worker, worker_view=None),
+        replace(worker, worker_principal_id="v1"),
+        replace(prepared, gemini_selection=selected, staged_auth_sha256=None),
+    ):
+        with pytest.raises(launcher.LauncherError, match="agent launch preparation invalid"):
+            launcher.encode_agent_launcher_preparation(changed)
 
 
 def test_worker_credential_rejects_review_view_and_unbound_principal(prepared):
@@ -270,8 +298,9 @@ def test_real_pidfs_identity_is_stable_and_distinct_for_another_process():
 
 
 @pytest.mark.parametrize("drift", (None, "boot", "release", "mcs", "deadline"))
+@pytest.mark.parametrize("gemini", (False, True))
 def test_installed_entry_uses_only_bound_process_and_preparation(
-    monkeypatch, tmp_path, prepared, drift
+    monkeypatch, tmp_path, prepared, drift, gemini
 ):
     uid, gid = os.geteuid(), os.getegid()
     if uid == 0 or gid == 0:
@@ -284,6 +313,19 @@ def test_installed_entry_uses_only_bound_process_and_preparation(
     home.mkdir(mode=0o700)
     original_read = Path.read_bytes
     own_label = b"system_u:system_r:the_hive_agent_t:s0:c1,c9\0"
+    if gemini:
+        prepared = replace(
+            prepared,
+            staged_auth_sha256=None,
+            worker_view=DirectoryIdentity(8, 41, stat.S_IFDIR | 0o775),
+            worker_principal_id="dw-" + "7" * 32,
+            worker_write_roots=(
+                (f"{launcher.WORKER_WORKSPACE_PATH}/editable", 8, 42, "directory"),
+            ),
+            gemini_selection=AgentStartGeminiSelection(
+                "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3-flash", "low",
+            ),
+        )
 
     def read_label(path):
         if path == Path("/proc/self/attr/current"):
@@ -305,6 +347,7 @@ def test_installed_entry_uses_only_bound_process_and_preparation(
         assert expected.unit_name == r"the-hive-agent@c1\x2cc9.service"
         assert expected.invocation_id == "c" * 32
         assert expected.executable == prepared.executable
+        assert expected.gemini_selection == prepared.gemini_selection
         assert expected.home_directory.ino == home.stat().st_ino
         assert options["pins"].uid == uid and options["pins"].gid == gid
         assert options["pins"].staged_auth_sha256 == prepared.staged_auth_sha256
@@ -312,6 +355,10 @@ def test_installed_entry_uses_only_bound_process_and_preparation(
         assert options["responder"].security_label == (
             b"system_u:system_r:the_hive_home_broker_t:s0:c1,c9\0"
         )
+        if gemini:
+            assert options["allow_writes"] is True
+            calls.append(expected)
+            return
         assert options["require_openai_relay"] is True
         calls.append(expected)
         raise launcher.LauncherError("fixture stopped before exec")
@@ -327,11 +374,21 @@ def test_installed_entry_uses_only_bound_process_and_preparation(
     monkeypatch.setattr(Path, "read_bytes", read_label)
     monkeypatch.setattr(launcher, "_lease_v2_path", home_path)
     monkeypatch.setattr(launcher, "_process_cgroup", lambda *_: (3, 5))
-    monkeypatch.setattr(launcher, "launch_prepared_v1", launch)
+    if gemini:
+        monkeypatch.setattr(launcher, "_check_launcher_worker_view", lambda _: None)
+        monkeypatch.setattr(
+            "the_hive.fleet_worker_executor_endpoint.require_worker_executor_config",
+            lambda *_: None,
+        )
+    monkeypatch.setattr(
+        launcher, "launch_prepared_gemini" if gemini else "launch_prepared_v1", launch,
+    )
     monkeypatch.setattr(
         launcher,
         "_read_launcher_preparation",
         lambda _unit: replace(prepared, **changes.get(drift, {})),
     )
-    assert launcher.main("c1,c9", manifest, actual_release) == 78
+    assert launcher.main("c1,c9", manifest, actual_release) == (
+        0 if gemini and drift is None else 78
+    )
     assert len(calls) == (1 if drift is None else 0)

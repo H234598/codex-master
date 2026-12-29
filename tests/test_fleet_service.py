@@ -1854,7 +1854,10 @@ def test_model_scope_limit_survives_followup_model_usage_without_quota_fields(
     )
     assert result["reason"] == "ready"
 
+    service.record_gemini_usage("shared", model="gemini-3.1-flash-lite", status="completed")
     status = service.gemini_usage_status("shared", model="gemini-3-flash")
+    assert status["quota_evaluation"]["model"] == "gemini-3-flash"
+    assert service.gemini_usage_status("shared")["quota_evaluation"]["state"] == "mixed_models"
     observation = status["quota_evaluation"]["quota_observation"]
     assert isinstance(observation, dict)
     assert observation["scope"] == "model"

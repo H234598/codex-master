@@ -15,6 +15,9 @@ from the_hive.fleet_control_release_v2 import (
 from the_hive.fleet_home_broker_identity import BrokerIdentity
 from the_hive.fleet_registry import (
     DYNAMIC_TEAMLEAD_REASONING_LEVELS,
+    GEMINI_MODEL_ID_RE,
+    _ACCOUNT_ID_RE,
+    _CREDENTIAL_BINDING_HMAC_RE,
     _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
     _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH,
     _PROFILE_ID_RE,
@@ -351,6 +354,16 @@ class AgentStartCodexSelection:
     reasoning: str
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class AgentStartGeminiSelection:
+    """The selected model and enrolled account for a native Gemini Worker."""
+
+    account_id: str
+    credential_binding_id: str
+    model: str
+    reasoning: str
+
+
 @dataclass(frozen=True, slots=True)
 class AgentStartEnvelope:
     protocol: str
@@ -366,7 +379,8 @@ class AgentStartEnvelope:
     executable: AgentStartExecutablePin
     environment: AgentStartEnvironmentProjection
     home_preparation: AgentStartHomePreparation
-    codex_selection: AgentStartCodexSelection
+    codex_selection: AgentStartCodexSelection | None
+    gemini_selection: AgentStartGeminiSelection | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -782,6 +796,43 @@ def validate_agent_start_codex_selection(
     return value
 
 
+def validate_agent_start_gemini_selection(
+    value: object, *, principal_id: str,
+) -> AgentStartGeminiSelection:
+    if type(principal_id) is not str or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(principal_id):
+        _fail(ChpbValidationCode.INVALID_FIELD)
+    return validate_gemini_worker_parameters(value)
+
+
+def validate_gemini_worker_parameters(value: object) -> AgentStartGeminiSelection:
+    if (
+        type(value) is not AgentStartGeminiSelection
+        or type(value.account_id) is not str
+        or not _ACCOUNT_ID_RE.fullmatch(value.account_id)
+        or type(value.credential_binding_id) is not str
+        or not _CREDENTIAL_BINDING_HMAC_RE.fullmatch(value.credential_binding_id)
+        or type(value.model) is not str
+        or len(value.model) > _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH
+        or not GEMINI_MODEL_ID_RE.fullmatch(value.model)
+        or type(value.reasoning) is not str
+        or value.reasoning not in {"low", "medium", "high"}
+    ):
+        _fail(ChpbValidationCode.INVALID_FIELD)
+    return value
+
+
+def validate_agent_start_selection(
+    codex: AgentStartCodexSelection | None, gemini: AgentStartGeminiSelection | None,
+    *, principal_id: str,
+) -> None:
+    if gemini is None:
+        validate_agent_start_codex_selection(codex, principal_id=principal_id)
+    elif codex is None:
+        validate_agent_start_gemini_selection(gemini, principal_id=principal_id)
+    else:
+        _fail(ChpbValidationCode.INVALID_BINDING)
+
+
 def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
     if type(value) is not AgentStartEnvelope:
         _fail(ChpbValidationCode.INVALID_TYPE)
@@ -831,8 +882,8 @@ def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
         _fail(ChpbValidationCode.INVALID_BINDING)
     _validate_environment_projection(value.environment, value.principal.mcs_pair)
     _validate_agent_start_home_preparation(value.home_preparation)
-    validate_agent_start_codex_selection(
-        value.codex_selection, principal_id=value.principal.agent_id,
+    validate_agent_start_selection(
+        value.codex_selection, value.gemini_selection, principal_id=value.principal.agent_id,
     )
     return value
 
@@ -1081,11 +1132,7 @@ def _message_doc(value: ChpbMessage) -> dict[str, object]:
             "request_id": value.request_id,
         }
     if type(value) is AgentStartEnvelope:
-        return {
-            "codex_selection": {
-                "model": value.codex_selection.model,
-                "reasoning": value.codex_selection.reasoning,
-            },
+        document = {
             "environment": _environment_doc(value.environment),
             "executable": _executable_doc(value.executable),
             "expected": _expectation_doc(value.expected),
@@ -1103,6 +1150,14 @@ def _message_doc(value: ChpbMessage) -> dict[str, object]:
             "snapshot_generation": value.snapshot_generation,
             "unit_name": value.unit_name,
         }
+        if value.gemini_selection is None:
+            document["codex_selection"] = {
+                "model": value.codex_selection.model,
+                "reasoning": value.codex_selection.reasoning,
+            }
+        else:
+            document["gemini_selection"] = _gemini_selection_doc(value.gemini_selection)
+        return document
     if type(value) in (
         AttestHomeRequest,
         QueryTransactionRequest,
@@ -1381,6 +1436,21 @@ def _environment_from(document: object) -> AgentStartEnvironmentProjection:
     )
 
 
+def _gemini_selection_doc(value: AgentStartGeminiSelection) -> dict[str, object]:
+    return {
+        "account_id": value.account_id,
+        "credential_binding_id": value.credential_binding_id,
+        "model": value.model,
+        "reasoning": value.reasoning,
+    }
+
+
+def _gemini_selection_from(document: object) -> AgentStartGeminiSelection:
+    return AgentStartGeminiSelection(**_keys(
+        document, {"account_id", "credential_binding_id", "model", "reasoning"}
+    ))
+
+
 def _message_from(document: object) -> ChpbMessage:
     if type(document) is not dict:
         _fail(ChpbValidationCode.INVALID_TYPE)
@@ -1410,10 +1480,11 @@ def _message_from(document: object) -> ChpbMessage:
         doc = _keys(document, {"kind", "protocol", "request_id"})
         return AgentStartClaim(doc["protocol"], kind, doc["request_id"])
     if kind is ChpbMessageKind.AGENT_START_ENVELOPE:
+        selection_key = "gemini_selection" if "gemini_selection" in document else "codex_selection"
         doc = _keys(
             document,
             {
-                "codex_selection",
+                selection_key,
                 "environment",
                 "executable",
                 "expected",
@@ -1440,7 +1511,13 @@ def _message_from(document: object) -> ChpbMessage:
         home_preparation = _keys(
             doc["home_preparation"], {"directory", "preparation_ref"}
         )
-        selection = _keys(doc["codex_selection"], {"model", "reasoning"})
+        codex = None
+        gemini = None
+        if selection_key == "codex_selection":
+            selection = _keys(doc[selection_key], {"model", "reasoning"})
+            codex = AgentStartCodexSelection(selection["model"], selection["reasoning"])
+        else:
+            gemini = _gemini_selection_from(doc[selection_key])
         return AgentStartEnvelope(
             doc["protocol"],
             kind,
@@ -1458,7 +1535,8 @@ def _message_from(document: object) -> ChpbMessage:
                 _directory_from(home_preparation["directory"]),
                 home_preparation["preparation_ref"],
             ),
-            AgentStartCodexSelection(selection["model"], selection["reasoning"]),
+            codex,
+            gemini,
         )
     klass = {
         ChpbMessageKind.ATTEST_HOME: AttestHomeRequest,

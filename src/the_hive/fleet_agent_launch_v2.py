@@ -1,4 +1,4 @@
-"""Replace the prepared V2 launcher with an attested native app-server."""
+"""Start a native provider from an independently attested V2 launcher."""
 
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
@@ -6,6 +6,8 @@ from contextlib import AbstractContextManager, contextmanager
 import os
 from secrets import token_hex
 import socket
+import ssl
+import stat
 import struct
 from typing import NoReturn
 
@@ -13,9 +15,11 @@ from the_hive.fleet_agent_launcher import (
     LauncherError,
     _AgentStartLocalPins,
     _check_v2_home,
+    _check_v2_python_interpreter,
     _check_v2_staged_auth,
     _lease_v2_path,
     _prepare_agent_start_launch,
+    _validate_v2_launch_inputs,
 )
 from the_hive.fleet_home_broker_client import (
     AgentStartExpectation,
@@ -40,6 +44,7 @@ from the_hive.fleet_home_broker_system import SOCKET_PATH
 from the_hive.fleet_openai_canary_proxy import OPENAI_CANARY_LISTEN_ADDRESS
 from the_hive.fleet_openai_canary_relay_service import _restrict_tcp_connect_only
 from the_hive.fleet_v1_openai_stream_scope import receive_v1_proxy_permission
+from the_hive.hive_policy import MAX_COMMON_POLICY_BYTES
 
 _SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
 V1_STDIO_PATH = "/run/the-hive-home-broker/v1-stdio.sock"
@@ -262,3 +267,88 @@ def launch_prepared_v1(
     except Exception:
         raise LauncherError("agent start native execution unavailable") from None
     raise LauncherError("agent start native child returned")
+
+
+def _read_staged_gemini_policy(home_fd: int, pins: _AgentStartLocalPins) -> str:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open("AGENTS.md", flags, dir_fd=home_fd), "rb") as policy:
+        info = os.fstat(policy.fileno())
+        if (
+            info.st_mode != (stat.S_IFREG | 0o600)
+            or (info.st_uid, info.st_gid) != (pins.uid, pins.gid)
+            or info.st_nlink != 1
+            or not 1 <= info.st_size <= MAX_COMMON_POLICY_BYTES
+        ):
+            raise LauncherError("agent start Gemini policy unavailable")
+        data = policy.read(MAX_COMMON_POLICY_BYTES + 1)
+        current = os.fstat(policy.fileno())
+        if len(data) != info.st_size or current.st_ctime_ns != info.st_ctime_ns:
+            raise LauncherError("agent start Gemini policy unavailable")
+    return data.decode("utf-8")
+
+
+def launch_prepared_gemini(
+    expected: AgentStartExpectation,
+    *,
+    pins: _AgentStartLocalPins,
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+    allow_writes: bool,
+) -> None:
+    """Run the Gemini stream in the verified launcher interpreter."""
+    from the_hive.fleet_gemini_worker_stream import (
+        serve_gemini_worker_stream,
+        signal_gemini_worker_ready,
+    )
+
+    selection = expected.gemini_selection
+    try:
+        _remaining_agent_start_ns(deadline_ns)
+        _validate_responder(responder)
+        if (
+            selection is None
+            or pins.staged_auth_sha256 is not None
+            or responder.uid != 0
+            or not callable(verify_responder)
+            or type(allow_writes) is not bool
+        ):
+            raise LauncherError("agent start Gemini preparation is invalid")
+        with _lease_broker_claim(expected, responder, verify_responder, deadline_ns) as attested:
+            _validate_v2_launch_inputs(expected, attested, pins)
+            with _lease_v2_path(
+                agent_start_home_path_for_mcs(expected.mcs_pair), {attested.fd}, program=False,
+            ) as home:
+                _check_v2_home(attested.fd, home, expected.home_directory, pins)
+                # The verified release launcher stays in this interpreter.
+                # The separate executable pin is consumed by the project executor owner.
+                _check_v2_python_interpreter(os.stat("/proc/self/exe"), os.stat("/usr/bin/python3"))
+
+        tls = ssl.create_default_context(
+            cafile=f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"
+        )
+        tls.minimum_version = ssl.TLSVersion.TLSv1_2
+        with _lease_root_stdio(responder, verify_responder, deadline_ns) as (
+            channel,
+            finish_verification,
+        ):
+            if channel.fileno() <= 2:
+                raise LauncherError("agent start stdio is unavailable")
+            # Enable credential capture before Root can transition to the worker protocol.
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            receive_v1_proxy_permission(channel, deadline_ns)
+            _restrict_tcp_connect_only(OPENAI_CANARY_LISTEN_ADDRESS[1])
+            with _lease_v2_path(
+                agent_start_home_path_for_mcs(expected.mcs_pair), set(), program=False
+            ) as home:
+                _check_v2_home(home, home, expected.home_directory, pins)
+                instructions = _read_staged_gemini_policy(home, pins)
+            finish_verification()
+            credentials = (responder.pid, responder.uid, responder.gid)
+            signal_gemini_worker_ready(channel, credentials, deadline_ns=deadline_ns)
+            serve_gemini_worker_stream(
+                channel, credentials, selection,
+                mcs_pair=expected.mcs_pair, tls_context=tls, allow_writes=allow_writes, instructions=instructions,
+            )
+    except Exception:
+        raise LauncherError("agent start Gemini execution unavailable") from None

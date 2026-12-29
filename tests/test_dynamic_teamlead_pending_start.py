@@ -39,6 +39,7 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     AgentStartClaim,
     AgentStartCodexSelection,
+    AgentStartGeminiSelection,
     AgentStartExecutablePin,
     AgentStartHomePreparation,
     BindingExpectation,
@@ -1149,6 +1150,33 @@ def test_pending_start_binds_canonical_worker_luna_selection(case, io):
     result = claim(record, case, binding=binding)
     assert result.principal.agent_id == result.expected.agent_id == result.identity.agent_id == worker
     assert result.codex_selection == selected
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_pending_start_binds_the_gemini_worker_credential(case, io, changed):
+    worker = "dw-" + "7" * 32
+    selected = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3-flash", "low",
+    )
+    binding = replace(
+        case[0], logical_principal_id=worker, codex_selection=None,
+        identity=replace(case[0].identity, agent_id=worker), gemini_selection=selected,
+    )
+    record = prepare(case, io, binding=binding)
+    submit(record, io)
+    if changed:
+        sender = Sender()
+        current = replace(
+            binding, gemini_selection=replace(selected, credential_binding_id="hmac-sha256:" + "b" * 64)
+        )
+        with pytest.raises(PendingStartError):
+            claim(record, case, binding=current, sender=sender)
+        assert sender.calls == []
+    else:
+        result = claim(record, case, binding=binding)
+        assert result.gemini_selection == selected
+        assert result.codex_selection is None
     assert_closed_once(io)
 
 

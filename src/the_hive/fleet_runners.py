@@ -26,6 +26,7 @@ from .fleet_home_broker_client import AttestedHome
 from .fleet_home_broker_identity import BrokerIdentity
 from .fleet_home_broker_protocol import BindingExpectation, PrincipalBinding
 from .fleet_registry import (
+    GEMINI_MODEL_ID_RE,
     AgentDescriptor,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -61,7 +62,6 @@ MAX_GEMINI_PROBE_REQUEST_BYTES = 4096
 MAX_GEMINI_PROBE_RESPONSE_BYTES = 64 * 1024
 OLLAMA_MODELS_URL = "http://127.0.0.1:11434/api/tags"
 HUGGINGFACE_MODELS_URL = "https://router.huggingface.co/v1/models"
-_GEMINI_MODEL_ID_RE = re.compile(r"gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*\Z")
 _GEMINI_GENERATION_METHODS: Final[frozenset[str]] = frozenset(
     {
         "batchEmbedContents",
@@ -266,7 +266,7 @@ def validate_gemini_probe_model(model: object | None) -> str:
     try:
         valid = (
             1 <= len(candidate.encode("utf-8")) <= MAX_GEMINI_MODEL_ID_BYTES
-            and _GEMINI_MODEL_ID_RE.fullmatch(candidate) is not None
+            and GEMINI_MODEL_ID_RE.fullmatch(candidate) is not None
         )
     except UnicodeError:
         valid = False
@@ -1488,6 +1488,89 @@ def _gemini_generate_content_response_valid(raw: object) -> bool:
     return isinstance(raw.get("promptFeedback"), Mapping)
 
 
+def generate_gemini_worker_content(
+    payload: dict[str, object],
+    *,
+    model: str,
+    secret: str,
+    opener: Callable[..., object],
+    timeout_seconds: float,
+    max_response_bytes: int = MAX_PROVIDER_RESPONSE_BYTES,
+) -> dict[str, object]:
+    """Send one reserved request through the already qualified provider relay."""
+
+    model = validate_gemini_probe_model(model)
+    if not callable(opener) or not 0 < timeout_seconds <= MAX_HEADLESS_TIMEOUT_SECONDS:
+        _fail("gemini_worker_transport_unavailable")
+    if (
+        type(secret) is not str
+        or not secret
+        or not all(32 < ord(char) < 127 for char in secret)
+    ):
+        _fail("secret_invalid")
+    try:
+        body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode(
+            "utf-8"
+        )
+    except (TypeError, ValueError, RecursionError):
+        raise FleetRunnerError("gemini_worker_request_invalid") from None
+    if len(body) > MAX_PROVIDER_RESPONSE_BYTES:
+        _fail("gemini_worker_request_too_large")
+    request = _gemini_generate_content_request(model, secret, body)
+    try:
+        with opener(request, timeout=timeout_seconds) as response:
+            if response.status != 200:
+                _fail(_gemini_worker_http_error(response.status))
+            raw = _provider_json_body(response, request.full_url, max_bytes=max_response_bytes)
+    except HTTPError as exc:
+        exc.close()
+        raise FleetRunnerError(_gemini_worker_http_error(exc.code)) from None
+    except (OSError, URLError, TimeoutError, _RedirectRejected):
+        raise FleetRunnerError("provider_unavailable") from None
+    if not isinstance(raw, dict):
+        _fail("provider_response_invalid")
+    return raw
+
+
+def generate_gemini_worker_qualification(
+    secret: str, *, model: str, reasoning: str, timeout_seconds: float,
+) -> dict[str, object]:
+    """Make one small request from the explicitly invoked enrollment owner."""
+    if reasoning not in ("low", "medium", "high"):
+        _fail("gemini_worker_request_invalid")
+    return generate_gemini_worker_content(
+        {
+            "contents": [{"role": "user", "parts": [{"text": "Say OK."}]}],
+            "generationConfig": {
+                "maxOutputTokens": 32, "thinkingConfig": {"thinkingLevel": reasoning},
+            },
+        },
+        model=model, secret=secret,
+        opener=build_opener(ProxyHandler({}), _RejectRedirectHandler()).open,
+        timeout_seconds=min(timeout_seconds, PROVIDER_HTTP_TIMEOUT_SECONDS),
+        max_response_bytes=MAX_GEMINI_PROBE_RESPONSE_BYTES,
+    )
+
+
+def _gemini_worker_http_error(status: int) -> str:
+    return {401: "auth_invalid", 403: "auth_invalid", 429: "account_limited"}.get(
+        status, "provider_unavailable"
+    )
+
+
+def _gemini_generate_content_request(model: str, secret: str, body: bytes) -> Request:
+    return Request(
+        f"{GEMINI_MODELS_URL}/{quote(model, safe='')}:generateContent",
+        data=body,
+        headers={
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "x-goog-api-key": secret,
+        },
+        method="POST",
+    )
+
+
 def probe_gemini_rest(
     secret: str,
     *,
@@ -1651,17 +1734,8 @@ def probe_gemini_rest(
             endpoint_role="generate_content",
         )
 
-    content_url = f"{GEMINI_MODELS_URL}/{quote(model, safe='')}:generateContent"
-    request = Request(
-        content_url,
-        data=body,
-        headers={
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "x-goog-api-key": secret,
-        },
-        method="POST",
-    )
+    request = _gemini_generate_content_request(model, secret, body)
+    content_url = request.full_url
     selected_opener = opener
     if selected_opener is None:
         selected_opener = build_opener(ProxyHandler({}), _RejectRedirectHandler()).open

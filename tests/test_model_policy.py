@@ -73,7 +73,9 @@ def test_model_policy_loads_resolver_metadata() -> None:
     assert sol.reasoning_levels == ("low", "medium", "high", "xhigh", "max")
     assert sol.default_reasoning == "medium"
     assert sol.spawn_behavior == "manual"
-    assert {item["family"] for item in registry.public()} == {"luna", "sol", "astra"}
+    public = registry.public()
+    assert {item["family"] for item in public if item["provider"] == "openai"} == {"luna", "sol", "astra"}
+    assert {item["model_id"] for item in public if item["provider"] == "gemini"} == {"gemini-3.1-flash-lite"}
 
 
 def test_model_policy_bytes_loader_matches_the_strict_path_loader() -> None:

@@ -23,7 +23,8 @@ import stat
 import sys
 from threading import Event, Lock, Thread, current_thread, main_thread
 from time import monotonic_ns, sleep
-from typing import Callable, Iterator, Literal, Protocol, TypeGuard
+from typing import TYPE_CHECKING, Callable, Iterator, Literal, Protocol, TypeGuard
+from uuid import UUID
 
 import dbus
 import dbus.service
@@ -152,6 +153,7 @@ from the_hive.fleet_control_release_v2 import (
 )
 from the_hive.fleet_openai_canary_relay_service import (
     OpenAICanaryRelayBinding,
+    RelayUpstream,
     encode_openai_canary_relay_binding,
 )
 from the_hive.fleet_home_broker_client import AttestedHome
@@ -178,6 +180,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartGeminiSelection,
     BindingExpectation,
     DirectoryIdentity,
     ManagedTeamleadEnrollment,
@@ -195,6 +198,7 @@ from the_hive.fleet_home_broker_protocol import (
     agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
     validate_agent_start_codex_selection,
+    validate_agent_start_gemini_selection,
 )
 from the_hive.fleet_home_broker_runtime import (
     BrokerReleaseSpec,
@@ -247,12 +251,19 @@ from the_hive.fleet_openai_canary_boot import (
     qualify_v1_gateway_boot_units,
 )
 from the_hive.fleet_registry import (
+    AuthKind,
     FleetDynamicWorkerPrincipalV2,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
+    GEMINI_MODEL_ID_RE,
+    MAX_FLEET_SECRET_BYTES,
+    Provider,
+    SecretState,
     _RUNTIME_PRINCIPAL_ID_RE,
     is_dynamic_teamlead_sol_model,
 )
+if TYPE_CHECKING:
+    from the_hive.worker_model_resolution import QualifiedGeminiWorkerRoute
 from the_hive.fleet_root_runtime_host import (
     FleetRootRuntimeHost,
     FleetRootRuntimeHostError,
@@ -275,7 +286,7 @@ from the_hive.hive.state import MAX_HIVE_STATE_BYTES, _ExistingReadContext
 from the_hive.hive.work_dispatcher import HiveWorkDispatcher
 from the_hive.runtime_account_allocator import (
     AccountReservation, AllocationDenied, CapacityEvidence, CredentialLease, LeaseBindingReceiptV1, LeaseBindingReferenceV1,
-    RuntimeAccountAllocator, ValidatedAllocationTicket,
+    ResolutionDecision, RuntimeAccountAllocator, ValidatedAllocationTicket,
 )
 from the_hive.worker_spawn_ledger import (
     LeaseBindingConsumerInputV1,
@@ -304,6 +315,7 @@ from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_RELEASE,
     WORKER_CAPACITY_RELEASED,
     WORKER_CAPACITY_REQUEST,
+    WORKER_GEMINI_CREDENTIAL_FRAME,
     WORKER_PLAN_PROJECT_FRAME,
     WORKER_PROJECT_DISK_RESERVE_UNAVAILABLE,
     WORKER_RETURN_PROJECT_FRAME,
@@ -3654,8 +3666,9 @@ class _PreparedRootWorkerSelection:
     principal: FleetDynamicWorkerPrincipalV2
     registry_generation: int
     permissions: WorkerPermissionReceipt
-    profile: ProfileBinding
+    profile: ProfileBinding | None
     lease_reference: LeaseBindingReferenceV1
+    gemini_selection: AgentStartGeminiSelection | None = None
 
 
 @contextmanager
@@ -3871,7 +3884,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self,
         registry: RootFleetV2RegistryStore,
         selection: DynamicTeamleadRequest | _PreparedRootWorkerSelection,
-        profile: ProfileBinding,
+        profile: ProfileBinding | None,
         binding: PendingStartBinding,
         parent_fd: int,
         parent_identity: DirectoryIdentity,
@@ -3943,7 +3956,9 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             _fail("root_agent_start_selection_invalid")
         return selection
 
-    def require_worker_selection(self, snapshot: FleetSnapshotV2) -> AgentStartCodexSelection:
+    def require_worker_selection(
+        self, snapshot: FleetSnapshotV2,
+    ) -> AgentStartCodexSelection | AgentStartGeminiSelection:
         expected = self._selection
         binding = self._binding
         if type(expected) is not _PreparedRootWorkerSelection:
@@ -3956,7 +3971,6 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             )
         except (OSError, ValueError, RecursionError):
             raise RootSystemBusError("root_worker_project_start_unverified") from None
-        selection = AgentStartCodexSelection(worker.model, worker.reasoning)
         if (
             worker != expected.principal
             or self._profile != expected.profile
@@ -3964,7 +3978,36 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             or snapshot.generation != expected.registry_generation
             or binding.snapshot_generation != snapshot.generation
             or binding.identity.agent_id != worker.principal_id
-            or validate_agent_start_codex_selection(binding.codex_selection, principal_id=worker.principal_id) != selection
+        ):
+            _fail("root_worker_project_start_unverified")
+        gemini = expected.gemini_selection
+        if gemini is not None:
+            from the_hive.fleet_worker_credential_enrollment import _read_gemini_enrollments_locked
+
+            validate_agent_start_gemini_selection(gemini, principal_id=worker.principal_id)
+            account = next((row for row in snapshot.accounts if row.account_id == gemini.account_id), None)
+            _, enrolled = _read_gemini_enrollments_locked(self._registry)
+            if (
+                expected.profile is not None
+                or binding.codex_selection is not None
+                or binding.gemini_selection != gemini
+                or (worker.model, worker.reasoning) != (gemini.model, gemini.reasoning)
+                or account is None
+                or account.enabled is not True
+                or account.provider is not Provider.GEMINI_API
+                or account.auth_kind is not AuthKind.API_KEY
+                or account.secret_state is not SecretState.CONFIGURED
+                or enrolled.get(gemini.account_id) != gemini.credential_binding_id
+            ):
+                _fail("root_worker_project_start_unverified")
+            return gemini
+        selection = AgentStartCodexSelection(worker.model, worker.reasoning)
+        if (
+            type(expected.profile) is not ProfileBinding
+            or getattr(binding, "gemini_selection", None) is not None
+            or validate_agent_start_codex_selection(
+                binding.codex_selection, principal_id=worker.principal_id,
+            ) != selection
         ):
             _fail("root_worker_project_start_unverified")
         return selection
@@ -3974,15 +4017,33 @@ class _RootRegistryAgentStartSource(_NonTransferable):
     ) -> bool:
         if permissions is None:
             if self._teamlead_slot is None:
-                return self._profile.profile_id == "GPT1"
+                return type(self._profile) is ProfileBinding and self._profile.profile_id == "GPT1"
             return self._teamlead_slot.principal_id == principal_id
         selection = self._selection
         return (
             type(selection) is _PreparedRootWorkerSelection
+            and selection.gemini_selection is None
             and selection.permissions == permissions
             and selection.principal.principal_id == principal_id
             and selection.principal.lease_binding_reference == selection.lease_reference
             and selection.profile == self._profile
+        )
+
+    def allows_gemini_worker_relay(
+        self, binding: PendingStartBinding, permissions: WorkerPermissionReceipt,
+    ) -> bool:
+        selection = self._selection
+        return (
+            type(selection) is _PreparedRootWorkerSelection
+            and selection.gemini_selection is not None
+            and binding.gemini_selection == selection.gemini_selection
+            and binding.codex_selection is None
+            and selection.profile is None
+            and self._profile is None
+            and self._teamlead_slot is None
+            and selection.permissions == permissions
+            and selection.principal.principal_id == binding.logical_principal_id
+            and selection.principal.lease_binding_reference == selection.lease_reference
         )
 
     def require_prepared_home(self, *, deadline_ns: int) -> None:
@@ -4036,17 +4097,21 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             self._used = True
         with self._registry._lease_current_snapshot() as snapshot:
             if type(self._selection) is _PreparedRootWorkerSelection:
-                codex_selection = self.require_worker_selection(snapshot)
+                selection = self.require_worker_selection(snapshot)
             else:
                 plan = prepare_dynamic_teamlead(
                     snapshot, self._selection, self._profile, allow_sol_revision=self._allow_sol_revision,
                 )
-                codex_selection = self.require_plan_binding(plan)
+                selection = self.require_plan_binding(plan)
             raw = self._registry._read_bytes()
             if _decode_pool_snapshot(raw) != snapshot:
                 _fail("root_agent_start_selection_changed")
             _pid1_now(deadline_ns)
-            self._binding = replace(self._binding, codex_selection=codex_selection)
+            self._binding = replace(
+                self._binding,
+                codex_selection=selection if type(selection) is AgentStartCodexSelection else None,
+                gemini_selection=selection if type(selection) is AgentStartGeminiSelection else None,
+            )
             self._owner = (os.getpid(), thread)
             self._registry_bytes = raw
             try:
@@ -4143,11 +4208,93 @@ class _RootNativeCanaryProof:
     turn_invocation_id: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class _RootManagedGeminiWorker:
+    selection: AgentStartGeminiSelection
+
+
+def _collect_managed_gemini_worker(
+    session: _RootManagedAgentSession,
+    worker: FleetDynamicWorkerPrincipalV2,
+    order: TeamleadWorkerOrder,
+    objective: str,
+    cancelled: Event,
+    *,
+    registry: RootFleetV2RegistryStore,
+    release: ControlReleaseSpecV2,
+    deadline_ns: int,
+    authorize: Callable[[], AbstractContextManager[None]],
+) -> None:
+    from the_hive.fleet_gemini_worker_evidence import GeminiWorkerCredentialOrder, root_gemini_quota_service
+    from the_hive.fleet_gemini_worker_stream import GeminiWorkerStreamClient
+    from the_hive.fleet_service import FleetSecretError, GeminiRequestReservation
+
+    use = session.worker_use
+    if not isinstance(session.thread, _RootManagedGeminiWorker) or type(use) is not UseLease:
+        raise NativeCodexReadbackError("native_gemini_worker_scope_unconfirmed")
+    selection = session.thread.selection
+    post = session.process
+
+    def deny_direct_key_read(_account: str) -> bytes:
+        raise FleetSecretError("gemini_credential_unverified")
+
+    def read_reserved_credential(reservation: GeminiRequestReservation) -> str:
+        credential_order = GeminiWorkerCredentialOrder(
+            release, worker.principal_id, worker.ticket_id, selection,
+            reservation.reservation_id, reservation.expires_at_utc,
+        )
+        with authorize():
+            with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+                send_worker_owner_request(
+                    connection, owner_pidfd, WORKER_GEMINI_CREDENTIAL_FRAME, credential_order.encode(),
+                    deadline_ns=deadline_ns,
+                )
+                raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        if not 1 <= len(raw) <= MAX_FLEET_SECRET_BYTES or not all(32 < byte < 127 for byte in raw):
+            raise FleetSecretError("gemini_credential_unverified")
+        with authorize():
+            return raw.decode("ascii")
+
+    def wait_for_capacity(seconds: int) -> None:
+        if monotonic_ns() + seconds * 1_000_000_000 >= deadline_ns or cancelled.wait(seconds):
+            raise NativeCodexReadbackError("native_gemini_worker_capacity_window_expired")
+        with authorize():
+            _pid1_now(deadline_ns)
+
+    try:
+        client = GeminiWorkerStreamClient(
+            session.stream, (post.main_process.pid, post.agent_uid, post.agent_gid), selection,
+            agent_pidfd=session.pidfd, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+        )
+        quota = root_gemini_quota_service(
+            registry, selection, read_legacy_key=deny_direct_key_read,
+            running_worker=(worker.principal_id, worker.ticket_id),
+        )
+        with authorize():
+            _pid1_now(deadline_ns)
+        answer = quota.run_gemini_pool_turn(
+            objective, account_id=selection.account_id, model=selection.model,
+            credential_binding_id=selection.credential_binding_id, files=client,
+            wait_for_capacity=wait_for_capacity, timeout_seconds=120,
+            read_reserved_credential=read_reserved_credential,
+        )
+        invocation = UUID(post.invocation_id)
+        with authorize():
+            registry.retain_worker_answer(
+                worker, use, WorkerTerminalAnswer(str(invocation), f"gemini-{invocation.hex}", answer), order=order,
+            )
+        client.finish()
+    except NativeCodexReadbackError:
+        raise
+    except (ValueError, RootSystemBusError, OSError):
+        raise NativeCodexReadbackError("native_gemini_worker_turn_unconfirmed") from None
+
+
 @dataclass(slots=True, repr=False, eq=False)
 class _RootManagedAgentSession(_NonTransferable):
     """The authenticated native transport and process pin after start cleanup."""
 
-    thread: NativeCodexManagedThread
+    thread: NativeCodexManagedThread | _RootManagedGeminiWorker
     process: Pid1PostStart
     stream: socket.socket
     pidfd: int
@@ -4281,6 +4428,10 @@ class _RootManagedPoolSessions:
     def holds_reservation(self, account_id: str, reservation: object) -> bool:
         with self._lock:
             return not self._closing and self._reservations.get(account_id) is reservation
+
+    def worker_account_available(self, account_id: str) -> bool:
+        with self._lock:
+            return not self._closing and account_id not in self._reservations and account_id not in self._watchers
 
     def free_worker_profiles(
         self, profiles: tuple[tuple[str, ProfileBinding], ...],
@@ -4728,10 +4879,11 @@ class _RootManagedPoolSessions:
 @dataclass(frozen=True, slots=True, repr=False)
 class _WorkerPoolReservation:
     account_id: str
-    profile: ProfileBinding
-    registered_profile: ProfileBinding
+    profile: ProfileBinding | None
+    registered_profile: ProfileBinding | None
     claim: object
     reservation: AccountReservation
+    gemini_selection: AgentStartGeminiSelection | None = None
 
 
 def _record_completed_worker(
@@ -4781,6 +4933,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
     """Reserve one evidenced Worker account through the existing Root pool."""
 
     adapter_id = "codex-usage-openai"
+    _gemini_adapter_id = "hive-gemini-worker"
 
     def __init__(
         self,
@@ -4790,6 +4943,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         profiles: tuple[tuple[str, ProfileBinding], ...],
         principal_id: str,
         *, release: ControlReleaseSpecV2 | None = None,
+        read_gemini_routes: Callable[[FleetSnapshotV2], tuple[QualifiedGeminiWorkerRoute, ...]] | None = None,
     ) -> None:
         self._registry = registry
         self._sessions = sessions
@@ -4797,6 +4951,8 @@ class _RootWorkerUsageProvider(_NonTransferable):
         self._profiles = profiles
         self._principal_id = principal_id
         self._release = release
+        self._read_gemini_routes = read_gemini_routes
+        self._offered_gemini_routes: tuple[QualifiedGeminiWorkerRoute, ...] = ()
         self._ticket: ValidatedAllocationTicket | None = None
         self._lock = Lock()
         self._attempted = False
@@ -4805,20 +4961,62 @@ class _RootWorkerUsageProvider(_NonTransferable):
         self._process_ended = False
         self._capacity_deadline_ns: int | None = None
 
+    def _qualified_gemini_routes(
+        self, snapshot: FleetSnapshotV2, now: datetime,
+    ) -> tuple[tuple[QualifiedGeminiWorkerRoute, ...], dict[str, str]]:
+        from the_hive.fleet_worker_credential_enrollment import _read_gemini_enrollments_locked
+        from the_hive.worker_model_resolution import qualified_gemini_worker_routes
+
+        read_routes = self._read_gemini_routes
+        if read_routes is None:
+            return (), {}
+        _, enrolled = _read_gemini_enrollments_locked(self._registry)
+        if not enrolled:
+            return (), {}
+        routes = qualified_gemini_worker_routes(
+            snapshot, read_routes(snapshot), now, enrolled_bindings=enrolled,
+        )
+        return routes, enrolled
+
+    def _current_gemini_candidates(
+        self, snapshot: FleetSnapshotV2, now: datetime, *, model: str, reasoning: str,
+        registry_advanced: bool = False,
+    ) -> tuple[QualifiedGeminiWorkerRoute, ...]:
+        routes, _ = self._qualified_gemini_routes(snapshot, now)
+        offered = {
+            replace(row, registry_generation=snapshot.generation)
+            for row in self._offered_gemini_routes
+            if (row.model, row.reasoning) == (model, reasoning)
+            and (row.registry_generation == snapshot.generation or registry_advanced)
+        }
+        return tuple(sorted((row for row in routes if row in offered), key=lambda row: row.account_id))
+
     def _issue_worker_capacity(self, ticket: ValidatedAllocationTicket) -> CapacityEvidence:
         deadline = self._capacity_deadline_ns
-        available = self._sessions.free_worker_profiles(self._profiles)
+        decision = ticket.resolution_decision
+        gemini = GEMINI_MODEL_ID_RE.fullmatch(decision.model) is not None
         with self._registry._lease_current_snapshot() as snapshot:
-            evidence = self._read_usage()
+            evidence = None if gemini else self._read_usage()
             now = datetime.now(UTC)
             remaining = deadline - _pid1_now(deadline)
-            ranked = rank_worker_account_profiles(
-                snapshot, evidence, available, ticket.resolution_decision, principal_id=self._principal_id, now=now,
-            )
-            quotas = tuple(current_account_quota(evidence, account_id=profile.metered_account_id, now=now) for _, profile in ranked)
-            if not quotas or any(quota is None for quota in quotas):
+            if gemini:
+                routes = self._current_gemini_candidates(
+                    snapshot, now, model=decision.model, reasoning=decision.reasoning,
+                )
+                expiries = tuple(
+                    row.expires_at for row in routes if self._sessions.worker_account_available(row.account_id)
+                )
+                self.adapter_id = self._gemini_adapter_id
+            else:
+                available = self._sessions.free_worker_profiles(self._profiles)
+                ranked = rank_worker_account_profiles(
+                    snapshot, evidence, available, decision, principal_id=self._principal_id, now=now,
+                )
+                quotas = tuple(current_account_quota(evidence, account_id=profile.metered_account_id, now=now) for _, profile in ranked)
+                expiries = tuple(quota.expires_at for quota in quotas) if all(quota is not None for quota in quotas) else ()
+            if not expiries:
                 _fail("root_worker_pool_capacity_unavailable")
-            expires = min(now + timedelta(microseconds=remaining // 1_000), *(quota.expires_at for quota in quotas))
+            expires = min(now + timedelta(microseconds=remaining // 1_000), *expiries)
             return CapacityEvidence(
                 ticket_id=str(ticket.ticket_id), resolver_offer_generation=str(ticket.resolver_offer_generation),
                 policy_generation=ticket.policy_generation, capability_binding_digest=str(ticket.capability_binding_digest),
@@ -4829,17 +5027,19 @@ class _RootWorkerUsageProvider(_NonTransferable):
             )
 
     @contextmanager
-    def _lease_worker_capacity(self, deadline_ns: int) -> Iterator[dict[str, str] | None]:
+    def _lease_worker_capacity(
+        self, deadline_ns: int, *, qualify_profiles: bool = True,
+    ) -> Iterator[dict[str, str] | None]:
         """Hold the owner preflight and return bindings qualified for this start."""
         request = WORKER_CAPACITY_REQUEST
-        if self._release is not None:
+        if qualify_profiles and self._release is not None:
             request += b"\n" + encode_control_release_v2(self._release)
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
                 connection, owner_pidfd, WORKER_CAPACITY_FRAME, request, deadline_ns=deadline_ns,
             )
             bindings = None
-            if self._release is not None:
+            if qualify_profiles and self._release is not None:
                 ready = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
                 status, separator, raw = ready.partition(b"\n")
                 if status != WORKER_CAPACITY_READY or not separator:
@@ -4953,47 +5153,30 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 _fail("root_worker_account_reservation_already_attempted")
             self._attempted = True
             deadline = self._capacity_deadline_ns
+            decision = ticket.resolution_decision
+            gemini = self.adapter_id == self._gemini_adapter_id
             selected = None
             try:
+                guard = nullcontext()
+                if deadline is not None:
+                    guard = (
+                        self._lease_worker_capacity(deadline, qualify_profiles=False)
+                        if gemini else self._lease_worker_capacity(deadline)
+                    )
                 with (
-                    (self._lease_worker_capacity(deadline) if deadline is not None else nullcontext()) as qualified,
+                    guard as qualified,
                     self._registry._lease_current_snapshot() as snapshot,
                 ):
-                    evidence, now = self._read_usage(), datetime.now(UTC)
+                    evidence = None if gemini else self._read_usage()
+                    now = datetime.now(UTC)
                     if capacity_evidence.expires_at_utc <= now:
                         return None
-                    ranked = rank_worker_account_profiles(
-                        snapshot, evidence, self._profiles, ticket.resolution_decision,
-                        principal_id=self._principal_id, now=now,
-                    )
-                    for account_id, profile in ranked:
-                        effective_profile = profile
-                        if qualified is not None:
-                            binding = qualified.get(profile.profile_id)
-                            if binding is None:
-                                continue
-                            effective_profile = replace(profile, credential_binding_id=binding)
-                        quota = current_account_quota(evidence, account_id=profile.metered_account_id, now=now)
-                        if quota is None or capacity_evidence.expires_at_utc > quota.expires_at:
-                            continue
-                        reservation = AccountReservation(
-                            reservation_id=token_hex(16),
-                            account_binding_digest=self._digest("account", account_id),
-                            profile_binding_digest=self._digest(
-                                "profile", effective_profile.profile_id, effective_profile.credential_binding_id,
-                            ),
-                            provider_adapter_id=self.adapter_id,
-                            capacity_evidence=capacity_evidence,
-                            lease_revision=capacity_evidence.evidence_revision,
-                            evidence_revision=capacity_evidence.evidence_revision,
-                            fencing_token=str(capacity_evidence.fencing_token),
-                            fence_epoch=capacity_evidence.fence_epoch,
-                            expires_at_utc=capacity_evidence.expires_at_utc,
+                    if gemini:
+                        selected = self._claim_gemini_worker_account(snapshot, decision, capacity_evidence, now)
+                    else:
+                        selected = self._claim_codex_worker_account(
+                            snapshot, decision, capacity_evidence, now, evidence, qualified,
                         )
-                        claim = self._sessions.claim(account_id)
-                        if claim is not None:
-                            selected = _WorkerPoolReservation(account_id, effective_profile, profile, claim, reservation)
-                            break
             except BaseException as error:
                 released = selected is None or self._sessions.release(selected.account_id, selected.claim)
                 if not released:
@@ -5005,6 +5188,76 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 return None
             self._binding = selected
             return selected.reservation if selected is not None else None
+
+    def _claim_gemini_worker_account(
+        self, snapshot: FleetSnapshotV2, decision: ResolutionDecision,
+        evidence: CapacityEvidence, now: datetime,
+    ) -> _WorkerPoolReservation | None:
+        if evidence.evidence_revision != snapshot.generation:
+            return None
+        routes = self._current_gemini_candidates(snapshot, now, model=decision.model, reasoning=decision.reasoning)
+        for row in routes:
+            if evidence.expires_at_utc > row.expires_at:
+                continue
+            selection = AgentStartGeminiSelection(row.account_id, row.credential_binding_id, row.model, row.reasoning)
+            selected = self._claim_worker_account(row.account_id, evidence, gemini_selection=selection)
+            if selected is not None:
+                return selected
+        return None
+
+    def _claim_codex_worker_account(
+        self, snapshot: FleetSnapshotV2, decision: ResolutionDecision,
+        capacity: CapacityEvidence, now: datetime, evidence: UsageEvidenceV2, qualified: dict[str, str] | None,
+    ) -> _WorkerPoolReservation | None:
+        ranked = rank_worker_account_profiles(
+            snapshot, evidence, self._profiles, decision, principal_id=self._principal_id, now=now,
+        )
+        for account_id, profile in ranked:
+            effective_profile = profile
+            if qualified is not None:
+                binding = qualified.get(profile.profile_id)
+                if binding is None:
+                    continue
+                effective_profile = replace(profile, credential_binding_id=binding)
+            quota = current_account_quota(evidence, account_id=profile.metered_account_id, now=now)
+            if quota is None or capacity.expires_at_utc > quota.expires_at:
+                continue
+            selected = self._claim_worker_account(
+                account_id, capacity, profile=effective_profile, registered_profile=profile,
+            )
+            if selected is not None:
+                return selected
+        return None
+
+    def _claim_worker_account(
+        self, account_id: str, capacity_evidence: CapacityEvidence, *,
+        profile: ProfileBinding | None = None, registered_profile: ProfileBinding | None = None,
+        gemini_selection: AgentStartGeminiSelection | None = None,
+    ) -> _WorkerPoolReservation | None:
+        if gemini_selection is None:
+            if type(profile) is not ProfileBinding or type(registered_profile) is not ProfileBinding:
+                _fail("root_worker_account_binding_unverified")
+            account_digest = self._digest("account", account_id)
+            profile_digest = self._digest("profile", profile.profile_id, profile.credential_binding_id)
+        else:
+            from the_hive.fleet_worker_credential_enrollment import gemini_worker_account_digest
+
+            validate_agent_start_gemini_selection(gemini_selection, principal_id=self._principal_id)
+            account_digest = profile_digest = gemini_worker_account_digest(gemini_selection)
+        reservation = AccountReservation(
+            reservation_id=token_hex(16), account_binding_digest=account_digest,
+            profile_binding_digest=profile_digest, provider_adapter_id=self.adapter_id,
+            capacity_evidence=capacity_evidence, lease_revision=capacity_evidence.evidence_revision,
+            evidence_revision=capacity_evidence.evidence_revision,
+            fencing_token=str(capacity_evidence.fencing_token), fence_epoch=capacity_evidence.fence_epoch,
+            expires_at_utc=capacity_evidence.expires_at_utc,
+        )
+        claim = self._sessions.claim(account_id)
+        if claim is None:
+            return None
+        return _WorkerPoolReservation(
+            account_id, profile, registered_profile, claim, reservation, gemini_selection,
+        )
 
     @staticmethod
     def _digest(kind: str, *fields: str) -> str:
@@ -5058,7 +5311,11 @@ class _RootWorkerUsageProvider(_NonTransferable):
         home_fd: int, home: DirectoryIdentity, *, mcs_pair: str,
     ) -> _StagedV1CanaryAuth:
         with self.lease_account_binding(allocator, lease, receipt) as (binding, _):
-            if type(authority) is not CodexUsageCredentialAuthority:
+            if (
+                type(authority) is not CodexUsageCredentialAuthority
+                or type(binding.profile) is not ProfileBinding
+                or binding.gemini_selection is not None
+            ):
                 raise RootSystemBusError("root_worker_account_binding_unverified")
             _validate_openai_profile_batch(qualifications)
             matches = [
@@ -5163,10 +5420,17 @@ class _RootWorkerUsageProvider(_NonTransferable):
 
                     def resolve(package: WorkPackage) -> tuple[WorkerResolutionEvidenceV2, bool]:
                         with self._registry._lease_current_snapshot() as snapshot:
+                            usage = self._read_usage()
+                            now = datetime.now(UTC)
+                            routes, enrolled = self._qualified_gemini_routes(snapshot, now)
+                            self._offered_gemini_routes = tuple(
+                                row for row in routes if self._sessions.worker_account_available(row.account_id)
+                            )
                             return resolve_worker_assignment(
-                                package, policy, classes, models, snapshot, self._read_usage(),
+                                package, policy, classes, models, snapshot, usage,
                                 self._sessions.free_worker_profiles(self._profiles),
-                                principal_id=self._principal_id, now=datetime.now(UTC),
+                                principal_id=self._principal_id, now=now,
+                                gemini_routes=self._offered_gemini_routes, gemini_enrollments=enrolled,
                             ), False
             elif dispatched:
                 scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
@@ -5362,7 +5626,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     type(session) is not _RootManagedAgentSession
                     or session.worker_permissions != permissions
                     or not _pid1_fd_valid(session.worker_cgroup_fd)
-                    or session.thread.selection != AgentStartCodexSelection(worker.model, worker.reasoning)
+                    or session.thread.selection != (
+                        selection.gemini_selection or AgentStartCodexSelection(worker.model, worker.reasoning)
+                    )
                 ):
                     _fail("root_worker_project_start_unverified")
                 use = session.worker_use
@@ -5448,7 +5714,10 @@ class _RootWorkerUsageProvider(_NonTransferable):
             type(session) is not _RootManagedAgentSession
             or session.confirm_worker_exit is not None
             or session.collect_review is not None
-            or session.thread.review_workspace
+            or (
+                type(session.thread) is not _RootManagedGeminiWorker
+                and session.thread.review_workspace
+            )
             or not _pid1_fd_valid(session.worker_cgroup_fd)
             or not callable(session.observe_worker_family_end)
             or not callable(finish)
@@ -5510,14 +5779,32 @@ class _RootWorkerUsageProvider(_NonTransferable):
             ):
                 raise RootSystemBusError("root_worker_account_binding_unverified")
             with self._registry._lease_current_snapshot() as snapshot:
-                eligible = rank_worker_account_profiles(
-                    snapshot, self._read_usage(), self._profiles, worker.resolution_evidence.decision,
-                    principal_id=self._principal_id, now=datetime.now(UTC),
-                )
-                if (binding.account_id, binding.registered_profile) not in eligible:
-                    _fail("root_worker_model_evidence_changed")
+                gemini = binding.gemini_selection
+                if gemini is None:
+                    eligible = rank_worker_account_profiles(
+                        snapshot, self._read_usage(), self._profiles, worker.resolution_evidence.decision,
+                        principal_id=self._principal_id, now=datetime.now(UTC),
+                    )
+                    if (binding.account_id, binding.registered_profile) not in eligible:
+                        _fail("root_worker_model_evidence_changed")
+                else:
+                    routes = self._current_gemini_candidates(
+                        snapshot, datetime.now(UTC), model=worker.model, reasoning=worker.reasoning,
+                        registry_advanced=True,
+                    )
+                    if (
+                        snapshot.generation != registry_generation
+                        or (worker.model, worker.reasoning) != (gemini.model, gemini.reasoning)
+                        or not any(
+                            row.account_id == gemini.account_id
+                            and row.credential_binding_id == gemini.credential_binding_id
+                            and lease.expires_at_utc <= row.expires_at
+                            for row in routes
+                        )
+                    ):
+                        _fail("root_worker_model_evidence_changed")
             yield _PreparedRootWorkerSelection(
-                worker, registry_generation, permissions, binding.profile, reference,
+                worker, registry_generation, permissions, binding.profile, reference, binding.gemini_selection,
             ), binding
 
 
@@ -6014,7 +6301,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                 raise RootSystemBusError("root_agent_stdio_binding_invalid")
         relay = stdio.openai_relay
         if relay is not None:
-            self._require_stdio_openai_relay(binding, stdio, relay)
+            self._require_stdio_relay(binding, stdio, relay)
+        elif getattr(binding, "gemini_selection", None) is not None:
+            _fail("root_agent_gemini_scope_invalid")
         listener = lease_v1_stdio_listener(
             stdio.directory,
             stdio.group_id,
@@ -6027,9 +6316,11 @@ class _RootAgentStartAttempt(_NonTransferable):
             return listener
         return self._lease_launcher_stdio(binding, stdio, relay, listener)
 
-    def _require_stdio_openai_relay(
+    def _require_stdio_relay(
         self, binding: PendingStartBinding, stdio: _RootV1StdioHandoff, relay: OpenAICanaryRelayBinding,
     ) -> None:
+        gemini = getattr(binding, "gemini_selection", None) is not None
+        denied = "root_agent_gemini_scope_invalid" if gemini else "root_agent_openai_scope_invalid"
         relay_deadline = self._deadline_ns
         if stdio.worker_relay_deadline_ns is not None:
             relay_deadline = stdio.worker_relay_deadline_ns
@@ -6038,22 +6329,37 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or type(relay_deadline) is not int
                 or relay_deadline < self._deadline_ns
             ):
-                _fail("root_agent_openai_scope_invalid")
+                _fail(denied)
         if (
             type(relay) is not OpenAICanaryRelayBinding
+            or relay.upstream is not (RelayUpstream.GEMINI if gemini else RelayUpstream.OPENAI)
             or type(self._source) is not _RootRegistryAgentStartSource
-            or not self._source.allows_openai_relay(
-                binding.logical_principal_id, stdio.worker_permissions,
-            )
             or relay.deadline_ns != relay_deadline
             or type(stdio.native_executable_mode) is not int
             or stdio.native_executable_mode not in (0o555, 0o755)
-            or type(stdio.staged_auth_sha256) is not str
-            or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
             or relay.release_manifest_sha256
             != sha256(encode_control_release_v2(binding.release)).hexdigest()
         ):
-            _fail("root_agent_openai_scope_invalid")
+            _fail(denied)
+        if gemini:
+            if (
+                not relay.managed
+                or stdio.worker_project is None
+                or type(stdio.worker_permissions) is not WorkerPermissionReceipt
+                or stdio.staged_auth_sha256 is not None
+                or stdio.review_assignment is not None
+                or relay.worker_principal_id != binding.logical_principal_id
+                or relay.worker_mcs_pair != binding.identity.mcs_pair
+                or relay.teamlead_slot is not None
+                or not self._source.allows_gemini_worker_relay(binding, stdio.worker_permissions)
+            ):
+                _fail(denied)
+        elif (
+            not self._source.allows_openai_relay(binding.logical_principal_id, stdio.worker_permissions)
+            or type(stdio.staged_auth_sha256) is not str
+            or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
+        ):
+            _fail(denied)
         approval = self._activation_binding
         if relay.managed:
             if (
@@ -6063,7 +6369,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or relay.boot_id != _control2_boot_id()
                 or self._managed_check is None
             ):
-                _fail("root_agent_openai_scope_invalid")
+                _fail(denied)
             self._managed_check()
         elif (
             getattr(self, "_managed", False)
@@ -6073,7 +6379,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             or relay.activation_id != approval.activation_id
             or relay.boot_id != approval.boot_id
         ):
-            _fail("root_agent_openai_scope_invalid")
+            _fail(denied)
         encode_openai_canary_relay_binding(relay)
 
     @contextmanager
@@ -6125,7 +6431,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         if (
             binding.snapshot_generation != snapshot.generation
             or binding.logical_principal_id != source._selection.principal.principal_id
-            or binding.codex_selection != selection
+            or (binding.gemini_selection or binding.codex_selection) != selection
         ):
             _fail("root_worker_project_start_unverified")
 
@@ -6208,6 +6514,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 worker_principal_id=stdio.logical_principal_id if stdio.worker_project is not None else None,
                 worker_write_roots=stdio.worker_project[1].write_roots if stdio.worker_project is not None else (),
                 teamlead_slot=teamlead_slot,
+                gemini_selection=binding.gemini_selection,
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -6243,6 +6550,9 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._require_active()
         credentials = post.main_process.pid, post.agent_uid, post.agent_gid
         if stdio.openai_relay is not None:
+            if envelope.gemini_selection is not None:
+                # The launcher's ready marker can arrive immediately after the relay grant.
+                stream.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             allow_prequalified_v1_proxy(
                 stream,
                 credentials,
@@ -6288,6 +6598,42 @@ class _RootAgentStartAttempt(_NonTransferable):
             with self._effect_guard():
                 self._observer._process.require_alive(pidfd)
                 yield
+
+    def _start_managed_transport(
+        self, stream: socket.socket, post: Pid1PostStart, pidfd: int,
+        envelope: AgentStartEnvelope, mcs_pair: str, worker_workspace: NativeWorkerWorkspace | None,
+        worker_cgroup_fd: int | None,
+    ) -> NativeCodexManagedThread | _RootManagedGeminiWorker:
+        stdio = self._stdio
+        credentials = (post.main_process.pid, post.agent_uid, post.agent_gid)
+        if envelope.gemini_selection is not None:
+            if (
+                worker_workspace is None
+                or stdio.openai_relay is None
+                or stdio.openai_relay.upstream is not RelayUpstream.GEMINI
+                or self._managed_resume_thread_id is not None
+                or not _pid1_fd_valid(worker_cgroup_fd)
+            ):
+                _fail("root_agent_gemini_scope_invalid")
+            from the_hive.fleet_gemini_worker_stream import confirm_gemini_worker_ready
+
+            confirm_gemini_worker_ready(
+                stream, credentials, agent_pidfd=pidfd, deadline_ns=self._deadline_ns,
+                cancelled=self._stdio_cancelled,
+            )
+            return _RootManagedGeminiWorker(envelope.gemini_selection)
+        return start_managed_thread(
+            stream, credentials, envelope.codex_selection, mcs_pair,
+            agent_id=envelope.principal.agent_id,
+            resume_thread_id=self._managed_resume_thread_id,
+            deadline_ns=self._deadline_ns,
+            cancelled=self._stdio_cancelled,
+            authorize=partial(self._authorize_native_request, stream, pidfd),
+            review_workspace=stdio.review_assignment is not None,
+            worker_workspace=worker_workspace,
+            defer_worker_executor=worker_workspace is not None,
+            teamlead_worker_orders=stdio.review_assignment is None and worker_workspace is None,
+        )
 
     def _run_prepared(
         self,
@@ -6351,17 +6697,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                                         _fail("root_agent_managed_cleanup_unconfirmed")
                                     worker_cgroup_fd = os.dup(group)
                                     handoff.callback(os.close, worker_cgroup_fd)
-                            thread = start_managed_thread(
-                                stream, credentials, envelope.codex_selection, mcs_pair,
-                                agent_id=envelope.principal.agent_id,
-                                resume_thread_id=self._managed_resume_thread_id,
-                                deadline_ns=self._deadline_ns,
-                                cancelled=self._stdio_cancelled,
-                                authorize=partial(self._authorize_native_request, stream, pidfd),
-                                review_workspace=stdio.review_assignment is not None,
-                                worker_workspace=worker_workspace,
-                                defer_worker_executor=worker_workspace is not None,
-                                teamlead_worker_orders=stdio.review_assignment is None and worker_workspace is None,
+                            thread = self._start_managed_transport(
+                                stream, post, pidfd, envelope, mcs_pair, worker_workspace, worker_cgroup_fd,
                             )
                             self._check_started_stdio(stream, pidfd)
                             owned_stream = handoff.enter_context(stream.dup())
@@ -8779,7 +9116,7 @@ def _start_managed_v1_pool_attempt(
     activity: RootRuntimeActivityOwnership,
     *,
     listener: socket.socket,
-    staged: _StagedV1CanaryAuth,
+    staged: _StagedV1CanaryAuth | None,
     relay_assets: tuple[_ControlReleaseHostAssetPin, ...],
     runtime_directory: DirectoryIdentity,
     broker_group: int,
@@ -8797,6 +9134,10 @@ def _start_managed_v1_pool_attempt(
     ):
         _fail("root_agent_openai_scope_invalid")
     prepared = source._binding
+    if type(prepared) is not PendingStartBinding:
+        _fail("root_agent_openai_scope_invalid")
+    gemini = prepared.gemini_selection is not None
+    mcs_pair = prepared.identity.mcs_pair
     view = source._runner_view
     teamlead_slot = source._teamlead_slot
     isolated_relay = worker_project is not None or teamlead_slot is not None
@@ -8828,26 +9169,36 @@ def _start_managed_v1_pool_attempt(
         _fail("root_worker_project_start_unverified")
     start_deadline_ns = deadline_ns if worker_start_deadline_ns is None else worker_start_deadline_ns
     if (
-        type(staged) is not _StagedV1CanaryAuth
-        or type(prepared) is not PendingStartBinding
-        or prepared.logical_principal_id.startswith("dw-") != (worker_project is not None)
+        prepared.logical_principal_id.startswith("dw-") != (worker_project is not None)
         or type(view) is not _Pid1UnitViewAttestation
         or prepared.release is not service._release
         or view.release is not prepared.release
+        or type(native_executable_mode) is not int
+        or native_executable_mode not in (0o555, 0o755)
+    ):
+        _fail("root_agent_gemini_scope_invalid" if gemini else "root_agent_openai_scope_invalid")
+    if gemini:
+        if (
+            staged is not None
+            or worker_project is None
+            or type(worker_permissions) is not WorkerPermissionReceipt
+            or not source.allows_gemini_worker_relay(prepared, worker_permissions)
+        ):
+            _fail("root_agent_gemini_scope_invalid")
+    elif (
+        type(staged) is not _StagedV1CanaryAuth
         or not source.allows_openai_relay(prepared.logical_principal_id, worker_permissions)
         or (
             staged.profile != ProfileCredentialBinding(source._profile.profile_id, source._profile.credential_binding_id)
             and (teamlead_slot is None or source._teamlead_auth is not staged)
         )
         or staged.home != prepared.home
-        or staged.mcs_pair != prepared.identity.mcs_pair
+        or staged.mcs_pair != mcs_pair
         or not _valid_v1_auth_digests(staged.auth_sha256, staged.account_sha256)
-        or type(native_executable_mode) is not int
-        or native_executable_mode not in (0o555, 0o755)
     ):
         _fail("root_agent_openai_scope_invalid")
     if isolated_relay:
-        unit = agent_unit_name_for_mcs(staged.mcs_pair)
+        unit = agent_unit_name_for_mcs(mcs_pair)
         worker_overlay = _worker_openai_drop_in_path(unit)
         if view.profile.unit_name != unit or tuple(spec.path for spec in view.profile.drop_ins) not in (
             (worker_overlay,),
@@ -8872,7 +9223,7 @@ def _start_managed_v1_pool_attempt(
     @contextmanager
     def authorize_submission() -> Iterator[None]:
         require_current_start()
-        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
+        _verify_root_review_view(runtime_fd, mcs_pair, review_assignment)
         yield
 
     process = _NativePid1ProcessOperations()
@@ -8889,9 +9240,9 @@ def _start_managed_v1_pool_attempt(
         )
         if observed_runtime != runtime_directory:
             _fail("root_review_project_view_unbound")
-        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
+        _verify_root_review_view(runtime_fd, mcs_pair, review_assignment)
         review_input = (
-            _read_root_review_input(runtime_fd, staged.mcs_pair, review_assignment)
+            _read_root_review_input(runtime_fd, mcs_pair, review_assignment)
             if review_assignment is not None else None
         )
         selected_relay_assets = tuple(
@@ -8917,7 +9268,7 @@ def _start_managed_v1_pool_attempt(
         )
         observer._check_owner(start_deadline_ns)
         pin = observer.qualify_unit_release_pin(
-            None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=start_deadline_ns,
+            None, prepared.release, view.profile, mcs_pair, deadline_ns=start_deadline_ns,
         )
         stop_worker = None
         if isolated_relay:
@@ -8950,15 +9301,16 @@ def _start_managed_v1_pool_attempt(
             )
         else:
             relay_units = qualify_worker_openai_boot_units(
-                staged.mcs_pair, selected_relay_assets, **relay_options,
+                mcs_pair, selected_relay_assets, **relay_options,
             )
             relay_context = _lease_openai_relay(
                 proof.request_id, view.boot_id, release_digest, relay_units,
                 runtime_directory, broker_group, deadline_ns=deadline_ns,
                 manager=manager, managed=True,
                 worker_principal_id=prepared.logical_principal_id if worker_project is not None else None,
-                worker_mcs_pair=staged.mcs_pair if worker_project is not None else None,
+                worker_mcs_pair=mcs_pair if worker_project is not None else None,
                 teamlead_slot=teamlead_slot,
+                upstream=RelayUpstream.GEMINI if gemini else RelayUpstream.OPENAI,
             )
         relay = lifetime.enter_context(relay_context)
         attempt = _RootAgentStartAttempt(
@@ -8967,7 +9319,7 @@ def _start_managed_v1_pool_attempt(
             deadline_ns=start_deadline_ns, listener=listener,
             stdio=_RootV1StdioHandoff(
                 runtime_directory, broker_group, prepared.logical_principal_id, relay,
-                native_executable_mode, staged.auth_sha256,
+                native_executable_mode, staged.auth_sha256 if staged is not None else None,
                 review_assignment=review_assignment,
                 worker_project=worker_project,
                 worker_permissions=worker_permissions,
@@ -8986,7 +9338,7 @@ def _start_managed_v1_pool_attempt(
                     if worker_project is not None:
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
                         executor_listener = lifetime.enter_context(
-                            lease_worker_executor_listener(runtime_fd, staged.mcs_pair, broker_group),
+                            lease_worker_executor_listener(runtime_fd, mcs_pair, broker_group),
                         )
                         session.worker_use = proof.bind_project_runtime(
                             prepared_worker_use, session, binding=prepared,
@@ -9000,10 +9352,10 @@ def _start_managed_v1_pool_attempt(
                         session.teamlead_scope = proof.repository_id, proof.principal_id
                     if review_assignment is not None:
                         session.verify_review_view = partial(
-                            _verify_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                            _verify_root_review_view, runtime_fd, mcs_pair, review_assignment,
                         )
                         session.retire_review_view = partial(
-                            _retire_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                            _retire_root_review_view, runtime_fd, mcs_pair, review_assignment,
                         )
                         session.review_input = review_input
                     session.retain_launch_resources(lifetime)
@@ -10173,6 +10525,8 @@ def _serve_installed_regular_v1(
                 expires: int,
                 project_rollback: ExitStack,
             ) -> dict[str, str]:
+                from the_hive.fleet_gemini_worker_evidence import read_root_gemini_routes
+
                 with registry._lease_current_snapshot() as snapshot:
                     profiles = registered_worker_account_profiles(snapshot)
                 approval = sessions.read_worker_assignment(
@@ -10187,6 +10541,7 @@ def _serve_installed_regular_v1(
                     ),
                     approval.worker_id,
                     release=release,
+                    read_gemini_routes=partial(read_root_gemini_routes, registry),
                 )
                 projected: tuple[UseLease, WorkerStartProjection, bytes] | None = None
 
@@ -10242,7 +10597,11 @@ def _serve_installed_regular_v1(
                     binding = PendingStartBinding(
                         release, selection.registry_generation, worker.principal_id, projection.home_projection,
                         auth.home, sha256(attempt.home_receipt.encode()).hexdigest(), 65534, 65534, executable,
-                        AgentStartCodexSelection(worker.model, worker.reasoning),
+                        codex_selection=(
+                            AgentStartCodexSelection(worker.model, worker.reasoning)
+                            if selection.gemini_selection is None else None
+                        ),
+                        gemini_selection=selection.gemini_selection,
                     )
                     with (
                         _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd,
@@ -10258,7 +10617,8 @@ def _serve_installed_regular_v1(
                         )
                         session = _start_managed_v1_pool_attempt(
                             service, source, proof, origin_pidfd, expires, require_gateway_owner, activity,
-                            listener=listener, staged=auth, relay_assets=relay_assets,
+                            listener=listener, staged=auth if selection.gemini_selection is None else None,
+                            relay_assets=relay_assets,
                             runtime_directory=runtime, broker_group=broker_group,
                             native_executable_mode=inputs["executable_mode"], worker_project=workspace,
                             worker_permissions=selection.permissions, prepared_worker_use=lease,
@@ -10273,6 +10633,13 @@ def _serve_installed_regular_v1(
                         proof.require_current(running=True)
                         _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
                         yield
+
+                    if isinstance(session.thread, _RootManagedGeminiWorker):
+                        session.collect_worker = partial(
+                            _collect_managed_gemini_worker, session, worker, request.order, approval.package.objective,
+                            registry=registry, release=release, deadline_ns=expires, authorize=authorize_task,
+                        )
+                        return session
 
                     credentials = (
                         session.process.main_process.pid, session.process.agent_uid, session.process.agent_gid,

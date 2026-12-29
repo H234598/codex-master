@@ -91,10 +91,11 @@ def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypat
     events = []
 
     def serve(
-        *, expected_agent_namespace_cookie, deadline_ns, cancelled, ready, stopping
+        *, expected_agent_namespace_cookie, deadline_ns, cancelled, ready, stopping, upstream
     ):
         assert expected_agent_namespace_cookie == binding.agent_namespace_cookie
         assert deadline_ns == (None if managed else binding.deadline_ns)
+        assert upstream is relay.RelayUpstream.OPENAI
         assert not cancelled.is_set()
         assert not stopping()
         assert events == ["restricted"]
@@ -122,6 +123,55 @@ def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypat
     assert relay.main(binding.release_manifest_sha256) == 0
     assert events == ["restricted", "validated", "ready"]
     assert signal.getsignal(signal.SIGTERM) is previous
+
+
+def test_gemini_scope_requires_a_worker_and_preserves_its_deadline(
+    binding, monkeypatch
+):
+    with pytest.raises(relay.CanaryProxyError, match="relay_binding_invalid"):
+        relay.encode_openai_canary_relay_binding(
+            replace(binding, upstream=relay.RelayUpstream.GEMINI)
+        )
+    binding = replace(
+        binding,
+        managed=True,
+        worker_principal_id="dw-" + "7" * 32,
+        worker_mcs_pair="c1,c9",
+        upstream=relay.RelayUpstream.GEMINI,
+    )
+    raw = relay.encode_openai_canary_relay_binding(binding)
+    observed = {}
+    monkeypatch.setattr(relay, "restrict_relay_to_tls_port", lambda: None)
+    monkeypatch.setattr(relay, "_read_systemd_binding", lambda **_kwargs: raw)
+    monkeypatch.setattr(
+        relay,
+        "serve_activated_openai_canary_attempt",
+        lambda **kwargs: observed.update(kwargs),
+    )
+
+    assert relay.main(binding.release_manifest_sha256, worker_mcs_pair="c1,c9") == 0
+    assert observed["upstream"] is relay.RelayUpstream.GEMINI
+    assert observed["deadline_ns"] == binding.deadline_ns
+    with pytest.raises(relay.CanaryProxyError, match="relay_binding_out_of_scope"):
+        relay._decode_binding(
+            raw, binding.release_manifest_sha256, worker_mcs_pair="c1,c10"
+        )
+
+
+def test_codex_start_rejects_gemini_relay_credential(binding):
+    from the_hive.fleet_root_system_bus import (
+        RootSystemBusError,
+        _RootAgentStartAttempt,
+    )
+
+    start = object.__new__(_RootAgentStartAttempt)
+    start._deadline_ns = binding.deadline_ns
+    with pytest.raises(RootSystemBusError, match="root_agent_openai_scope_invalid"):
+        start._require_stdio_relay(
+            None,
+            SimpleNamespace(worker_relay_deadline_ns=None),
+            replace(binding, upstream=relay.RelayUpstream.GEMINI),
+        )
 
 
 def test_unqualified_credential_never_claims_socket(monkeypatch, capsys):

@@ -1181,7 +1181,10 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
             account = reservation._binding_input()
             assert seen_allocator is allocator
             assert lease is account.lease and receipt is account.receipt
-            yield SimpleNamespace(account_id="account-worker", profile=selected_profile), reservation._binding_reference()
+            binding = SimpleNamespace(
+                account_id="account-worker", profile=selected_profile, gemini_selection=None,
+            )
+            yield binding, reservation._binding_reference()
 
         def materialize(owner, entry, profile, home_fd, home, *, mcs_pair):
             assert owner is authority and entry == qualification

@@ -54,6 +54,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
     AgentStartCodexSelection,
     AgentStartExecutablePin,
+    AgentStartGeminiSelection,
     ChpbMessageKind,
     DirectoryIdentity,
     encode_chpb_message,
@@ -1724,7 +1725,9 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
               "worker", "worker_profile_drift", "worker_receipt_drift",
               "worker_without_view", "worker_without_relay", "teamlead_with_worker_view",
               "worker_shorter_start", "worker_wrong_relay_deadline",
-              "worker_shorter_relay_deadline", "teamlead_with_worker_deadline"],
+              "worker_shorter_relay_deadline", "teamlead_with_worker_deadline",
+              "worker_gemini", "worker_gemini_openai_relay", "worker_gemini_staged_auth",
+              "worker_gemini_wrong_mcs", "worker_gemini_wrong_credential"],
 )
 def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drift, tmp_path, request):
     deadline = monotonic_ns() + 10_000_000_000
@@ -1737,7 +1740,11 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
     expected_relay_deadline = start_deadline - 1 if drift == "worker_shorter_relay_deadline" else deadline
     boot = "00000000-0000-0000-0000-000000000001"
     worker = drift is not None and drift.startswith("worker")
+    gemini = drift is not None and drift.startswith("worker_gemini")
     principal = ("dw-" if worker else "tl-") + "1" * 32
+    gemini_selection = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    ) if gemini else None
     worker_project = None
     if (worker and drift != "worker_without_view") or drift == "teamlead_with_worker_view":
         descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
@@ -1755,13 +1762,22 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
     relay = system_bus.OpenAICanaryRelayBinding(
         "a" * 32, boot, release_sha, 17, relay_deadline, managed=True,
     )
+    if gemini:
+        relay = replace(
+            relay, worker_principal_id=principal,
+            worker_mcs_pair="c1,c9" if drift == "worker_gemini_wrong_mcs" else MCS,
+            upstream=(
+                system_bus.RelayUpstream.OPENAI if drift == "worker_gemini_openai_relay"
+                else system_bus.RelayUpstream.GEMINI
+            ),
+        )
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
     attempt._managed = True
     attempt._managed_request = ("b" if drift == "request" else "a") * 32
     checked = []
     attempt._managed_check = lambda: checked.append(True)
     attempt._source = object.__new__(system_bus._RootRegistryAgentStartSource)
-    attempt._source._profile = profile_binding(
+    attempt._source._profile = None if gemini else profile_binding(
         profile_id="GPT1_API" if drift == "profile" else "GPT2" if worker else "GPT1",
     )
     attempt._source._teamlead_slot = None
@@ -1777,6 +1793,7 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
             system_bus.WorkerPermissionReceipt("b" * 64, 413) if drift == "worker_receipt_drift" else permissions,
             profile_binding(profile_id="GPT3") if drift == "worker_profile_drift" else attempt._source._profile,
             row.lease_binding_reference,
+            gemini_selection,
         )
     attempt._activation_binding = object() if drift == "boot_approval" else None
     attempt._deadline_ns = start_deadline
@@ -1784,12 +1801,19 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
     attempt._stdio_cancelled = Event()
     attempt._stdio = system_bus._RootV1StdioHandoff(
         DirectoryIdentity(1, 2, 0o40750), 17, principal,
-        None if drift == "worker_without_relay" else relay, 0o755, "e" * 64,
+        None if drift == "worker_without_relay" else relay, 0o755,
+        None if gemini and drift != "worker_gemini_staged_auth" else "e" * 64,
         worker_project=worker_project,
         worker_permissions=permissions,
         worker_relay_deadline_ns=expected_relay_deadline if separate_deadlines else None,
     )
-    pending = SimpleNamespace(logical_principal_id=principal, release=SPEC)
+    if drift == "worker_gemini_wrong_credential":
+        gemini_selection = replace(gemini_selection, credential_binding_id="hmac-sha256:" + "b" * 64)
+    pending = SimpleNamespace(
+        logical_principal_id=principal, release=SPEC,
+        identity=SimpleNamespace(mcs_pair=MCS), gemini_selection=gemini_selection,
+        codex_selection=None,
+    )
     sentinel = object()
     monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: "" if drift == "boot" else boot)
     def open_stdio(*_args, deadline_ns, **_kwargs):
@@ -1801,18 +1825,127 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
         system_bus._RootAgentStartAttempt, "_lease_launcher_stdio",
         lambda _self, _binding, _stdio, _relay, listener: listener,
     )
-    if drift in {None, "worker", "worker_shorter_start"}:
+    if drift in {None, "worker", "worker_shorter_start", "worker_gemini"}:
         assert attempt._lease_stdio(pending) is sentinel
         assert checked == [True]
     else:
         expected = (
             "root_agent_stdio_binding_invalid"
             if drift in {"worker_without_view", "worker_without_relay", "teamlead_with_worker_view"}
-            else "root_agent_openai_scope_invalid"
+            else "root_agent_gemini_scope_invalid" if gemini else "root_agent_openai_scope_invalid"
         )
         with pytest.raises(system_bus.RootSystemBusError, match=expected):
             attempt._lease_stdio(pending)
         assert not checked
+
+
+def test_gemini_collector_receives_cancellation_and_retains_result(monkeypatch, tmp_path):
+    from functools import partial
+    from the_hive import fleet_gemini_worker_evidence, fleet_gemini_worker_stream
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+    principal_id = "dw-" + "7" * 32
+    worker = SimpleNamespace(principal_id=principal_id, ticket_id="ticket-gemini")
+    selection = system_bus.AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    )
+    use = UseLease(
+        "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 9, 10, 1),
+        principal_id, "worker-request", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+    )
+    session = SimpleNamespace(
+        thread=system_bus._RootManagedGeminiWorker(selection), worker_use=use, stream=object(), pidfd=9,
+        process=SimpleNamespace(
+            main_process=SimpleNamespace(pid=17), agent_uid=1000, agent_gid=1000, invocation_id="a" * 32,
+        ),
+    )
+    order = object()
+    cancelled = Event()
+    retained = []
+
+    def client(channel, credentials, actual, **kwargs):
+        assert (channel, credentials, actual) == (session.stream, (17, 1000, 1000), selection)
+        assert kwargs["cancelled"] is cancelled
+        return SimpleNamespace(finish=lambda: retained.append("finished"))
+
+    def run_turn(objective, **kwargs):
+        assert objective == "Read the title"
+        assert kwargs["model"] == selection.model
+        return "Title"
+
+    def quota(_registry, actual, *, read_legacy_key, running_worker):
+        assert actual == selection and running_worker == (principal_id, worker.ticket_id)
+        return SimpleNamespace(run_gemini_pool_turn=run_turn)
+
+    def retain(actual, lease, answer, **kwargs):
+        assert (actual, lease, kwargs["order"]) == (worker, use, order)
+        retained.append(answer.text)
+
+    monkeypatch.setattr(fleet_gemini_worker_stream, "GeminiWorkerStreamClient", client)
+    monkeypatch.setattr(fleet_gemini_worker_evidence, "root_gemini_quota_service", quota)
+    collect = partial(
+        system_bus._collect_managed_gemini_worker, session, worker, order, "Read the title",
+        registry=SimpleNamespace(retain_worker_answer=retain), release=SPEC,
+        deadline_ns=monotonic_ns() + 5_000_000_000, authorize=nullcontext,
+    )
+    collect(cancelled)
+    assert retained == ["Title", "finished"]
+
+
+@pytest.mark.parametrize("drift", (None, "credential", "account", "model", "profile", "generation"))
+def test_root_gemini_selection_uses_the_current_worker_grant_and_enrollment(monkeypatch, drift):
+    from the_hive import fleet_worker_credential_enrollment as enrollment
+    from the_hive.fleet_registry import AuthKind, FleetAccountV2, LimitState, Provider, SecretState
+    from test_dynamic_worker_coordinator import _build_harness
+
+    principal = "dw-" + "7" * 32
+    selected = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    )
+    harness = _build_harness(principal_id=principal)
+    harness.port.coordinate(harness.ticket, harness.carrier)
+    original = harness.registry.snapshot
+    (row,) = original.runtime_principals
+    worker = replace(
+        row, model="gemini-3.5-flash-lite" if drift == "model" else selected.model,
+        reasoning=selected.reasoning,
+    )
+    account = FleetAccountV2(
+        selected.account_id, "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
+        SecretState.CONFIGURED, LimitState.READY, drift != "account", None, None, None,
+    )
+    snapshot = replace(original, accounts=(account,), runtime_principals=(worker,))
+    permission = system_bus.WorkerPermissionReceipt("d" * 64, 413)
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._registry = SimpleNamespace(_state=SimpleNamespace(_read_private_bytes_locked=lambda *_a, **_kw: b"ledger"))
+    source._profile = profile_binding() if drift == "profile" else None
+    source._binding = PendingStartBinding(
+        SPEC, snapshot.generation, principal,
+        BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4),
+        DirectoryIdentity(1, 2, 0o40700), "e" * 64, 65534, 65534, _EXECUTABLE,
+        None, gemini_selection=selected,
+    )
+    source._selection = system_bus._PreparedRootWorkerSelection(
+        worker, snapshot.generation + (drift == "generation"), permission,
+        source._profile, worker.lease_binding_reference, selected,
+    )
+
+    def grant(current, ledger, principal_id, receipt):
+        assert (current, ledger, principal_id, receipt) == (snapshot, b"ledger", principal, permission)
+        return worker
+
+    monkeypatch.setattr(system_bus, "require_worker_project_start", grant)
+    monkeypatch.setattr(
+        enrollment, "_read_gemini_enrollments_locked",
+        lambda registry: (
+            b"fixture", {account.account_id: selected.credential_binding_id} if drift != "credential" else {},
+        ),
+    )
+    if drift is None:
+        assert source.require_worker_selection(snapshot) == selected
+    else:
+        with pytest.raises(system_bus.RootSystemBusError, match="root_worker_project_start_unverified"):
+            source.require_worker_selection(snapshot)
 
 
 @pytest.mark.parametrize("drift", [None, "symlink", "not_mounted", "wrong_parent", "writable", "inode", "label"])
@@ -2235,6 +2368,107 @@ def test_worker_pool_uses_enabled_accounts_with_dormant_teamleaders():
     ):
         changed = replace(snapshot, accounts=(account, ineligible))
         assert system_bus.registered_worker_account_profiles(changed) == (expected,)
+
+
+@pytest.mark.parametrize("drift", (None, "occupied", "rotated_key", "stale_proof", "new_registry", "not_offered"))
+def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(monkeypatch, drift):
+    from the_hive.agent_resolver import (
+        AgentClassPolicy, ModelPolicy, ResolutionRequest, build_selection_offer, resolve_agent_selection,
+    )
+    from the_hive.fleet_registry import AuthKind, FleetAccountV2, LimitState, Provider, SecretState
+    from the_hive import fleet_worker_credential_enrollment as enrollment
+    from the_hive import runtime_account_allocator as allocation
+    from the_hive.worker_model_resolution import QualifiedGeminiWorkerRoute
+    from test_dynamic_worker_coordinator import _build_harness
+    from test_runtime_account_allocator import _central_ticket
+
+    principal = "dw-" + "7" * 32
+    model = "gemini-3.1-flash-lite"
+    classes = (AgentClassPolicy("worker.research", "ephemeral", ("ephemeral",), ("gemini",), "low", "high", ("read",)),)
+    models = (ModelPolicy(model, "gemini", 20, ("low", "high"), ("read",)),)
+    options = dict(classes=classes, models=models, available_models={model})
+    decision = resolve_agent_selection(ResolutionRequest("read", "simple"), **options)
+    offer = build_selection_offer(**options)
+    ticket = _central_ticket(
+        allocation, resolution_decision=decision, selection_offer=offer, resolver_offer_generation=offer.generation,
+    )
+    accounts = tuple(FleetAccountV2(
+        name, "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+    ) for name in ("gemini-a", "gemini-b"))
+    snapshot = replace(registry_snapshot(), accounts=accounts, runtime_principals=())
+    registry = SimpleNamespace(_lease_current_snapshot=lambda: nullcontext(snapshot))
+    now = datetime.now(UTC)
+    enrolled = {row.account_id: "hmac-sha256:" + digit * 64 for row, digit in zip(accounts, ("a", "b"), strict=True)}
+    routes = tuple(QualifiedGeminiWorkerRoute(
+        row.account_id, enrolled[row.account_id], model, "low", snapshot.generation, now - timedelta(minutes=1),
+        now + timedelta(minutes=2),
+    ) for row in accounts)
+    current_routes = routes
+    monkeypatch.setattr(enrollment, "_read_gemini_enrollments_locked", lambda _: (b"fixture", enrolled))
+
+    with closing(system_bus._RootManagedPoolSessions(reconciled_host())) as sessions:
+        provider = system_bus._RootWorkerUsageProvider(
+            registry, sessions, lambda: pytest.fail("Gemini must not require Codex Usage"),
+            (), principal,
+            read_gemini_routes=lambda value: tuple(replace(row, registry_generation=value.generation) for row in current_routes),
+        )
+        provider._offered_gemini_routes = routes[:1] if drift == "not_offered" else routes
+        provider._capacity_deadline_ns = monotonic_ns() + 30_000_000_000
+        capacity = provider._issue_worker_capacity(ticket)
+        assert capacity.provider_adapter_id == "hive-gemini-worker"
+
+        @contextmanager
+        def guard(deadline, *, qualify_profiles):
+            assert deadline == provider._capacity_deadline_ns
+            assert not qualify_profiles
+            yield None
+
+        monkeypatch.setattr(provider, "_lease_worker_capacity", guard)
+        if drift == "rotated_key":
+            enrolled.clear()
+        if drift == "stale_proof":
+            current_routes = tuple(replace(row, expires_at=now) for row in routes)
+        if drift == "new_registry":
+            snapshot = replace(snapshot, generation=snapshot.generation + 1)
+        if drift == "not_offered":
+            current_routes = routes[1:]
+        occupied = sessions.claim(accounts[0].account_id) if drift == "occupied" else None
+        provider.bind_allocation_ticket(ticket)
+        allocator = allocation.RuntimeAccountAllocator(provider)
+        if drift not in (None, "occupied"):
+            with pytest.raises(allocation.AllocationDenied):
+                allocator.allocate(ticket, capacity)
+            assert not sessions._reservations
+            return
+        lease = allocator.allocate(ticket, capacity)
+        receipt = allocator.issue_lease_binding_receipt(lease, ticket, capacity)
+        with provider.lease_account_binding(allocator, lease, receipt) as (binding, reference):
+            selected = binding.gemini_selection
+            assert selected.account_id == accounts[1 if occupied else 0].account_id
+            assert binding.profile is binding.registered_profile is None
+            assert lease.account_binding_digest == enrollment.gemini_worker_account_digest(selected)
+        harness = _build_harness(principal_id=principal)
+        harness.port.coordinate(harness.ticket, harness.carrier)
+        (row,) = harness.registry.snapshot.runtime_principals
+        worker = replace(
+            row, model=selected.model, reasoning=selected.reasoning,
+            lease_binding_reference=reference, reservation_lease_binding_reference=reference,
+        )
+        snapshot = replace(snapshot, generation=snapshot.generation + 1, runtime_principals=(worker,))
+        pin = system_bus.WorkerPermissionReceipt("d" * 64, 413)
+        with provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin) as (prepared, bound):
+            assert prepared.gemini_selection == selected and prepared.permissions == pin
+            assert bound is binding
+        enrolled.pop(selected.account_id)
+        with pytest.raises(system_bus.RootSystemBusError, match="root_worker_model_evidence_changed"):
+            with provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin):
+                pytest.fail("an enrollment was removed before launch")
+        allocator.revoke(lease, "confirmed-pre-start-rejection")
+        assert allocator.revocation_confirmed(lease)
+        if occupied:
+            assert sessions.release(accounts[0].account_id, occupied)
+        assert not sessions._reservations
 
 
 @pytest.mark.parametrize(
@@ -3442,6 +3676,7 @@ def test_worker_start_deadline_uses_the_earlier_account_lease(monkeypatch):
         "worker", "worker_stale_auth", "worker_queen_proof",
         "worker_wrong_peer", "worker_without_overlay", "worker_grant_changed",
         "worker_lease_expired", "worker_lease_elapsed_during_relay",
+        "worker_gemini", "worker_gemini_codex_home",
     ),
 )
 def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeypatch, tmp_path, role):
@@ -3454,6 +3689,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     overlay = system_bus._worker_openai_drop_in_path(UNIT)
     scoped_teamlead = role.startswith("scoped_teamlead")
     is_worker = role.startswith("worker")
+    gemini = role.startswith("worker_gemini")
     drop_ins = () if role in {"teamlead", "worker_without_overlay", "scoped_teamlead_without_overlay"} else (SimpleNamespace(path=overlay),)
     profile_view = SimpleNamespace(
         unit_name=UNIT, fragment=SimpleNamespace(path="/fixture/worker.service"), drop_ins=drop_ins,
@@ -3471,13 +3707,17 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     )
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
     principal = ("dw-" if is_worker else "tl-") + "1" * 32
+    gemini_selection = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    ) if gemini else None
     identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
     source._binding = PendingStartBinding(
         SPEC, GENERATION, principal, identity, home, "e" * 64, 65534, 65534, _EXECUTABLE,
-        AgentStartCodexSelection("gpt-6.2-sol", "low"),
+        None if gemini else AgentStartCodexSelection("gpt-6.2-sol", "low"),
+        gemini_selection=gemini_selection,
     )
     source._runner_view = view
-    source._profile = system_bus.ProfileBinding(profile_id, staging.profile.binding_id)
+    source._profile = None if gemini else system_bus.ProfileBinding(profile_id, staging.profile.binding_id)
     source._teamlead_slot = None
     if scoped_teamlead:
         source = system_bus._RootRegistryAgentStartSource(
@@ -3507,6 +3747,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         (row,) = harness.registry.snapshot.runtime_principals
         source._selection = system_bus._PreparedRootWorkerSelection(
             row, GENERATION, worker_permissions, source._profile, row.lease_binding_reference,
+            gemini_selection,
         )
         if role != "worker_queen_proof":
             authorize = system_bus._ManagedWorkerStartAuthorization.from_grant
@@ -3534,6 +3775,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         worker_principal_id=principal if worker_project is not None else None,
         worker_mcs_pair=MCS if worker_project is not None else None,
         teamlead_slot=source._teamlead_slot,
+        upstream=system_bus.RelayUpstream.GEMINI if gemini else system_bus.RelayUpstream.OPENAI,
     )
     legacy_asset = "/usr/lib/systemd/system/the-hive-v1-openai-relay.service"
     worker_assets = system_bus._WORKER_OPENAI_RELAY_PATHS
@@ -3601,6 +3843,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             assert kwargs["managed"] and kwargs["managed_request"] == proof.request_id
             assert kwargs["deadline_ns"] == (worker_start_deadline or deadline)
             assert kwargs["stdio"].openai_relay == relay_binding
+            assert kwargs["stdio"].staged_auth_sha256 == (None if gemini else staging.auth_sha256)
             assert kwargs["stdio"].worker_project == worker_project
             assert kwargs["stdio"].worker_relay_deadline_ns == (deadline if is_worker else None)
 
@@ -3625,6 +3868,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         assert options.get("worker_mcs_pair") == relay_binding.worker_mcs_pair
         assert options.get("worker_principal_id") == relay_binding.worker_principal_id
         assert options.get("teamlead_slot") == relay_binding.teamlead_slot
+        assert options.get("upstream", system_bus.RelayUpstream.OPENAI) is relay_binding.upstream
         events.append("relay open")
         if role == "worker_grant_changed":
             # Simulate the reserved Worker row disappearing after the first
@@ -3668,7 +3912,8 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     def run_start():
         return system_bus._start_managed_v1_pool_attempt(
             broker, source, proof, 9, deadline, lambda: None, activity,
-            listener=object(), staged=staging, relay_assets=assets, runtime_directory=directory,
+            listener=object(), staged=None if role == "worker_gemini" else staging,
+            relay_assets=assets, runtime_directory=directory,
             broker_group=36, native_executable_mode=0o755, worker_project=worker_project,
             worker_permissions=worker_permissions, prepared_worker_use=prepared_use,
             worker_start_deadline_ns=worker_start_deadline,
@@ -3693,6 +3938,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     monkeypatch.setattr(system_bus._ManagedWorkerStartAuthorization, "bind_project_runtime", bind_worker)
     denial_reasons = {
         "worker_stale_auth": "root_agent_openai_scope_invalid",
+        "worker_gemini_codex_home": "root_agent_gemini_scope_invalid",
         "worker_queen_proof": "root_worker_project_start_unverified",
         "worker_wrong_peer": "root_worker_project_start_unverified",
         "worker_without_overlay": "pid1_worker_openai_overlay_unverified",
@@ -3717,14 +3963,14 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     result = run_start()
     assert result is session
     assert verified_assets == expected_assets
-    if role == "worker":
+    if is_worker:
         assert session.observe_worker_family_end(deadline) is True
         assert session.worker_use is bound_use
     else:
         assert session.observe_worker_family_end is None
     assert events == [
         "observe opened", "jobs opened", "relay opened", "relay open", "runner started",
-        *(["executor socket open", "worktree bound"] if role == "worker" else []),
+        *(["executor socket open", "worktree bound"] if is_worker else []),
         "attempt released", "jobs closed", "observe closed",
     ]
     assert len(runtime_fds) == 1
@@ -3733,7 +3979,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     with pytest.raises(OSError):
         os.fstat(runtime_fds[0])
     ended = ["relay stopped", "relay closed"]
-    if role == "worker":
+    if is_worker:
         ended.insert(0, "executor socket closed")
     assert events[-len(ended):] == ended
 
@@ -4464,14 +4710,20 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
     ]
 
 
-@pytest.mark.parametrize("role", ("v1", "scoped_teamlead", "wrong_profile"))
+@pytest.mark.parametrize("role", ("v1", "scoped_teamlead", "wrong_profile", "gemini_worker"))
 def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, role):
     unit = "the-hive-home-broker.service"
     invocation = "a" * 32
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    gemini = role == "gemini_worker"
     slot = (
-        None if role == "v1" else system_bus.ManagedTeamleadSlot("tl-" + "7" * 32, "BW_Work", "c1,c9")
+        None if role == "v1" or gemini
+        else system_bus.ManagedTeamleadSlot("tl-" + "7" * 32, "BW_Work", "c1,c9")
     )
+    principal = "dw-" + "7" * 32 if gemini else "v1" if slot is None else slot.principal_id
+    gemini_selection = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+    ) if gemini else None
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
     source._teamlead_slot = slot
     source._profile = profile_binding(profile_id="GPT1" if role == "wrong_profile" or slot is None else slot.profile_id)
@@ -4482,7 +4734,10 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, r
         "c" * 64,
         17,
         monotonic_ns() + 10**9,
-        managed=slot is not None, teamlead_slot=slot,
+        managed=slot is not None or gemini, teamlead_slot=slot,
+        worker_principal_id=principal if gemini else None,
+        worker_mcs_pair="c1,c9" if gemini else None,
+        upstream=system_bus.RelayUpstream.GEMINI if gemini else system_bus.RelayUpstream.OPENAI,
     )
     attempt._deadline_ns = relay.deadline_ns
     own = SimpleNamespace(
@@ -4529,6 +4784,8 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, r
         assert prepared.activation_id == relay.activation_id
         assert prepared.executable is executable
         assert prepared.teamlead_slot == slot
+        assert prepared.gemini_selection == gemini_selection
+        assert prepared.worker_principal_id == (principal if gemini else None)
         observed.append("credential")
         yield
         observed.append("removed")
@@ -4540,11 +4797,14 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, r
 
     executable = AgentStartExecutablePin("/usr/local/bin/codex-native", "f" * 64)
     binding = SimpleNamespace(
-        identity=SimpleNamespace(mcs_pair="c1,c9"), executable=executable
+        identity=SimpleNamespace(mcs_pair="c1,c9"), executable=executable,
+        gemini_selection=gemini_selection,
     )
     stdio = system_bus._RootV1StdioHandoff(
         DirectoryIdentity(1, 2, 0o40750), 17,
-        "v1" if slot is None else slot.principal_id, relay, 0o755,
+        principal, relay, 0o755,
+        worker_project=(DirectoryIdentity(8, 41, 0o40750), SimpleNamespace(write_roots=()))
+        if gemini else None,
     )
     monkeypatch.setenv("INVOCATION_ID", invocation)
     monkeypatch.setattr(system_bus, "pidfs_identity", lambda fd: (11, 19))

@@ -43,6 +43,9 @@ from the_hive.worker_spawn_ledger import (
 )
 
 MAX_DOCUMENT_BYTES = 1024 * 1024
+MAX_FLEET_SECRET_BYTES = 16 * 1024
+GEMINI_CREDENTIAL_BINDING_DOMAIN = b"codex-master:gemini-credential-binding:v1\0"
+GEMINI_MODEL_ID_RE = re.compile(r"gemini-[a-z0-9]+(?:[.-][a-z0-9]+)*\Z")
 MAX_ACCOUNTS = 64
 MAX_SERIES = 64
 MAX_RUNTIME_PRINCIPALS = 64

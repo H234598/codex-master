@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from functools import partial
 import ipaddress
 import json
 import os
@@ -12,6 +13,8 @@ from time import monotonic_ns
 import pytest
 
 from the_hive import fleet_openai_canary_proxy as proxy
+from the_hive.fleet_gemini_worker import open_gemini_worker_relay
+from the_hive.fleet_runners import generate_gemini_worker_content
 
 
 def _request(authority=b"chatgpt.com:443", headers=b""):
@@ -244,12 +247,13 @@ def test_activation_binds_the_independent_agent_namespace(monkeypatch, scope):
                 return listener_cookie
             return actual_cookie(sock)
 
-        def serve(supplied, *, deadline_ns, cancelled, ready, stopping):
+        def serve(supplied, *, deadline_ns, cancelled, ready, stopping, upstream):
             assert supplied is listener
             assert deadline_ns > monotonic_ns()
             assert not cancelled.is_set()
             assert ready is None
             assert stopping is None
+            assert upstream is proxy.RelayUpstream.OPENAI
             seen.append("serve")
 
         monkeypatch.setattr(proxy, "_lease_systemd_activated_socket", claim)
@@ -273,7 +277,10 @@ def test_activation_binds_the_independent_agent_namespace(monkeypatch, scope):
 
 
 @contextmanager
-def _relay(monkeypatch, *, resolve=_no_upstream, dial=_no_upstream, seconds=2):
+def _relay(
+    monkeypatch, *, resolve=_no_upstream, dial=_no_upstream, seconds=2,
+    upstream=proxy.RelayUpstream.OPENAI,
+):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen(1)
@@ -289,6 +296,7 @@ def _relay(monkeypatch, *, resolve=_no_upstream, dial=_no_upstream, seconds=2):
             deadline_ns=monotonic_ns() + int(seconds * 1e9),
             cancelled=cancelled,
             resolve=resolve,
+            upstream=upstream,
         )
         try:
             yield client, result, cancelled
@@ -558,8 +566,15 @@ def test_fragmented_tls_records_relay_original_bytes_and_owner_closes(monkeypatc
             assert upstream.fileno() == -1
 
 
+@pytest.mark.parametrize(
+    ("scope", "hostname"),
+    (
+        (proxy.RelayUpstream.OPENAI, "chatgpt.com"),
+        (proxy.RelayUpstream.GEMINI, "generativelanguage.googleapis.com"),
+    ),
+)
 def test_real_tls_round_trip_keeps_certificate_and_data_end_to_end(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, scope, hostname
 ):
     cert = tmp_path / "cert.pem"
     key = tmp_path / "key.pem"
@@ -576,9 +591,9 @@ def test_real_tls_round_trip_keeps_certificate_and_data_end_to_end(
             "-days",
             "1",
             "-subj",
-            "/CN=chatgpt.com",
+            f"/CN={hostname}",
             "-addext",
-            "subjectAltName=DNS:chatgpt.com",
+            f"subjectAltName=DNS:{hostname}",
             "-keyout",
             str(key),
             "-out",
@@ -591,6 +606,7 @@ def test_real_tls_round_trip_keeps_certificate_and_data_end_to_end(
     server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server.load_cert_chain(cert, key)
     client_context = ssl.create_default_context(cafile=str(cert))
+    client_context.minimum_version = ssl.TLSVersion.TLSv1_2
     upstream, remote = socket.socketpair()
 
     def dial(address, _deadline, _cancelled):
@@ -600,6 +616,26 @@ def test_real_tls_round_trip_keeps_certificate_and_data_end_to_end(
 
     def serve_tls():
         with server.wrap_socket(remote, server_side=True) as peer:
+            if scope is proxy.RelayUpstream.GEMINI:
+                with peer.makefile("rb") as stream:
+                    assert (
+                        stream.readline()
+                        == b"POST /v1beta/models/gemini-3-flash:generateContent HTTP/1.1\r\n"
+                    )
+                    headers = {}
+                    while (line := stream.readline()) != b"\r\n":
+                        assert line
+                        name, _, value = line.partition(b":")
+                        headers[name.lower()] = value.strip()
+                    assert headers[b"host"] == hostname.encode()
+                    assert headers[b"x-goog-api-key"] == b"fixture-key"
+                    assert json.loads(stream.read(int(headers[b"content-length"]))) == {
+                        "contents": []
+                    }
+                peer.sendall(
+                    b'HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{"ok":true}'
+                )
+                return
             assert peer.recv(4096) == b"synthetic request"
             peer.sendall(b"synthetic response")
             peer.unwrap().close()
@@ -608,19 +644,60 @@ def test_real_tls_round_trip_keeps_certificate_and_data_end_to_end(
         remote.settimeout(2)
         remote_result = worker.submit(serve_tls)
         with _relay(
-            monkeypatch, resolve=lambda *_: ("2606:4700::1111",), dial=dial
+            monkeypatch,
+            resolve=lambda *_: ("2606:4700::1111",),
+            dial=dial,
+            upstream=scope,
         ) as (client, result, _):
-            client.sendall(_request())
-            _status(client)
-            with client_context.wrap_socket(
-                client, server_hostname="chatgpt.com"
-            ) as tls:
-                assert tls.getpeercert()["subjectAltName"] == (("DNS", "chatgpt.com"),)
-                tls.sendall(b"synthetic request")
-                assert tls.recv(4096) == b"synthetic response"
-                tls.unwrap().close()
+            if scope is proxy.RelayUpstream.GEMINI:
+                monkeypatch.setenv("NO_PROXY", "*")
+                monkeypatch.setenv("HTTPS_PROXY", "http://unused.invalid:1")
+
+                def connect(address, _timeout, _source_address):
+                    assert address == proxy.OPENAI_CANARY_LISTEN_ADDRESS
+                    return client
+
+                monkeypatch.setattr(socket, "create_connection", connect)
+                response = generate_gemini_worker_content(
+                    {"contents": []},
+                    model="gemini-3-flash",
+                    secret="fixture-key",
+                    opener=partial(
+                        open_gemini_worker_relay, tls_context=client_context
+                    ),
+                    timeout_seconds=2,
+                )
+                assert response == {"ok": True}
+            else:
+                client.sendall(_request(f"{hostname}:443".encode("ascii")))
+                _status(client)
+                with client_context.wrap_socket(
+                    client, server_hostname=hostname
+                ) as tls:
+                    assert tls.getpeercert()["subjectAltName"] == (("DNS", hostname),)
+                    tls.sendall(b"synthetic request")
+                    assert tls.recv(4096) == b"synthetic response"
+                    tls.unwrap().close()
             remote_result.result(2)
             assert result.result(2) is None
+
+
+@pytest.mark.parametrize(
+    ("scope", "unauthorized"),
+    (
+        (proxy.RelayUpstream.OPENAI, b"generativelanguage.googleapis.com:443"),
+        (proxy.RelayUpstream.GEMINI, b"chatgpt.com:443"),
+        (proxy.RelayUpstream.GEMINI, b"aiplatform.googleapis.com:443"),
+    ),
+)
+def test_provider_scope_rejects_other_destinations_before_resolution(
+    monkeypatch, scope, unauthorized
+):
+    with _relay(monkeypatch, upstream=scope) as (client, result, _):
+        client.sendall(_request(unauthorized))
+        with pytest.raises(proxy.CanaryProxyError, match="connect_invalid"):
+            result.result(2)
+        _assert_closed(client)
 
 
 def test_native_dial_uses_validated_numeric_address_and_fixed_https_port(monkeypatch):

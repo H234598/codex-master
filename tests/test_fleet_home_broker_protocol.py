@@ -10,6 +10,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartGeminiSelection,
     AgentStartHomePreparation,
     CANONICAL_AGENT_HOME,
     CHPB_PROTOCOL,
@@ -685,6 +686,7 @@ def test_agent_start_contract_types_are_frozen_slotted_and_scalar_only():
         "environment",
         "home_preparation",
         "codex_selection",
+        "gemini_selection",
     )
 
 
@@ -800,6 +802,39 @@ def test_private_worker_envelope_preserves_bound_codex_selection(model, reasonin
     else:
         with pytest.raises(ChpbValidationError):
             encode_chpb_message(worker_envelope)
+
+
+def test_private_gemini_start_wire_is_exclusive_and_worker_only():
+    original = agent_start_envelope()
+    worker = "dw-" + "7" * 32
+    selected = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3-flash", "low",
+    )
+    envelope = dataclasses.replace(
+        original, codex_selection=None, gemini_selection=selected,
+        principal=dataclasses.replace(original.principal, agent_id=worker),
+        expected=dataclasses.replace(original.expected, agent_id=worker),
+        identity=dataclasses.replace(original.identity, agent_id=worker),
+    )
+    wire = encode_chpb_message(envelope)
+    assert decode_chpb_message(wire) == envelope
+    document = json.loads(wire)
+    assert "codex_selection" not in document
+    assert document["gemini_selection"]["credential_binding_id"] == selected.credential_binding_id
+    document["codex_selection"] = {"model": "gpt-6-sol", "reasoning": "low"}
+    with pytest.raises(ChpbValidationError) as error:
+        decode_chpb_message((json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode())
+    assert error.value.code is ChpbValidationCode.UNKNOWN_FIELD
+    with pytest.raises(ChpbValidationError):
+        encode_chpb_message(dataclasses.replace(original, codex_selection=None, gemini_selection=selected))
+    for rejected in (
+        dataclasses.replace(selected, account_id="../foreign"),
+        dataclasses.replace(selected, model="gpt-6-sol"),
+        dataclasses.replace(selected, reasoning="ultra"),
+        dataclasses.replace(selected, credential_binding_id="unverified"),
+    ):
+        with pytest.raises(ChpbValidationError):
+            encode_chpb_message(dataclasses.replace(envelope, gemini_selection=rejected))
 
 
 @pytest.mark.parametrize(
