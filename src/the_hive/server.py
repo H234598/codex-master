@@ -7139,10 +7139,13 @@ def _native_codex_turn_model(stream, before: os.stat_result) -> str | None:
     tail = _native_transcript_tail(stream, before)
     if tail is None:
         return None
-    for line in reversed(tail.split(b"\n")):
-        if b'"turn_context"' not in line:
-            continue
-        record = json.loads(line)
+    # Find candidate lines backwards without copying all unrelated tool output.
+    end = len(tail)
+    while (marker := tail.rfind(b'"turn_context"', 0, end)) >= 0:
+        start = tail.rfind(b"\n", 0, marker) + 1
+        line_end = tail.find(b"\n", marker)
+        end = start
+        record = json.loads(tail[start:line_end])
         if isinstance(record, dict) and record.get("type") == "turn_context":
             context = record.get("payload")
             model = context.get("model") if isinstance(context, dict) else None
