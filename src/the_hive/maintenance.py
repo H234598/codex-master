@@ -809,17 +809,26 @@ def _validate_private_parent_chain(path: Path) -> None:
             raise MaintenanceError("private_parent_untrusted")
 
 
-def _allocated_bytes(root: Path) -> int:
-    entries = _tree_manifest(root, skip_git=True)
+def _allocated_bytes(root: Path, entries: list[dict[str, Any]]) -> int:
+    """Measure the observed files without hashing their contents a second time."""
     total = 0
     for entry in entries:
-        if entry.get("kind") != "file":
+        path = entry["path"]
+        if entry["kind"] != "file" or path == ".git" or path.startswith(".git/"):
             continue
         try:
-            info = (root / entry["path"]).lstat()
+            info = (root / path).lstat()
         except OSError as exc:
             raise MaintenanceError("source_changed") from exc
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size != entry["size"]
+            or stat.S_IMODE(info.st_mode) != entry["mode"]
+            or info.st_uid != entry["uid"]
+            or info.st_gid != entry["gid"]
+            or info.st_mtime_ns != entry["mtime_ns"]
+        ):
             raise MaintenanceError("source_changed")
         total += info.st_blocks * 512
     return total
@@ -1288,7 +1297,7 @@ def _archive_candidate(
         current_manifest_digest = hashlib.sha256(
             _json_bytes(current_entries)
         ).hexdigest()
-        allocated_now = _allocated_bytes(source)
+        allocated_now = _allocated_bytes(source, current_entries)
     except (OSError, MaintenanceError) as exc:
         os.close(source_fd)
         raise MaintenanceError("candidate_source_unavailable") from exc
@@ -1550,7 +1559,7 @@ def archive_temporary_candidate(
     try:
         current_entries = _tree_manifest(source)
         digest = hashlib.sha256(_json_bytes(current_entries)).hexdigest()
-        allocated = _allocated_bytes(source)
+        allocated = _allocated_bytes(source, current_entries)
         producer = next(
             (
                 item
@@ -2364,23 +2373,26 @@ def scan_candidates(
                     reasons.append("native_reference_active")
                 if not reasons and ended_at is not None:
                     age = now - ended_at
+                    entries = None
                     if age >= policy.inactive_seconds:
                         reasons.append("inactive_5_days")
                     else:
                         if age >= policy.large_inactive_seconds:
-                            allocated = _allocated_bytes(canonical)
+                            entries = _tree_manifest(canonical, skip_git=True)
+                            allocated = _allocated_bytes(canonical, entries)
                         if allocated is not None and allocated >= policy.large_bytes:
                             reasons.append("large_inactive_3_days")
                         else:
                             reasons.append("below_inactivity_threshold")
                     if "below_inactivity_threshold" not in reasons:
                         common, _admin = _git_layout(canonical, binding)
-                        entries = _tree_manifest(canonical, skip_git=True)
+                        if entries is None:
+                            entries = _tree_manifest(canonical, skip_git=True)
                         source_manifest_digest = hashlib.sha256(
                             _json_bytes(entries)
                         ).hexdigest()
                         if allocated is None:
-                            allocated = _allocated_bytes(canonical)
+                            allocated = _allocated_bytes(canonical, entries)
                         _tree_manifest(common)
                         source_fd, source_info, source_mount = _open_tree(canonical)
                         os.close(source_fd)
@@ -2457,7 +2469,7 @@ def scan_candidates(
                                 archive_root=archive_root,
                                 binding=binding,
                                 last_use_ended_at=ended_at,
-                                allocated_bytes=_allocated_bytes(temp_path),
+                                allocated_bytes=_allocated_bytes(temp_path, entries),
                                 source_identity=temp_identity,
                                 source_manifest_sha256=digest,
                                 temporary=True,
