@@ -1020,14 +1020,23 @@ class NativeServiceGenerationTest(unittest.TestCase):
             interpreter.argv[1:] = ["--recover-worker-project"]
             with (
                 patch.object(native_mcp_service, "_current_release_guard") as verify,
-                patch.object(native_mcp_service, "_recover_quarantined_worker_project") as recover,
+                patch.object(native_mcp_service, "_recover_worker_project") as recover,
                 patch("builtins.print"),
             ):
                 read.side_effect = [raw, b"bound recovery request"]
                 self.assertEqual(native_mcp_service.main(), 0)
                 verify.return_value.return_value.__enter__.assert_called_once()
                 read.assert_called_with(Path("/run/credentials/fixture"), "native-mcp-worker-return")
-                recover.assert_called_once_with(native_mcp_service._parse_service_config(raw), b"bound recovery request")
+                recover.assert_called_once_with(
+                    native_mcp_service._parse_service_config(raw), b"bound recovery request", ended=False,
+                )
+                recover.reset_mock()
+                interpreter.argv[1:] = ["--recover-ended-worker-project"]
+                read.side_effect = [raw, b"bound recovery request"]
+                self.assertEqual(native_mcp_service.main(), 0)
+                recover.assert_called_once_with(
+                    native_mcp_service._parse_service_config(raw), b"bound recovery request", ended=True,
+                )
                 self.assertEqual(serve.call_count, 2)
 
     def test_operator_recovery_requires_the_original_broker_and_its_label(self) -> None:
@@ -1074,13 +1083,14 @@ class NativeServiceGenerationTest(unittest.TestCase):
                 patch.object(project, "lease_worker_operator_image", return_value=nullcontext(Path("/verified-image"))),
             ):
                 if case == "original":
-                    service._recover_quarantined_worker_project(generation, b"request")
+                    service._recover_worker_project(generation, b"request")
                     decode.assert_called_once_with(b"request", allow_retired_pending=True)
                     owner_check.assert_called_once_with(request.lease, 30)
                     self.assertTrue(return_once.call_args.kwargs["retire_quarantine"])
+                    self.assertFalse(return_once.call_args.kwargs["retire_ended"])
                 else:
                     with self.assertRaisesRegex(NativeBindingError, "native_worker_return_owner_unverified"):
-                        service._recover_quarantined_worker_project(generation, b"request")
+                        service._recover_worker_project(generation, b"request")
                     return_once.assert_not_called()
 
     def test_release_precheck_uses_the_attested_root_installer(self) -> None:

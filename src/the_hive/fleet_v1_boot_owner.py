@@ -163,7 +163,7 @@ from the_hive.worker_spawn_ledger import (
     CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureOriginV1, WorkerPermissionReceipt,
     WorkerSpawnLedger, WorkerSpawnTicketV2, worker_quarantine_has_a3_journal,
 )
-from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state as _decode_worker_ledger
+from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH, _decode_state as _decode_worker_ledger
 from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease, WorkerUseCompletion
 from the_hive.native_worker_project_owner import WorkerProjectReturn
 
@@ -1711,11 +1711,14 @@ def _require_retired_worker_slot(pid1_root: int, mcs_pair: str) -> None:
 def return_worker_project_once(
     raw: bytes, *,
     finish: Callable[[WorkerProjectReturn, Callable[[int, bytes], None]], bytes],
-    require_broker: Callable[[], None], deadline_ns: int, retire_quarantine: bool = False,
+    require_broker: Callable[[], None], deadline_ns: int,
+    retire_quarantine: bool = False, retire_ended: bool = False,
 ) -> bytes:
     from time import time
     from the_hive.runtime_process import WorkerServiceScopeIdentity
 
+    if retire_quarantine and retire_ended:
+        root._fail("root_worker_project_return_unverified")
     release, request = _decode_worker_return_order(raw, allow_retired_pending=retire_quarantine)
     lease = request.lease
     scope = lease.runtime_scope
@@ -1740,17 +1743,26 @@ def return_worker_project_once(
                 next((row for row in ledger.registry_intents if row.ticket_id == worker.ticket_id), None),
             )
             quarantined = worker_quarantine_has_a3_journal(ticket, ledger.failure_journals)
+            phases = (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+            if retire_ended:
+                phases += (SpawnPhase.STOPPED,)
             if (
                 (retire_quarantine and not quarantined)
-                or (not quarantined and ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED))
+                or (not quarantined and ticket.phase not in phases)
+                or (retire_ended and (
+                    request.bound is None or quarantined
+                    or any(row.ticket_id == ticket.ticket_id for row in ledger.failure_journals)
+                ))
                 or ticket.work_package_id != lease.assignment_id
                 or ticket.request_id != teamlead_assignment_request_id(lease.session_id)
                 or intent.project_permissions != request.permissions
             ):
                 root._fail("root_worker_project_return_unverified")
+            if retire_ended:
+                WorkerSpawnLedger._require_terminal_binding(ticket)
             if request.bound is None:
                 _require_retired_worker_slot(authority.pid1_root, request.mcs_pair)
-            elif quarantined:
+            elif quarantined or retire_ended:
                 RuntimeEndEvidence.observe(lease, now=int(time()))
 
             def restore(source: int, plan: bytes) -> None:
@@ -1779,11 +1791,16 @@ def return_worker_project_once(
                 root._fail("root_worker_project_return_unverified")
             if request.bound is None:
                 _require_retired_worker_slot(authority.pid1_root, request.mcs_pair)
-        if retire_quarantine:
+        if retire_quarantine or retire_ended:
+            completion = WorkerUseCompletion._issue(lease)
             require_broker()
-            registry.retire_completed_worker(
-                worker, WorkerUseCompletion._issue(lease), recover_quarantined=True,
-            )
+            if retire_ended:
+                store = WorkerSpawnLedgerStore(registry._state._root, expected_lock_identity=registry._lock_identity)
+                store.complete_returned_worker(
+                    ticket, intent, completion, principal_id=worker.principal_id, require_owner=require_broker,
+                )
+            require_broker()
+            registry.retire_completed_worker(worker, completion, recover_quarantined=retire_quarantine)
         return result
 
 

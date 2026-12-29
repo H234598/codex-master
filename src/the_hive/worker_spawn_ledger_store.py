@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 import os
 import re
 from dataclasses import dataclass, replace
@@ -38,7 +38,9 @@ from the_hive.worker_spawn_ledger import (
     _TEAMLEAD_ASSIGNMENT_PREFIX,
     _initial_compensation_status,
     _require_failure_journal_for_phase,
+    teamlead_assignment_request_id,
 )
+from the_hive.worktree_lifecycle import WorkerUseCompletion
 
 _LEDGER_PATH = PurePosixPath("worker-spawn-ledger.json")
 _MAX_COUNTER = (1 << 63) - 1
@@ -727,6 +729,49 @@ class WorkerSpawnLedgerStore(SpawnLedgerStatePort):
     def _require_owner_process(self) -> None:
         if self._process != os.getpid():
             raise WorkerSpawnLedgerStoreError("spawn_ledger_unavailable")
+
+    def complete_returned_worker(
+        self, ticket: WorkerSpawnTicketV2, intent: WorkerRegistryIntentV1,
+        completion: WorkerUseCompletion, *, principal_id: str, require_owner: Callable[[], None],
+    ) -> None:
+        """Close the regular terminal phases after the operator returned the bound lease."""
+        phases = (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED, SpawnPhase.STOPPED)
+        if (
+            type(completion) is not WorkerUseCompletion
+            or not completion.confirms(completion.lease)
+            or completion.lease.runtime_scope is None
+            or completion.lease.assignment_id != ticket.work_package_id
+            or completion.lease.principal_id != principal_id
+            or ticket.request_id != teamlead_assignment_request_id(completion.lease.session_id)
+            or ticket.ticket_id != intent.ticket_id
+            or ticket.fence_epoch != intent.fence_epoch
+            or intent.project_permissions is None
+            or ticket.phase not in phases
+        ):
+            raise WorkerSpawnLedgerStoreError("spawn_ledger_candidate_invalid")
+        WorkerSpawnLedger._require_terminal_binding(ticket)
+        successors = tuple(
+            replace(ticket, phase=phase, ledger_revision=LedgerRevision(ticket.ledger_revision.value + offset))
+            for offset, phase in enumerate(phases[phases.index(ticket.phase):])
+        )
+        for expected, successor in zip(successors, successors[1:]):
+            require_owner()
+            state = self.read()
+            current = next((row for row in state.tickets if row.ticket_id == ticket.ticket_id), None)
+            if (
+                current not in successors
+                or intent not in state.registry_intents
+                or any(row.ticket_id == ticket.ticket_id for row in state.failure_journals)
+            ):
+                raise WorkerSpawnLedgerStoreError("spawn_ledger_candidate_invalid")
+            if current == expected:
+                updated = replace(
+                    state, state_revision=LedgerRevision(state.state_revision.value + 1),
+                    tickets=tuple(successor if row == current else row for row in state.tickets),
+                )
+                require_owner()
+                if not self.compare_and_swap(state.state_revision, updated):
+                    raise WorkerSpawnLedgerStoreError("spawn_ledger_write_unconfirmed")
 
     def _read_bytes(self) -> bytes:
         return self._state.read_private_bytes(
