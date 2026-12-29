@@ -302,6 +302,16 @@ def launch_prepared_gemini(
         signal_gemini_worker_ready,
     )
 
+    def verify_home() -> None:
+        with _lease_broker_claim(expected, responder, verify_responder, deadline_ns) as attested:
+            _validate_v2_launch_inputs(expected, attested, pins)
+            with _lease_v2_path(
+                agent_start_home_path_for_mcs(expected.mcs_pair), {attested.fd}, program=False,
+            ) as home:
+                _check_v2_home(attested.fd, home, expected.home_directory, pins)
+                # The separate executable pin is consumed by the project executor owner.
+                _check_v2_python_interpreter(os.stat("/proc/self/exe"), os.stat("/usr/bin/python3"))
+
     selection = expected.gemini_selection
     try:
         _remaining_agent_start_ns(deadline_ns)
@@ -314,15 +324,10 @@ def launch_prepared_gemini(
             or type(allow_writes) is not bool
         ):
             raise LauncherError("agent start Gemini preparation is invalid")
-        with _lease_broker_claim(expected, responder, verify_responder, deadline_ns) as attested:
-            _validate_v2_launch_inputs(expected, attested, pins)
-            with _lease_v2_path(
-                agent_start_home_path_for_mcs(expected.mcs_pair), {attested.fd}, program=False,
-            ) as home:
-                _check_v2_home(attested.fd, home, expected.home_directory, pins)
-                # The verified release launcher stays in this interpreter.
-                # The separate executable pin is consumed by the project executor owner.
-                _check_v2_python_interpreter(os.stat("/proc/self/exe"), os.stat("/usr/bin/python3"))
+        # The Claim transport requires a cooperative I/O thread. Join it before
+        # restricting the launcher's own thread and entering the provider stream.
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            threads.submit(verify_home).result()
 
         tls = ssl.create_default_context(
             cafile=f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"
