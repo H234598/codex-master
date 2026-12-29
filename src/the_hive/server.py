@@ -43251,13 +43251,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "worker_order_deliver",
-        "description": "Deliver a published Worker order to its already running managed Teamleiterin.",
+        "description": "Deliver a published Worker order to its running Teamleiterin, or request its retained answer.",
         "inputSchema": {
             "type": "object",
             "required": ["request_id", "teamlead_id"],
             "properties": {
                 "request_id": text_schema(32),
                 "teamlead_id": text_schema(35),
+                "answer_only": {"type": "boolean", "default": False},
             },
             "additionalProperties": False,
         },
@@ -44815,7 +44816,7 @@ def handle_rpc(
                 requester = _SUPERVISED_MCP_REQUESTER.get()
                 if not requester or not _is_isolated_queen_home(home) or not _queen_process_role_for_mcp(home, requester):
                     raise AgentError("native_assignment_queen_required")
-                delivery = QueenWorkerDelivery(args["request_id"], args["teamlead_id"])
+                delivery = QueenWorkerDelivery(args["request_id"], args["teamlead_id"], args.get("answer_only", False))
                 with lease_installed_gateway_start_control(worker_delivery=delivery) as gateway:
                     delivered = gateway.start_dynamic_teamlead() if gateway is not None else {}
                 payload = {

@@ -4319,7 +4319,7 @@ class _RootManagedAgentSession(_NonTransferable):
     teamlead_scope: tuple[str, str] | None = None
     delivery_fd: int | None = None
     pending_delivery: _TeamleadDelivery | None = None
-    delivery_receipts: dict[str, Future[bool]] = dataclass_field(default_factory=dict)
+    delivery_receipts: dict[tuple[str, bool], Future[bool]] = dataclass_field(default_factory=dict)
     delivery_available: bool = True
     _adopted: bool = False
 
@@ -4400,6 +4400,7 @@ class _TeamleadDelivery:
     deadline_ns: int
     require_current: Callable[[], None]
     accepted: Future[bool]
+    answer_available: Callable[[TeamleadWorkerOrder, str], bool] | None = None
 
 
 class _RootManagedPoolSessions:
@@ -4589,11 +4590,13 @@ class _RootManagedPoolSessions:
 
     def deliver_teamlead_order(
         self, proof: QueenStartAuthorization, deadline_ns: int, require_current: Callable[[], None],
+        *, completed_answer_available: Callable[[TeamleadWorkerOrder, str], bool] | None = None,
     ) -> bool:
         """Queue a verified Queen handoff on the already running Teamleiterin."""
         delivery = proof.worker_delivery
-        if delivery is None:
+        if delivery is None or (delivery.answer_only and completed_answer_available is None):
             _fail("native_teamlead_delivery_unavailable")
+        answer_available = completed_answer_available if delivery.answer_only else None
         require_current()
         with self._lock:
             sessions = [
@@ -4608,27 +4611,30 @@ class _RootManagedPoolSessions:
             if session.delivery_fd is None:
                 _fail("native_teamlead_delivery_unavailable")
             _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
-            accepted = session.delivery_receipts.get(delivery.request_id)
+            accepted = session.delivery_receipts.get((delivery.request_id, delivery.answer_only))
             if accepted is None:
                 if not session.delivery_available:
                     _fail("native_teamlead_delivery_unavailable")
-                accepted = self._queue_teamlead_delivery(session, proof, deadline_ns, require_current)
+                accepted = self._queue_teamlead_delivery(session, proof, deadline_ns, require_current, answer_available)
         return accepted.result(timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9)
 
-    def _queue_teamlead_delivery(self, session, proof, deadline_ns, require_current) -> Future[bool]:
+    def _queue_teamlead_delivery(self, session, proof, deadline_ns, require_current, answer_available) -> Future[bool]:
         """Enqueue one action while holding the pool lock."""
         delivery = proof.worker_delivery
         if session.delivery_fd is None or session.pending_delivery is not None:
             _fail("native_teamlead_delivery_unavailable")
         order = TeamleadWorkerOrder(delivery.request_id, proof.repository_id, f"work-{delivery.request_id}", 1)
         accepted: Future[bool] = Future()
-        session.pending_delivery = _TeamleadDelivery(order, delivery.teamlead_id, deadline_ns, require_current, accepted)
-        session.delivery_receipts[delivery.request_id] = accepted
+        session.pending_delivery = _TeamleadDelivery(
+            order, delivery.teamlead_id, deadline_ns, require_current, accepted, answer_available,
+        )
+        key = delivery.request_id, delivery.answer_only
+        session.delivery_receipts[key] = accepted
         try:
             os.eventfd_write(session.delivery_fd, 1)
         except OSError:
             session.pending_delivery = None
-            del session.delivery_receipts[delivery.request_id]
+            del session.delivery_receipts[key]
             raise
         return accepted
 
@@ -4647,7 +4653,10 @@ class _RootManagedPoolSessions:
             scope = partial(
                 self._verified_worker_assignment_scope, delivery.teamlead_id, delivery.order, peer, session.pidfd,
             )
-            self._read_worker_assignment(scope, deadline_ns=delivery.deadline_ns)
+            approval = self._read_worker_assignment(scope, deadline_ns=delivery.deadline_ns)
+            answer_available = delivery.answer_available
+            if answer_available is not None and not answer_available(delivery.order, approval.teamlead.principal_id):
+                _fail("native_teamlead_answer_unavailable")
 
             @contextmanager
             def authorize():
@@ -4660,7 +4669,7 @@ class _RootManagedPoolSessions:
             turn = submit_managed_teamlead_order(
                 session.stream, credentials, session.thread, delivery.order,
                 deadline_ns=delivery.deadline_ns, cancelled=self._cancel_reviews, authorize=authorize,
-                agent_pidfd=session.pidfd,
+                agent_pidfd=session.pidfd, answer_only=answer_available is not None,
             )
             delivery.accepted.set_result(True)
             notifications, buffered = wait_managed_worker_turn(
@@ -4681,7 +4690,7 @@ class _RootManagedPoolSessions:
                 if (attempted and not unsent) or stream_unconfirmed:
                     session.delivery_available = False
                 else:
-                    session.delivery_receipts.pop(delivery.order.request_id)
+                    session.delivery_receipts.pop((delivery.order.request_id, delivery.answer_available is not None))
         finally:
             with self._lock:
                 session.pending_delivery = None
@@ -8228,9 +8237,13 @@ class HomeBrokerControlService(dbus.service.Object):
                 _fail("root_agent_start_selection_invalid")
             return False
 
+        def completed_answer_available(order: TeamleadWorkerOrder, teamlead_id: str) -> bool:
+            return registry.read_completed_worker_answer(order, teamlead_id=teamlead_id) is not None
+
         self.run_regular_starts(
             helper, start_reserved, model_challenges=True,
-            deliver=sessions.deliver_teamlead_order if worker_delivery_enabled else None,
+            deliver=partial(sessions.deliver_teamlead_order, completed_answer_available=completed_answer_available)
+            if worker_delivery_enabled else None,
         )
 
     def run_regular_starts(

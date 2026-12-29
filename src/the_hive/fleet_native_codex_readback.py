@@ -905,8 +905,9 @@ def start_managed_thread(
 
 def _require_teamlead_worker_order_tool(
     exchange: _NativeReadbackExchange, thread: NativeCodexManagedThread, notifications: list[dict[str, object]],
+    tool: str,
 ) -> NativeCodexManagedThread:
-    from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME, WORKER_ORDER_MCP_TOOL
+    from the_hive.fleet_worker_order_ingress import WORKER_ORDER_MCP_NAME
 
     ticket = thread.pending_worker_tool_status
     sent = ticket is not None
@@ -947,7 +948,7 @@ def _require_teamlead_worker_order_tool(
             server.get("name") == WORKER_ORDER_MCP_NAME
             and server.get("toolsError") is None
             and type(tools) is dict
-            and WORKER_ORDER_MCP_TOOL in tools
+            and tool in tools
         ):
             return retained
     raise NativeCodexReadbackError(
@@ -965,7 +966,7 @@ def _submit_managed_turn(
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
     agent_pidfd: int | None = None,
-    require_worker_tool: bool = False,
+    worker_order_tool: str | None = None,
     worker_executor_workspace: str | None = None,
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
@@ -984,9 +985,9 @@ def _submit_managed_turn(
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled, agent_pidfd=agent_pidfd) as exchange:
             exchange._buffer.extend(thread.buffered)
-            notifications = list(thread.notifications) if require_worker_tool else []
-            if require_worker_tool:
-                ready_thread = _require_teamlead_worker_order_tool(exchange, thread, notifications)
+            notifications = list(thread.notifications) if worker_order_tool is not None else []
+            if worker_order_tool is not None:
+                ready_thread = _require_teamlead_worker_order_tool(exchange, thread, notifications, worker_order_tool)
             if worker_executor_workspace is not None:
                 probe = token_hex(16)
                 exchange.send_authorized(
@@ -1041,8 +1042,11 @@ def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_n
     )
 
 
-def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd=None):
+def submit_managed_teamlead_order(
+    channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd=None, answer_only=False,
+):
     """Deliver one existing WorkPackage without accepting free-form instructions."""
+    from the_hive.fleet_worker_order_ingress import WORKER_ANSWER_MCP_TOOL, WORKER_ORDER_MCP_TOOL
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
     if type(thread) is not NativeCodexManagedThread or not thread.teamlead_worker_orders or type(order) is not TeamleadWorkerOrder:
@@ -1053,10 +1057,17 @@ def submit_managed_teamlead_order(channel, credentials, thread, order, *, deadli
         "mit mcp__the_hive_worker_order.read_worker_answer und denselben Feldern ab. "
         "Rufe das direkte Werkzeug mcp__the_hive_worker_order.submit_worker_order mit diesen Feldern auf: "
     )
+    if answer_only:
+        task = (
+            "Lies ausschließlich das Ergebnis dieses abgeschlossenen WorkPackages "
+            "mit mcp__the_hive_worker_order.read_worker_answer und diesen Feldern. "
+            "Melde das Ergebnis. Starte keinen Worker und reiche den Auftrag nicht erneut ein: "
+        )
     task += order.encode().decode("utf-8")
     return _submit_managed_turn(
         channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled,
-        authorize=authorize, agent_pidfd=agent_pidfd, require_worker_tool=True,
+        authorize=authorize, agent_pidfd=agent_pidfd,
+        worker_order_tool=WORKER_ANSWER_MCP_TOOL if answer_only else WORKER_ORDER_MCP_TOOL,
     )
 
 
