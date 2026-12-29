@@ -429,6 +429,7 @@ def test_gemini_joins_its_broker_claim_thread_before_tls(monkeypatch, prepared):
     monkeypatch.setattr(fleet_agent_launch_v2, "_lease_v2_path", home)
     monkeypatch.setattr(fleet_agent_launch_v2, "_validate_v2_launch_inputs", lambda *_: None)
     monkeypatch.setattr(fleet_agent_launch_v2, "_check_v2_home", lambda *_: None)
+    monkeypatch.setattr(fleet_agent_launch_v2, "_check_v2_python_interpreter", lambda *_: None)
     monkeypatch.setattr(fleet_agent_launch_v2.ssl, "create_default_context", stop_before_tls)
 
     with pytest.raises(launcher.LauncherError, match="Gemini execution unavailable"):
