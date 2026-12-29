@@ -991,14 +991,14 @@ def _require_net_reclaim(
         raise MaintenanceNetSavingsUnproven("maintenance_net_savings_unproven")
 
 
-def _archive_tar_entry_space(entry: Mapping[str, Any]) -> int:
+def _archive_tar_entry_space(entry: Mapping[str, Any], manifest_entry_bytes: int) -> int:
     """Budget GNU tar's separate headers, PAX records and padded file data."""
     extents = entry.get("sparse_extents", ())
     # Paths and attribute values are recorded in the manifest. PAX adds its
     # own names and framing, and can write POSIX ACLs again as text.
     pax_bytes = (
         1024
-        + 2 * len(_json_bytes(dict(entry)))
+        + 2 * manifest_entry_bytes
         + 128 * len(entry["xattrs"])
         + sum(
             64 * len(value)
@@ -1019,12 +1019,17 @@ def _archive_space_estimate(
     *trees: list[dict[str, Any]], allocation_unit: int
 ) -> int:
     """Estimate peak space for archived data, pinned copies and a restore."""
-    archive_bytes = sum(len(_json_bytes(entries)) for entries in trees)
-    archive_bytes += 4 * 1024 * 1024
+    archive_bytes = 4 * 1024 * 1024
     restore_bytes = 0
     for entries in trees:
+        # A compact JSON list uses commas in place of the entries' newlines.
+        # The brackets add two bytes, or three with the newline of an empty list.
+        archive_bytes += 2 if entries else 3
         for entry in entries:
-            archive_bytes += _archive_tar_entry_space(entry)
+            manifest_entry_bytes = len(_json_bytes(entry))
+            archive_bytes += manifest_entry_bytes + _archive_tar_entry_space(
+                entry, manifest_entry_bytes
+            )
             restore_bytes += allocation_unit + sum(
                 (
                     (offset + length + allocation_unit - 1) // allocation_unit
