@@ -1016,6 +1016,12 @@ def test_worker_service_scope_reconciles_only_the_idle_system_unit(monkeypatch, 
     monkeypatch.setattr(runtime, "_systemctl", fake_systemctl)
     monkeypatch.setattr(runtime, "_CGROUP_ROOT", tmp_path)
     assert runtime.worker_service_scope_is_empty(scope)
+    props.update(ActiveState="failed", InvocationID=scope.invocation_id)
+    assert runtime.worker_service_unit_snapshot(unit) == ("", scope.invocation_id, "retired")
+    assert runtime.worker_service_scope_is_empty(scope)
+    props["InvocationID"] = "b" * 32
+    assert not runtime.worker_service_scope_is_empty(scope)
+    props["InvocationID"] = scope.invocation_id
     props["Job"] = "29"
     assert not runtime.worker_service_scope_is_empty(scope)
     props["Job"] = ""

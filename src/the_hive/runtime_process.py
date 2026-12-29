@@ -1273,9 +1273,11 @@ def worker_service_unit_snapshot(unit_name: str) -> tuple[str, str, str]:
         and values["MainPID"] == "0"
         and not values["Job"]
         and not values["ControlGroup"]
-        and not values["InvocationID"]
+        and (not values["InvocationID"] or re.fullmatch(r"[0-9a-f]{32}", values["InvocationID"]))
     ):
-        return "", "", "retired"
+        # A failed unit can retain its last InvocationID after systemd removes
+        # the cgroup. Only an owner who knows that invocation can use it.
+        return "", values["InvocationID"], "retired"
     return _scope_snapshot(unit_name, values)
 
 
@@ -1294,13 +1296,17 @@ def _tracked_scope_is_empty(
     snapshot: Callable[[str], tuple[str, str, str]],
 ) -> bool:
     path = _CGROUP_ROOT / identity.control_group.lstrip("/")
+    retired = (("", "", "not-found"), ("", "", "retired"), ("", identity.invocation_id, "retired"))
     try:
-        control_group, invocation_id, load_state = snapshot(identity.unit_name)
+        current = snapshot(identity.unit_name)
+        control_group, invocation_id, load_state = current
         if load_state in ("not-found", "retired"):
+            if current not in retired:
+                return False
             try:
                 path.lstat()
             except FileNotFoundError:
-                return True
+                return not invocation_id or snapshot(identity.unit_name) in retired
             except OSError:
                 return False
             return False
@@ -1316,7 +1322,7 @@ def _tracked_scope_is_empty(
                 return False
             # The manager may collect this exact empty scope between its
             # snapshot and our cgroup open. Reject any replacement invocation.
-            if snapshot(identity.unit_name) not in (("", "", "not-found"), ("", "", "retired")):
+            if snapshot(identity.unit_name) not in retired:
                 return False
             try:
                 path.lstat()

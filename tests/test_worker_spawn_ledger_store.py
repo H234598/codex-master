@@ -668,7 +668,8 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
 
 @pytest.mark.parametrize("drift", (
     None, "phase", "permissions", "assignment", "quarantined", "quarantined_live",
-    "administrative_running", "administrative_quarantined", "administrative_bad_ack",
+    "administrative_running", "administrative_running_live", "administrative_already_stopped",
+    "administrative_quarantined", "administrative_bad_ack",
     "administrative_pending", "administrative_pending_live", "administrative_pending_running", "pending_ordinary",
 ))
 def test_root_worker_project_return_requires_the_current_ledger_grant(state_root, monkeypatch, drift):
@@ -686,6 +687,7 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     ))
     reserved = harness.port.coordinate(harness.ticket, harness.carrier)
     administrative = drift is not None and drift.startswith("administrative_")
+    recover_bound = drift in ("administrative_running", "administrative_running_live", "administrative_already_stopped")
     pending = drift is not None and "pending" in drift
     quarantined = drift in (
         "quarantined", "quarantined_live", "administrative_quarantined", "administrative_bad_ack",
@@ -697,7 +699,10 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         assert harness.port.quarantine_unknown_or_started(reserved)["status"] == "QUARANTINED"
         ticket = reserved._attempt.ticket
     else:
-        ticket = replace(reserved._attempt.ticket, phase=SpawnPhase.RUNNING if drift != "phase" else SpawnPhase.START_GRANTED)
+        phase = {"phase": SpawnPhase.START_GRANTED, "administrative_already_stopped": SpawnPhase.STOPPED}.get(
+            drift, SpawnPhase.RUNNING,
+        )
+        ticket = replace(reserved._attempt.ticket, phase=phase)
     ledger = harness.backend.read()
     (intent,) = ledger.registry_intents
     plan = b"plan"
@@ -707,9 +712,13 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         registry_intents=(replace(intent, project_permissions=receipt if drift != "permissions" else
                                   replace(receipt, sha256="e" * 64)),),
     )
+    _write_private(state_root / _LEDGER, _encode_state(ledger))
     registry = SimpleNamespace(
         _lease_current_snapshot=lambda: nullcontext(harness.registry.snapshot),
-        _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: _encode_state(ledger)),
+        _lock_identity=_identity(state_root / _LOCK),
+        _state=SimpleNamespace(
+            _root=state_root, _read_private_bytes_locked=lambda *a, **k: (state_root / _LEDGER).read_bytes(),
+        ),
     )
     current = _current_process_identity()
     prepared = UseLease(
@@ -731,11 +740,11 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     def observe_end(lease, *, now):
         assert lease == bound and now >= bound.started_at
         observed_end.append(True)
-        if drift == "quarantined_live":
+        if drift in ("quarantined_live", "administrative_running_live"):
             from the_hive.worktree_lifecycle import WorktreeLifecycleError
             raise WorktreeLifecycleError("runtime_process_active")
 
-    if quarantined:
+    if quarantined or recover_bound:
         monkeypatch.setattr(boot.RuntimeEndEvidence, "observe", observe_end)
 
     def restore(runtime_fd, pending, ended, pin, raw, source, **options):
@@ -751,7 +760,12 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
 
     def retire(worker, completion, *, recover_quarantined):
         assert worker.principal_id == request.lease.principal_id and completion.confirms(request.lease)
-        assert recover_quarantined is True and restored == [True]
+        assert recover_quarantined == quarantined and restored == [True]
+        if recover_bound:
+            final = _store(state_root).read()
+            assert final.tickets[0].phase is SpawnPhase.STOPPED
+            assert final.registry_intents == ledger.registry_intents
+            assert final.failure_journals == ledger.failure_journals
         retired.append(True)
 
     registry.retire_completed_worker = retire
@@ -774,12 +788,16 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         return boot.return_worker_project_once(
             boot.encode_worker_return_order(SPEC, request), finish=finish, require_broker=lambda: None,
             deadline_ns=monotonic_ns() + 1_000_000_000,
-            retire_quarantine=administrative,
+            retire_quarantine=administrative and not recover_bound,
+            retire_ended=recover_bound,
         )
 
-    if drift in (None, "quarantined", "administrative_quarantined", "administrative_pending"):
+    if drift in (
+        None, "quarantined", "administrative_quarantined", "administrative_pending",
+        "administrative_running", "administrative_already_stopped",
+    ):
         assert execute() == request.completion() and restored == [True]
-    elif drift == "quarantined_live":
+    elif drift in ("quarantined_live", "administrative_running_live"):
         from the_hive.worktree_lifecycle import WorktreeLifecycleError
         with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
             execute()
@@ -788,8 +806,10 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
         with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_return_unverified"):
             execute()
         assert restored == ([True] if drift == "administrative_bad_ack" else [])
-    assert observed_end == ([True] if quarantined and not pending else [])
-    assert retired == ([True] if drift in ("administrative_quarantined", "administrative_pending") else [])
+    assert observed_end == ([True] if (quarantined or recover_bound) and not pending else [])
+    assert retired == ([True] if drift in (
+        "administrative_quarantined", "administrative_pending", "administrative_running", "administrative_already_stopped",
+    ) else [])
 
 
 @pytest.mark.parametrize("state,cgroup_absent,accepted", (

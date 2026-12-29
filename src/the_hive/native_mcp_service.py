@@ -777,8 +777,8 @@ def _current_release_guard(
     return lambda: hold_gate(generation.uid, revision, generation.manifest_digest.removeprefix("sha256:"))
 
 
-def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw: bytes) -> None:
-    """Use the original live broker and the installed Native image to return one Worker."""
+def _recover_worker_project(generation: NativeServiceGeneration, raw: bytes, *, ended: bool = False) -> None:
+    """Return one ended or quarantined Worker through the original broker and installed Native image."""
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS
     from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
     from the_hive.fleet_home_broker_install_stage_v2 import _open_at
@@ -793,7 +793,7 @@ def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw
     with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as filesystem, _lease_system_site_paths(filesystem):
         from the_hive import fleet_root_system_bus as root, fleet_v1_boot_owner as boot
 
-        _, request = boot._decode_worker_return_order(raw, allow_retired_pending=True)
+        _, request = boot._decode_worker_return_order(raw, allow_retired_pending=not ended)
         with root._RootAgentStartAttempt._lease_native_system_bus() as bus:
             sender = bus.call_blocking(
                 root._DBUS_NAME, root._DBUS_PATH, root._DBUS_INTERFACE, "GetNameOwner", "s", (root._SYSTEMD_NAME,),
@@ -834,11 +834,12 @@ def _recover_quarantined_worker_project(generation: NativeServiceGeneration, raw
                         return return_operator_worker_project(
                             request, broker_pidfd, deadline, restore, image=image,
                             uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name,
-                            retry_quarantined=True,
+                            retry_quarantined=not ended,
                         )
 
                     boot.return_worker_project_once(
-                        raw, finish=finish, require_broker=require_broker, deadline_ns=deadline, retire_quarantine=True,
+                        raw, finish=finish, require_broker=require_broker, deadline_ns=deadline,
+                        retire_quarantine=not ended, retire_ended=ended,
                     )
 
 
@@ -846,7 +847,8 @@ def main() -> int:
     # ExecStart must use the root-owned installed interpreter and its isolated
     # module search, not a user-provided Python source or a CLI override.
     arguments = sys.argv[1:]
-    supported = ([], ["--check-release"], ["--managed-start"], ["--recover-worker-project"])
+    recovery_actions = (["--recover-worker-project"], ["--recover-ended-worker-project"])
+    supported = ([], ["--check-release"], ["--managed-start"], *recovery_actions)
     if arguments not in supported or os.geteuid() != 0 or not sys.flags.isolated:
         raise NativeBindingError("native_mcp_service_root")
     directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
@@ -864,10 +866,14 @@ def main() -> int:
         with guard():
             pass
         return 0
-    if arguments == ["--recover-worker-project"] and guard is not None:
+    if arguments in recovery_actions and guard is not None:
+        ended = arguments == ["--recover-ended-worker-project"]
         with guard():
-            _recover_quarantined_worker_project(generation, _read_service_credential(directory, _WORKER_RETURN_CREDENTIAL))
-        print('{"status":"quarantined_worker_project_returned"}')
+            _recover_worker_project(
+                generation, _read_service_credential(directory, _WORKER_RETURN_CREDENTIAL), ended=ended,
+            )
+        status = "ended_worker_project_returned" if ended else "quarantined_worker_project_returned"
+        print(json.dumps({"status": status}, separators=(",", ":")))
         return 0
     return serve_native_mcp_supervisor(
         image=generation.image,
