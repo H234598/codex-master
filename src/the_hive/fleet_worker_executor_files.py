@@ -3,14 +3,15 @@
 from base64 import b64decode, b64encode
 from binascii import Error as Base64Error
 from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 import json
 from pathlib import PurePosixPath
 import socket
+import subprocess
 from typing import BinaryIO
 
 from .fleet_native_codex_readback import _invalid_constant, _object
-from .fleet_worker_executor_endpoint import lease_worker_executor_connection
+from .fleet_worker_executor_endpoint import worker_executor_stdio_command
 from .mcp_runtime_surface import MAX_RPC_MESSAGE_BYTES
 from .native_original import NativeBindingError
 
@@ -200,10 +201,23 @@ def lease_worker_executor_files(
     allow_writes: bool,
     timeout_seconds: float,
 ) -> Iterator[WorkerExecutorFiles]:
-    """Expose filesystem tools only over the active slot's broker connection."""
-    with lease_worker_executor_connection(mcs_pair) as connection:
+    """Use the same child connector and peer checks as the native Codex Worker."""
+    connection, child_socket = socket.socketpair()
+    with connection, child_socket, subprocess.Popen(
+        worker_executor_stdio_command(mcs_pair),
+        stdin=child_socket, stdout=child_socket, stderr=subprocess.DEVNULL,
+    ) as connector:
+        child_socket.close()
         connection.settimeout(timeout_seconds)
-        with connection.makefile("rb") as stream:
-            yield WorkerExecutorFiles(
-                connection, stream, workspace, allow_writes=allow_writes
-            )
+        try:
+            with connection.makefile("rb") as stream:
+                yield WorkerExecutorFiles(
+                    connection, stream, workspace, allow_writes=allow_writes
+                )
+        finally:
+            with suppress(OSError):
+                connection.shutdown(socket.SHUT_WR)
+            try:
+                connector.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                connector.kill()

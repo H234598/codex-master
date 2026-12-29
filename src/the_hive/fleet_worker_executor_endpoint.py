@@ -28,15 +28,20 @@ def worker_executor_socket(mcs_pair: str) -> Path:
     return _RUNTIME / f"executor-{mcs_pair}" / WORKER_EXECUTOR_SOCKET_NAME
 
 
-def worker_executor_config(mcs_pair: str) -> bytes:
+def worker_executor_stdio_command(mcs_pair: str) -> tuple[str, str, str]:
     worker_executor_socket(mcs_pair)
+    return "/usr/libexec/the-hive-agent-launcher", "worker-executor-stdio", mcs_pair
+
+
+def worker_executor_config(mcs_pair: str) -> bytes:
+    program, *arguments = worker_executor_stdio_command(mcs_pair)
     return (
         f'default = "{WORKER_EXECUTOR_ENVIRONMENT_ID}"\n'
         'include_local = false\n'
         '[[environments]]\n'
         f'id = "{WORKER_EXECUTOR_ENVIRONMENT_ID}"\n'
-        'program = "/usr/libexec/the-hive-agent-launcher"\n'
-        f'args = ["worker-executor-stdio", {json.dumps(mcs_pair)}]\n'
+        f"program = {json.dumps(program)}\n"
+        f"args = {json.dumps(arguments)}\n"
         'cwd = "/"\n'
     ).encode("ascii")
 
