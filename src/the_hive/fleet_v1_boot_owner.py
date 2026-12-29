@@ -160,7 +160,7 @@ from the_hive.runtime_account_allocator import AllocationDenied, RuntimeAccountA
 from the_hive.runtime_process import BoundedProcessError, worker_service_unit_snapshot
 from the_hive.worker_spawn_ledger import (
     teamlead_assignment_request_id,
-    CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureOriginV1, WorkerPermissionReceipt,
+    CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureJournalV1, WorkerFailureOriginV1, WorkerPermissionReceipt,
     WorkerSpawnLedger, WorkerSpawnTicketV2, worker_quarantine_has_a3_journal,
 )
 from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH, _decode_state as _decode_worker_ledger
@@ -1708,6 +1708,25 @@ def _require_retired_worker_slot(pid1_root: int, mcs_pair: str) -> None:
         root._fail("root_worker_project_return_unverified")
 
 
+def _require_worker_return_phase(
+    ticket: WorkerSpawnTicketV2, failure_journals: tuple[WorkerFailureJournalV1, ...], *, bound: bool,
+    retire_quarantine: bool, retire_ended: bool,
+) -> bool:
+    quarantined = worker_quarantine_has_a3_journal(ticket, failure_journals)
+    phases = (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+    if retire_ended:
+        if (
+            not bound or ticket.phase not in (*phases, SpawnPhase.STOPPED)
+            or any(row.ticket_id == ticket.ticket_id for row in failure_journals)
+        ):
+            root._fail("root_worker_project_return_unverified")
+        WorkerSpawnLedger._require_terminal_binding(ticket)
+        return True
+    if not quarantined and (retire_quarantine or ticket.phase not in phases):
+        root._fail("root_worker_project_return_unverified")
+    return quarantined
+
+
 def return_worker_project_once(
     raw: bytes, *,
     finish: Callable[[WorkerProjectReturn, Callable[[int, bytes], None]], bytes],
@@ -1742,27 +1761,19 @@ def return_worker_project_once(
                 next((row for row in ledger.tickets if row.ticket_id == worker.ticket_id), None),
                 next((row for row in ledger.registry_intents if row.ticket_id == worker.ticket_id), None),
             )
-            quarantined = worker_quarantine_has_a3_journal(ticket, ledger.failure_journals)
-            phases = (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
-            if retire_ended:
-                phases += (SpawnPhase.STOPPED,)
             if (
-                (retire_quarantine and not quarantined)
-                or (not quarantined and ticket.phase not in phases)
-                or (retire_ended and (
-                    request.bound is None or quarantined
-                    or any(row.ticket_id == ticket.ticket_id for row in ledger.failure_journals)
-                ))
-                or ticket.work_package_id != lease.assignment_id
+                ticket.work_package_id != lease.assignment_id
                 or ticket.request_id != teamlead_assignment_request_id(lease.session_id)
                 or intent.project_permissions != request.permissions
             ):
                 root._fail("root_worker_project_return_unverified")
-            if retire_ended:
-                WorkerSpawnLedger._require_terminal_binding(ticket)
+            needs_exit_evidence = _require_worker_return_phase(
+                ticket, ledger.failure_journals, bound=request.bound is not None,
+                retire_quarantine=retire_quarantine, retire_ended=retire_ended,
+            )
             if request.bound is None:
                 _require_retired_worker_slot(authority.pid1_root, request.mcs_pair)
-            elif quarantined or retire_ended:
+            elif needs_exit_evidence:
                 RuntimeEndEvidence.observe(lease, now=int(time()))
 
             def restore(source: int, plan: bytes) -> None:
