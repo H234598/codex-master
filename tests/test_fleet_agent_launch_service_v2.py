@@ -7,16 +7,18 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+from threading import current_thread, main_thread
 from time import monotonic_ns
 from types import SimpleNamespace
 
 import pytest
 
-from the_hive import fleet_agent_launch_service_v2 as launcher
+from the_hive import fleet_agent_launch_service_v2 as launcher, fleet_agent_launch_v2
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
 from the_hive.fleet_home_broker_protocol import (
     AgentStartExecutablePin, AgentStartGeminiSelection, DirectoryIdentity, ManagedTeamleadSlot,
 )
+from the_hive.fleet_home_broker_seqpacket import _require_agent_start_worker
 
 from test_fleet_control_release_v2 import SPEC
 
@@ -392,3 +394,54 @@ def test_installed_entry_uses_only_bound_process_and_preparation(
         0 if gemini and drift is None else 78
     )
     assert len(calls) == (1 if drift is None else 0)
+
+
+def test_gemini_joins_its_broker_claim_thread_before_tls(monkeypatch, prepared):
+    selection = AgentStartGeminiSelection(
+        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3-flash", "low",
+    )
+    expected = SimpleNamespace(
+        gemini_selection=selection, mcs_pair=prepared.mcs_pair,
+        unit_name=r"the-hive-agent@c1\x2cc9.service",
+        home_directory=DirectoryIdentity(8, 41, stat.S_IFDIR | 0o700),
+    )
+    claim_threads = []
+    checked_tls = []
+
+    @contextmanager
+    def claim(*_):
+        _require_agent_start_worker()
+        claim_threads.append(current_thread())
+        yield SimpleNamespace(fd=9)
+
+    @contextmanager
+    def home(*_, **__):
+        yield 10
+
+    def stop_before_tls(**_):
+        checked_tls.append(
+            current_thread() is main_thread() and len(claim_threads) == 1
+            and not claim_threads[0].is_alive()
+        )
+        raise OSError("test stops before network setup")
+
+    monkeypatch.setattr(fleet_agent_launch_v2, "_lease_broker_claim", claim)
+    monkeypatch.setattr(fleet_agent_launch_v2, "_lease_v2_path", home)
+    monkeypatch.setattr(fleet_agent_launch_v2, "_validate_v2_launch_inputs", lambda *_: None)
+    monkeypatch.setattr(fleet_agent_launch_v2, "_check_v2_home", lambda *_: None)
+    monkeypatch.setattr(fleet_agent_launch_v2, "_check_v2_python_interpreter", lambda *_: None)
+    monkeypatch.setattr(fleet_agent_launch_v2.ssl, "create_default_context", stop_before_tls)
+
+    with pytest.raises(launcher.LauncherError, match="Gemini execution unavailable"):
+        fleet_agent_launch_v2.launch_prepared_gemini(
+            expected,
+            pins=launcher._AgentStartLocalPins(1000, 1000, 0o755, None),
+            responder=launcher.AgentStartResponderIdentity(
+                13, 0, 0, b"system_u:system_r:the_hive_home_broker_t:s0:c1,c9\0",
+            ),
+            verify_responder=lambda *_args, **_kwargs: True,
+            deadline_ns=prepared.deadline_ns,
+            allow_writes=False,
+        )
+
+    assert checked_tls == [True]
