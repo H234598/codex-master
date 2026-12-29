@@ -6567,13 +6567,14 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
             calls.append("assignment checked")
             if outcome == "unassigned":
                 raise system_bus.RootSystemBusError("fixture order belongs to another teamlead")
+            return SimpleNamespace(teamlead=SimpleNamespace(principal_id="principal"))
 
         def verify_live_binding(source_id, order, peer, requester_pidfd):
             assert order == system_bus.TeamleadWorkerOrder(request_id, "repository", f"work-{request_id}", 1)
             assert source_id == teamlead and peer.pid == process.pid and requester_pidfd == pidfd
             calls.append("live binding checked")
 
-        def submit(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd):
+        def submit(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd, answer_only):
             assert channel is stream and thread.thread_id == "existing-thread"
             assert credentials == (process.pid, _UID, _GID)
             assert agent_pidfd == pidfd
@@ -6583,7 +6584,7 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
                     raise system_bus.NativeCodexReadbackError(
                         "fixture deadline", stage="native_codex_authorized_send_not_attempted",
                     )
-                calls.append("submitted")
+                calls.append("answer requested" if answer_only else "submitted")
             return object()
 
         def wait(*args, **kwargs):
@@ -6616,6 +6617,27 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
             assert calls == (checked + ["unsent"] if outcome == "unsent" else []) + checked + ["submitted"]
         else:
             assert calls == ["live binding checked", "assignment checked"]
+        if outcome == "ready":
+            answer_proof = replace(proof, worker_delivery=replace(proof.worker_delivery, answer_only=True))
+            calls.clear()
+            completed.clear()
+            assert not sessions.deliver_teamlead_order(
+                answer_proof, deadline, lambda: None, completed_answer_available=lambda order, teamlead: False,
+            )
+            assert completed.wait(1)
+            assert calls == ["live binding checked", "assignment checked"]
+
+            def answer_available(order, teamlead_id):
+                assert order.request_id == request_id and teamlead_id == "principal"
+                return True
+
+            calls.clear()
+            completed.clear()
+            assert sessions.deliver_teamlead_order(
+                answer_proof, deadline, lambda: None, completed_answer_available=answer_available,
+            )
+            assert completed.wait(1)
+            assert calls == checked + ["answer requested"]
         assert sessions.claim("account") is None
 
 

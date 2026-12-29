@@ -32,6 +32,7 @@ _RESUME_THREAD = b"qrid"
 _GATEWAY_REVIEW = b"qgv1"
 _REVIEW_ASSIGNMENT = b"qvid"
 _GATEWAY_WORK = b"qgw1"
+_GATEWAY_WORK_ANSWER = b"qga1"
 _WORK_ORDER = b"qwid"
 _WORK_TEAMLEAD = b"qwtl"
 _SELINUX_ENFORCE = Path("/sys/fs/selinux/enforce")
@@ -43,6 +44,7 @@ _SEALS = IMMUTABLE_SEALS
 class QueenWorkerDelivery:
     request_id: str
     teamlead_id: str
+    answer_only: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -51,6 +53,7 @@ class QueenWorkerDelivery:
             or type(self.teamlead_id) is not str
             or not self.teamlead_id.startswith("tl-")
             or _REQUEST_ID.fullmatch(self.teamlead_id[3:]) is None
+            or type(self.answer_only) is not bool
         ):
             raise NativeBindingError("queen_worker_delivery_invalid")
 
@@ -99,7 +102,7 @@ def encode_queen_start_authorization(authorization: QueenStartAuthorization) -> 
         delivery = authorization.worker_delivery
         if type(delivery) is not QueenWorkerDelivery:
             raise NativeBindingError("queen_worker_delivery_invalid")
-        fields[0] = 5
+        fields[0] = 6 if delivery.answer_only else 5
         fields.extend((delivery.request_id, delivery.teamlead_id))
     for version, reference in (
         (2, authorization.resume_thread_id), (3, authorization.review_assignment_id),
@@ -120,14 +123,14 @@ def decode_queen_start_authorization(raw: bytes) -> QueenStartAuthorization:
         if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
             raise NativeBindingError("queen_start_authorization_invalid")
         version, request, principal, repository, peer, issued, *reference = json.loads(raw)
-        if (version, len(reference)) not in {(1, 0), (2, 1), (3, 1), (4, 0), (5, 2)}:
+        if (version, len(reference)) not in {(1, 0), (2, 1), (3, 1), (4, 0), (5, 2), (6, 2)}:
             raise NativeBindingError("queen_start_authorization_invalid")
         authorization = QueenStartAuthorization(
             request, principal, repository, GatewaySocketPeer(*peer), issued,
             resume_thread_id=reference[0] if version == 2 else None,
             review_assignment_id=reference[0] if version == 3 else None,
             include_thread_id=version == 4,
-            worker_delivery=QueenWorkerDelivery(*reference) if version == 5 else None,
+            worker_delivery=QueenWorkerDelivery(*reference, answer_only=version == 6) if version in {5, 6} else None,
         )
         if (
             encode_queen_start_authorization(authorization) != raw
@@ -232,7 +235,7 @@ def send_gateway_queen_start_authorization(
     if worker_delivery is not None:
         if type(worker_delivery) is not QueenWorkerDelivery:
             raise NativeBindingError("queen_worker_delivery_invalid")
-        phase = _GATEWAY_WORK
+        phase = _GATEWAY_WORK_ANSWER if worker_delivery.answer_only else _GATEWAY_WORK
     identifier = UUID(reference) if reference is not None else None
     if identifier is not None and str(identifier) != reference:
         raise NativeBindingError("queen_start_authorization_invalid")
@@ -274,7 +277,7 @@ def lease_gateway_queen_start_authorization(
             )
             if phase not in {
                 _GATEWAY_REQUEST, _GATEWAY_REQUEST_WITH_THREAD, _GATEWAY_RESUME, _GATEWAY_REVIEW,
-                _GATEWAY_WORK,
+                _GATEWAY_WORK, _GATEWAY_WORK_ANSWER,
             }:
                 raise NativeBindingError("queen_start_authorization_invalid")
             authorization = read_queen_start_authorization(received[0], peer)
@@ -282,7 +285,7 @@ def lease_gateway_queen_start_authorization(
                 raise NativeBindingError("queen_start_authorization_invalid")
             if phase == _GATEWAY_REQUEST_WITH_THREAD:
                 authorization = replace(authorization, include_thread_id=True)
-            elif phase in {_GATEWAY_RESUME, _GATEWAY_REVIEW, _GATEWAY_WORK}:
+            elif phase in {_GATEWAY_RESUME, _GATEWAY_REVIEW, _GATEWAY_WORK, _GATEWAY_WORK_ANSWER}:
                 for descriptor in received:
                     os.close(descriptor)
                 received.clear()
@@ -307,13 +310,13 @@ def _read_gateway_selector(
     selector, identifier = _read_control(
         channel, process, deadline=deadline_ns / 1e9, fd_count=0, received=received,
     )
-    if phase == _GATEWAY_WORK:
+    if phase in {_GATEWAY_WORK, _GATEWAY_WORK_ANSWER}:
         teamlead_frame, teamlead = _read_control(
             channel, process, deadline=deadline_ns / 1e9, fd_count=0, received=received,
         )
         if selector != _WORK_ORDER or teamlead_frame != _WORK_TEAMLEAD:
             raise NativeBindingError("queen_worker_delivery_invalid")
-        delivery = QueenWorkerDelivery(identifier.hex(), "tl-" + teamlead.hex())
+        delivery = QueenWorkerDelivery(identifier.hex(), "tl-" + teamlead.hex(), phase == _GATEWAY_WORK_ANSWER)
         return replace(authorization, worker_delivery=delivery)
     scope_field, expected_selector = (
         ("resume_thread_id", _RESUME_THREAD) if phase == _GATEWAY_RESUME

@@ -93,7 +93,7 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
 @pytest.mark.skipif(os.getuid() == 0, reason="The Gateway caller is non-root")
 @pytest.mark.parametrize("drift", (
     None, "worker", "request", "fd", "resume", "sealed_resume", "review", "sealed_review", "both",
-    "delivery", "sealed_delivery", "delivery_and_resume",
+    "delivery", "answer_only", "sealed_delivery", "delivery_and_resume",
 ))
 def test_gateway_reads_only_the_connected_workers_start_scope(
     monkeypatch, tmp_path, drift,
@@ -112,7 +112,7 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
             "b" * 32, "queen", "repository", peer, grant.monotonic_ns(),
         )
         thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
-        delivery = grant.QueenWorkerDelivery("c" * 32, "tl-" + "d" * 32)
+        delivery = grant.QueenWorkerDelivery("c" * 32, "tl-" + "d" * 32, answer_only=drift == "answer_only")
         stored = scope
         if drift == "worker":
             stored = replace(
@@ -151,7 +151,7 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
         options = {
             "resume_thread_id": thread_id if drift in {"resume", "both", "delivery_and_resume"} else None,
             "review_assignment_id": thread_id if drift in {"review", "both"} else None,
-            "worker_delivery": delivery if drift in {"delivery", "delivery_and_resume"} else None,
+            "worker_delivery": delivery if drift in {"delivery", "answer_only", "delivery_and_resume"} else None,
         }
         if drift in {"both", "delivery_and_resume"}:
             with pytest.raises(NativeBindingError, match="queen_start_authorization_invalid"):
@@ -163,7 +163,7 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
                 gateway.recv(1)
             return
         grant.send_gateway_queen_start_authorization(caller, scope, sealed, deadline_ns=deadline, **options)
-        if drift in (None, "resume", "review", "delivery"):
+        if drift in (None, "resume", "review", "delivery", "answer_only"):
             with grant.lease_gateway_queen_start_authorization(
                 gateway, deadline_ns=deadline,
             ) as observed:

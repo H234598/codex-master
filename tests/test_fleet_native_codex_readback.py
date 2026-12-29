@@ -278,7 +278,8 @@ def test_worker_answer_is_captured_only_from_its_completed_turn(kernel_credentia
     assert captured == expected
 
 
-def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(kernel_credentials):
+@pytest.mark.parametrize("answer_only", [False, True])
+def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(kernel_credentials, answer_only):
     from contextlib import nullcontext
     from the_hive.fleet_native_codex_readback import NativeCodexManagedThread, submit_managed_teamlead_order
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
@@ -290,12 +291,13 @@ def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(k
     continue_reply = Event()
     status_written = Event()
     notification = {"method": "thread/status/changed", "params": {"threadId": thread.thread_id}}
+    tool = "read_worker_answer" if answer_only else "submit_worker_order"
 
     def app_server():
         with peer.makefile("rb") as native:
             status = json.loads(native.readline())
             assert status["method"] == "mcpServerStatus/list"
-            data = [{"name": "the_hive_worker_order", "tools": {"submit_worker_order": {}}}]
+            data = [{"name": "the_hive_worker_order", "tools": {tool: {}}}]
             reply = json.dumps({"id": status["id"], "result": {"data": data}}).encode() + b"\n"
             peer.sendall(json.dumps(notification).encode() + b"\n" + reply[:10])
             status_written.set()
@@ -303,6 +305,10 @@ def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(k
             peer.sendall(reply[10:])
             turn = json.loads(native.readline())
             assert turn["method"] == "turn/start"
+            prompt = turn["params"]["input"][0]["text"]
+            assert f"mcp__the_hive_worker_order.{tool}" in prompt
+            if answer_only:
+                assert "submit_worker_order" not in prompt
             peer.sendall(json.dumps({
                 "id": turn["id"], "result": {"turn": {"id": "delivery", "status": "inProgress"}},
             }).encode() + b"\n")
@@ -314,6 +320,7 @@ def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(k
                 submit_managed_teamlead_order(
                     channel, kernel_credentials, thread, order,
                     deadline_ns=monotonic_ns() + 400_000_000, cancelled=Event(), authorize=nullcontext,
+                    answer_only=answer_only,
                 )
             assert status_written.is_set()
             assert error.value.stage == "native_codex_worker_tool_status_pending"
@@ -326,6 +333,7 @@ def test_teamlead_delivery_continues_the_outstanding_tool_status_after_timeout(k
         resumed = submit_managed_teamlead_order(
             channel, kernel_credentials, retained, order,
             deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=nullcontext,
+            answer_only=answer_only,
         )
         assert resumed.turn_id == "delivery"
         assert resumed.notifications == (notification,)
