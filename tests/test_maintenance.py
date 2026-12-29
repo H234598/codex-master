@@ -972,7 +972,10 @@ def test_maintenance_cli_protects_projects_when_the_owner_is_unavailable(
         server_module, "_maintenance_repository_registry",
         lambda: (RepositoryRegistry(()), declarations),
     )
-    def unavailable():
+    modes = []
+
+    def unavailable(*, preview_only: bool = False):
+        modes.append(preview_only)
         raise server_module.AgentError("maintenance_owner_unavailable")
 
     monkeypatch.setattr(server_module, "_worktree_maintenance_plan", unavailable)
@@ -992,6 +995,7 @@ def test_maintenance_cli_protects_projects_when_the_owner_is_unavailable(
         ["worktree-maintenance", "approve", "--preview-digest", "sha256:" + "a" * 64]
     ) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "maintenance_owner_unavailable"
+    assert modes == [True, False]
     assert not (tmp_path / "state").exists()
 
 
