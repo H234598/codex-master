@@ -923,6 +923,37 @@ def test_maintenance_cli_plan_uses_read_only_owner_without_composing_launch_serv
     assert calls == ["read-only owner"]
 
 
+def test_maintenance_cli_approves_the_digest_from_the_same_read_only_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    preview = {
+        "operation": "plan",
+        "read_only": True,
+        "contract_digest": "sha256:" + "a" * 64,
+        "preview_digest": "sha256:" + "b" * 64,
+    }
+
+    def plan(*, preview_only: bool):
+        assert preview_only is True
+        return preview
+
+    state_root = tmp_path / "state"
+    monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
+    monkeypatch.setattr(server_module, "_worktree_maintenance_plan", plan)
+    assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed == preview
+    assert not state_root.exists()
+
+    assert server_module.main_cli([
+        "worktree-maintenance", "approve", "--preview-digest", observed["preview_digest"],
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["operation"] == "approve"
+    assert result["approval"]["preview_digest"] == observed["preview_digest"]
+    assert result["approval"]["contract_digest"] == observed["contract_digest"]
+
+
 @pytest.mark.parametrize("error", [None, "lifecycle_registration_continuation_scope_changed"])
 def test_maintenance_cli_reaches_canonical_protected_registration_owner(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: str | None,
@@ -995,7 +1026,7 @@ def test_maintenance_cli_protects_projects_when_the_owner_is_unavailable(
         ["worktree-maintenance", "approve", "--preview-digest", "sha256:" + "a" * 64]
     ) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "maintenance_owner_unavailable"
-    assert modes == [True, False]
+    assert modes == [True, True]
     assert not (tmp_path / "state").exists()
 
 

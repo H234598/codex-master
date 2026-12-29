@@ -17651,7 +17651,7 @@ def _approve_worktree_maintenance(preview_digest: str) -> dict[str, object]:
         r"sha256:[0-9a-f]{64}", preview_digest
     ):
         raise AgentError("maintenance_preview_digest_invalid")
-    preview = _worktree_maintenance_plan()
+    preview = _worktree_maintenance_plan(preview_only=True)
     if preview.get("preview_digest") != preview_digest:
         raise AgentError("maintenance_preview_stale")
     state = HiveStateStore(STATE_ROOT / "hive")
