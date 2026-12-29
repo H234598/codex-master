@@ -395,8 +395,12 @@ def main():
         with _operator_receipt() as receipt:
             try:
                 proof = _enroll_worker(manifest, archives, args.worker_enrollment, args.worker_enrollment_sha256)
-            except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError):
-                print(json.dumps({"status": "broker_worker_enrollment_unconfirmed"}), file=receipt)
+            except (OSError, ValueError, ImportError, RuntimeError, KeyError, TypeError) as error:
+                result = {"status": "broker_worker_enrollment_unconfirmed"}
+                code = getattr(error, "code", None)
+                if code in ("gemini_worker_probe_output_limit", "gemini_worker_completion_unverified"):
+                    result["reason_code"] = code
+                print(json.dumps(result), file=receipt)
                 return 1
             result = {"status": "broker_worker_enrolled"}
             if proof is not None:
