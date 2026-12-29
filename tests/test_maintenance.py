@@ -883,13 +883,44 @@ def test_worktree_maintenance_without_subcommand_defaults_to_read_only_plan(
 ) -> None:
     preview = {"operation": "plan", "preview_digest": "sha256:fixture"}
     monkeypatch.setattr(
-        server_module, "_worktree_maintenance_plan", lambda: preview, raising=False
+        server_module, "_worktree_maintenance_plan", lambda *, preview_only: preview
     )
 
     exit_code = server_module.main_cli(["worktree-maintenance"])
 
     assert exit_code == 0
     assert json.loads(capsys.readouterr().out) == preview
+
+
+def test_maintenance_cli_plan_uses_read_only_owner_without_composing_launch_services(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = SimpleNamespace(state=None)
+    calls = []
+
+    def open_owner(**options):
+        assert options == {"repository_roots": None, "materialize_principals": False, "read_only": True}
+        calls.append("read-only owner")
+        return nullcontext(runtime)
+
+    def plan(owner):
+        assert owner is runtime
+        gate = server_module._RESOURCE_GATE_RUNTIME.get()
+        assert gate.hive_runtime is runtime and gate.cgroup_adapter is None
+        return {"operation": "plan", "read_only": True, "caller_coverage": server_module._maintenance_caller_coverage()}
+
+    monkeypatch.setattr(server_module, "HiveRuntime", SimpleNamespace)
+    monkeypatch.setattr(server_module, "build_current_hive_runtime", open_owner)
+    monkeypatch.setattr(server_module, "_worktree_maintenance_plan_current", plan)
+    monkeypatch.setattr(
+        server_module, "_compose_resource_gate_runtime",
+        lambda: pytest.fail("the CLI preview must not compose launch services"),
+    )
+    monkeypatch.setattr(server_module, "read_current_resource_boot_id", lambda: "boot")
+    assert server_module._worktree_maintenance_cli_preview() == {
+        "operation": "plan", "read_only": True, "caller_coverage": server_module._maintenance_caller_coverage(),
+    }
+    assert calls == ["read-only owner"]
 
 
 @pytest.mark.parametrize("error", [None, "lifecycle_registration_continuation_scope_changed"])
