@@ -6807,6 +6807,7 @@ def _write_native_agent_registry(
     stopped_managed_sessions: frozenset[str] = frozenset(),
 ) -> None:
     timestamp = time.time() if now is None else now
+    lifecycle = None
     if any(payload.get(key) for key in ("agents", "sessions", "reservations")):
         lifecycle = _worktree_lifecycle_store()
         coordinator = lifecycle._coordinator()
@@ -6816,12 +6817,8 @@ def _write_native_agent_registry(
             or _SPAWN_ADMISSION_LOCK_STACK.get()
         ) and coordinator._prefix.get() is None:
             raise WorktreeLifecycleError("lifecycle_input_order_violation")
-        with lifecycle.hold_owner_inputs():
-            return _write_native_agent_registry_guarded(
-                payload, timestamp, stopped_managed_sessions, lifecycle
-            )
     return _write_native_agent_registry_guarded(
-        payload, timestamp, stopped_managed_sessions, None
+        payload, timestamp, stopped_managed_sessions, lifecycle
     )
 
 
