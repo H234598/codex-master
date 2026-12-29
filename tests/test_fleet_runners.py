@@ -1277,7 +1277,7 @@ def test_gemini_worker_qualification_sends_one_bounded_request_without_proxy_or_
     body = json.loads(request.data)
     assert body["contents"][0]["parts"] == [{"text": "Say OK."}]
     assert body["generationConfig"] == {
-        "maxOutputTokens": 32, "thinkingConfig": {"thinkingLevel": "low"},
+        "maxOutputTokens": 256, "thinkingConfig": {"thinkingLevel": "low"},
     }
     assert response.read_sizes == [MAX_GEMINI_PROBE_RESPONSE_BYTES + 1]
 

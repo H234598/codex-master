@@ -256,7 +256,7 @@ def test_gemini_enrollment_anchors_existing_account_without_rewriting_pool(worke
     "condition",
     (
         "ready", "expired_limit", "expired_registry_limit", "limit_elapsed_during_probe", "limited",
-        "rejected_response", "provider_429", "accounting_failed",
+        "rejected_response", "empty_output_limit", "provider_429", "accounting_failed",
     ),
 )
 def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_authority, monkeypatch, condition):
@@ -309,6 +309,11 @@ def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_aut
         calls.append(True)
         if condition == "provider_429":
             raise fleet_runners.FleetRunnerError("account_limited")
+        if condition == "empty_output_limit":
+            return {
+                "candidates": [{"finishReason": "MAX_TOKENS"}],
+                "usageMetadata": {"promptTokenCount": 4, "thoughtsTokenCount": 256},
+            }
         return {
             "candidates": [{
                 "finishReason": "MAX_TOKENS" if condition == "rejected_response" else "STOP",
@@ -345,6 +350,9 @@ def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_aut
             account.account_id, requested.probe_model, requested.probe_reasoning,
         )
         assert enroll(requested) == proof
+    elif condition in ("rejected_response", "empty_output_limit"):
+        with pytest.raises(fleet_runners.FleetRunnerError, match="^gemini_worker_probe_output_limit$"):
+            enroll(requested)
     else:
         with pytest.raises((fleet_runners.FleetRunnerError, OSError)):
             enroll(requested)
@@ -378,6 +386,8 @@ def test_gemini_enrollment_qualifies_only_an_explicit_metered_request(worker_aut
     assert len(recorded) == int(condition not in ("limited", "accounting_failed"))
     if probe_succeeds or condition == "rejected_response":
         assert (recorded[0]["input_tokens"], recorded[0]["output_tokens"], recorded[0]["status"]) == (4, 3, "probe")
+    if condition == "empty_output_limit":
+        assert (recorded[0]["input_tokens"], recorded[0]["output_tokens"], recorded[0]["status"]) == (4, 256, "probe")
     if condition in ("expired_limit", "limit_elapsed_during_probe"):
         assert account.account_id not in json.loads(ledgers["limits.json"])["accounts"]
     if condition != "limited":

@@ -4053,9 +4053,9 @@ class FleetService:
         usage = response.get("usageMetadata")
 
         def tokens(primary: str, extra: str) -> int | None:
-            if not isinstance(usage, dict):
+            if not isinstance(usage, dict) or (primary not in usage and extra not in usage):
                 return None
-            base, additional = usage.get(primary), usage.get(extra, 0)
+            base, additional = usage.get(primary, 0), usage.get(extra, 0)
             if any(type(value) is not int or value < 0 for value in (base, additional)):
                 return None
             return base + additional

@@ -636,6 +636,12 @@ def qualify_root_gemini_model(
         )
         settled = True
         outcome = "completed"
+        candidates = response.get("candidates")
+        if (
+            isinstance(candidates, list) and len(candidates) == 1
+            and isinstance(candidates[0], dict) and candidates[0].get("finishReason") == "MAX_TOKENS"
+        ):
+            raise FleetRunnerError("gemini_worker_probe_output_limit")
         _, parts = _model_response(response)
         if any("functionCall" in part for part in parts) or not any(
             part.get("thought") is not True

@@ -1542,7 +1542,8 @@ def generate_gemini_worker_qualification(
         {
             "contents": [{"role": "user", "parts": [{"text": "Say OK."}]}],
             "generationConfig": {
-                "maxOutputTokens": 32, "thinkingConfig": {"thinkingLevel": reasoning},
+                # The cap must leave room for both thinking and the short reply.
+                "maxOutputTokens": 256, "thinkingConfig": {"thinkingLevel": reasoning},
             },
         },
         model=model, secret=secret,
