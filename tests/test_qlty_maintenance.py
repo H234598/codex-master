@@ -183,6 +183,30 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "qlty_work_guard_active"):
             maintenance.begin_guard(repo, self.state, owner="tester", phase="test")
 
+    def test_source_patch_digest_preserves_stream_order_and_literal_exclusions(self):
+        repo = self.repository()
+        git = ["git", "-C", str(repo)]
+        binary = repo / "binary.dat"
+        binary.write_bytes(bytes(range(256)))
+        (repo / "skip[1].txt").write_text("excluded\n")
+        (repo / "skip1.txt").write_text("included\n")
+        subprocess.run([*git, "add", "."], check=True)
+        binary.write_bytes(bytes(reversed(range(256))))
+
+        diff = ["--binary", "--full-index"]
+        paths = ["--", ".", ":(exclude,literal)skip[1].txt"]
+        patch = subprocess.check_output([*git, "diff", *diff, "HEAD", *paths])
+        index = subprocess.check_output([*git, "diff", "--cached", *diff, *paths])
+        self.assertIn(b"GIT binary patch", patch)
+        self.assertNotEqual(patch, index)
+        self.assertNotIn(b"skip[1].txt", patch + index)
+        self.assertIn(b"skip1.txt", patch)
+        expected = hashlib.sha256(patch + index).hexdigest()
+        self.assertEqual(
+            maintenance.source_state(repo, exclude=("skip[1].txt",))["patch_sha256"],
+            expected,
+        )
+
     def test_new_repository_without_head_can_be_bound(self):
         repo = self.root / "uncommitted-repo"
         subprocess.run(["git", "init", "-q", str(repo)], check=True)

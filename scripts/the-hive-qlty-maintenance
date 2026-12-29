@@ -148,6 +148,11 @@ def upgrade_claim(state_root: Path) -> Iterator[tuple[Path, dict[str, object]] |
         yield record, value
 
 
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def execute_steps(
     record: Path,
     value: dict,
@@ -186,14 +191,12 @@ def execute_steps(
                 check=False,
             )
         after = source_state(cwd) if cwd else None
-        with log.open("rb") as stream:
-            log_hash = hashlib.file_digest(stream, "sha256").hexdigest()
         value["steps"].append(
             {
                 "command": command[1:],
                 "exit_code": result.returncode,
                 "log": str(log),
-                "log_sha256": log_hash,
+                "log_sha256": file_sha256(log),
                 "source_before": before,
                 "source_after": after,
             }
@@ -299,27 +302,29 @@ def source_state(
     if head.returncode not in {0, 1}:
         raise ValueError("qlty_source_head_unavailable")
     revision = ["HEAD"] if head.returncode == 0 else []
-    patch = git(
-        "diff",
-        "--binary",
-        "--full-index",
-        *revision,
-        "--",
-        ".",
-        *(f":(exclude,literal){path}" for path in exclude),
-    )
-    index = git(
-        "diff",
-        "--cached",
-        "--binary",
-        "--full-index",
-        "--",
-        ".",
-        *(f":(exclude,literal){path}" for path in exclude),
-    )
+    pathspec = ["--", ".", *(f":(exclude,literal){path}" for path in exclude)]
+    patch_digest = hashlib.sha256()
+    for options, comparison in (([], revision), (["--cached"], [])):
+        command = [
+            "git",
+            "-C",
+            str(repository),
+            "diff",
+            *options,
+            "--binary",
+            "--full-index",
+            *comparison,
+            *pathspec,
+        ]
+        with subprocess.Popen(command, stdout=subprocess.PIPE) as process:
+            assert process.stdout is not None
+            hashlib.file_digest(process.stdout, lambda: patch_digest)
+            returncode = process.wait()
+            if returncode:
+                raise subprocess.CalledProcessError(returncode, command)
     return {
         "head": head.stdout.strip() if head.returncode == 0 else None,
-        "patch_sha256": hashlib.sha256(patch + index).hexdigest(),
+        "patch_sha256": patch_digest.hexdigest(),
         "file_metadata_sha256": hashlib.sha256(
             json.dumps(metadata, sort_keys=True).encode()
         ).hexdigest(),
@@ -664,7 +669,7 @@ def precommit(
         "owner": owner,
         "format_paths": format_paths,
         "source_before": source_state(repository),
-        "cli_sha256": hashlib.sha256(Path(qlty).read_bytes()).hexdigest(),
+        "cli_sha256": file_sha256(Path(qlty)),
         "steps": steps,
         "status": "running",
     }
@@ -713,8 +718,8 @@ def precommit(
             "exit_code": result.returncode,
             "stdout": str(stdout),
             "stderr": str(stderr),
-            "stdout_sha256": hashlib.sha256(stdout.read_bytes()).hexdigest(),
-            "stderr_sha256": hashlib.sha256(stderr.read_bytes()).hexdigest(),
+            "stdout_sha256": file_sha256(stdout),
+            "stderr_sha256": file_sha256(stderr),
             "source_before": before,
             "source_after": after,
             "started_at": started_at,
@@ -777,8 +782,7 @@ def precommit(
             formatting["status"] = "complete"
         value["formatted_source"] = source_state(repository)
         value["candidate_sha256"] = {
-            name: hashlib.sha256((repository / name).read_bytes()).hexdigest()
-            for name in format_paths
+            name: file_sha256(repository / name) for name in format_paths
         }
         output_fd, output_descriptors, output_entries = bind_invocation_output(
             repository
@@ -968,7 +972,7 @@ def precommit(
         value["plugins_after"] = after_plugins
         if not plugin_snapshots_equal(before_plugins, after_plugins):
             raise ValueError("qlty_plugins_changed")
-        if value["cli_sha256"] != hashlib.sha256(Path(qlty).read_bytes()).hexdigest():
+        if value["cli_sha256"] != file_sha256(Path(qlty)):
             raise ValueError("qlty_cli_changed")
         value["final_source"] = source_state(repository)
         value["status"] = (
