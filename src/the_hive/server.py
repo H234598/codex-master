@@ -1877,20 +1877,25 @@ def _read_resource_evidence_projection_v2(
 def _read_resource_operator_status() -> ResourceEvidenceOperatorViewV2:
     """Read one authorized V2 evidence document and return its operator view."""
 
-    with _resource_gate_composer_scope():
-        runtime = _RESOURCE_GATE_RUNTIME.get()
-        if runtime is None or not isinstance(runtime.state, HiveStateStore):
-            raise AgentError("resource_status_unavailable")
-        try:
+    try:
+        with contextlib.ExitStack() as owner:
+            runtime = _RESOURCE_GATE_RUNTIME.get()
+            if runtime is None:
+                hive = owner.enter_context(
+                    build_current_hive_runtime(
+                        repository_roots=None,
+                        materialize_principals=False,
+                        read_only=True,
+                    )
+                )
+                runtime = _resource_gate_inputs(
+                    hive.state, hive_runtime=hive, probe_cgroup=False
+                )
+            if not isinstance(runtime.state, HiveStateStore):
+                raise AgentError("resource_status_unavailable")
             return _read_resource_evidence_projection_v2(runtime).operator_status
-        except (
-            ResourceSnapshotError,
-            TypeError,
-            ValueError,
-            AttributeError,
-            OverflowError,
-        ):
-            raise AgentError("resource_status_unavailable") from None
+    except Exception:
+        raise AgentError("resource_status_unavailable") from None
 
 
 def _resource_operator_document(

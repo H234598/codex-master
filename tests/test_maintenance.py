@@ -2364,7 +2364,10 @@ def test_archive_tar_entry_budget_covers_small_files_and_pax_attributes(
         os.close(fd)
 
     entry_budget = sum(
-        maintenance_module._archive_tar_entry_space(entry) for entry in entries
+        maintenance_module._archive_tar_entry_space(
+            entry, len(maintenance_module._json_bytes(entry))
+        )
+        for entry in entries
     )
     tar_record_bytes = 20 * 512
     assert archive.stat().st_size <= entry_budget + tar_record_bytes
@@ -2382,6 +2385,16 @@ def test_archive_restore_estimate_uses_destination_allocation_unit() -> None:
     assert estimate(entries, allocation_unit=large_unit) - estimate(
         entries, allocation_unit=small_unit
     ) == 6 * (large_unit - small_unit)
+
+    trees = ([], [{"kind": "directory", "path": "größer", "xattrs": {}}], entries)
+    encode = maintenance_module._json_bytes
+    archive_bytes = 4 * 1024 * 1024 + sum(len(encode(tree)) for tree in trees)
+    archive_bytes += sum(
+        maintenance_module._archive_tar_entry_space(entry, len(encode(entry)))
+        for tree in trees
+        for entry in tree
+    )
+    assert estimate(*trees, allocation_unit=small_unit) == 2 * archive_bytes + 7 * small_unit
 
 
 def test_temporary_archive_rechecks_disk_reserve_under_archive_lock(

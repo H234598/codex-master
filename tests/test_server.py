@@ -52137,6 +52137,31 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
             synthetic["checks"]["monitor_unit"]["blocker"], "synthetic_fragment"
         )
 
+    def test_resource_operator_status_opens_read_only_owner_without_admission_preflight(self):
+        state = Mock(spec=server_module.HiveStateStore)
+        hive = SimpleNamespace(state=state)
+        resource_runtime = SimpleNamespace(state=state)
+        expected = self._valid_resource_status()
+        with (
+            patch.object(
+                server_module, "build_current_hive_runtime",
+                return_value=contextlib.nullcontext(hive),
+            ) as open_hive,
+            patch.object(
+                server_module, "_resource_gate_inputs", return_value=resource_runtime
+            ) as inputs,
+            patch.object(
+                server_module, "_read_resource_evidence_projection_v2",
+                return_value=SimpleNamespace(operator_status=expected),
+            ) as read,
+        ):
+            self.assertIs(server_module._read_resource_operator_status(), expected)
+        open_hive.assert_called_once_with(
+            repository_roots=None, materialize_principals=False, read_only=True
+        )
+        inputs.assert_called_once_with(state, hive_runtime=hive, probe_cgroup=False)
+        read.assert_called_once_with(resource_runtime)
+
     def test_resource_monitor_status_reports_ready_anchor_and_fresh_snapshot(
         self,
     ) -> None:
