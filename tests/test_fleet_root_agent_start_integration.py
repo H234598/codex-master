@@ -3452,6 +3452,34 @@ def test_native_worker_disk_denial_requires_confirmed_rollback(monkeypatch, roll
         assert len(requester_checks) == 3
 
 
+def test_worker_origin_pidfd_survives_order_acknowledgement():
+    root = system_bus
+    with ExitStack() as session_lifetime:
+        with ExitStack() as ingress_lifetime, ExitStack() as dispatch_lifetime:
+            ingress_pidfd = os.pidfd_open(os.getpid())
+            ingress_lifetime.callback(os.close, ingress_pidfd)
+            peer = root.GatewaySocketPeer(
+                os.getpid(), os.getuid(), os.getgid(), *root.pidfs_identity(ingress_pidfd),
+            )
+            order = root.TeamleadWorkerOrder("1" * 32, "codex-master", "workpackage-one", 7)
+            request = root._AcceptedWorkerOrder(order, "tl-" + "7" * 32, peer, ingress_pidfd, None)
+            retained = request.retain_origin(dispatch_lifetime)
+            session_lifetime.callback(dispatch_lifetime.pop_all().close)
+
+        assert retained.peer is peer
+        assert retained.order is order
+        assert retained.pidfd != request.pidfd
+        assert root.pidfs_identity(retained.pidfd) == (peer.pidfs_device, peer.pidfs_inode)
+        root._require_control2_pidfd(retained.pidfd, peer.pid)
+        with pytest.raises(OSError) as closed:
+            os.fstat(request.pidfd)
+        assert closed.value.errno == errno.EBADF
+
+    with pytest.raises(OSError) as closed:
+        os.fstat(retained.pidfd)
+    assert closed.value.errno == errno.EBADF
+
+
 @pytest.mark.parametrize("answer_query", [False, True])
 def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_path, monkeypatch, answer_query):
     from concurrent.futures import ThreadPoolExecutor

@@ -4387,6 +4387,11 @@ class _AcceptedWorkerOrder:
     deadline_ns: int | None = None
     read_answer: bool = False
 
+    def retain_origin(self, lifetime: ExitStack) -> _AcceptedWorkerOrder:
+        pidfd = os.dup(self.pidfd)
+        lifetime.callback(os.close, pidfd)
+        return replace(self, pidfd=pidfd)
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _TeamleadDelivery:
@@ -10639,6 +10644,9 @@ def _serve_installed_regular_v1(
                             _collect_managed_gemini_worker, session, worker, request.order, approval.package.objective,
                             registry=registry, release=release, deadline_ns=expires, authorize=authorize_task,
                         )
+                        # The watcher checks the same Teamleiterin peer after the
+                        # order socket has returned its start acknowledgement.
+                        session.retain_launch_resources(worker_origin)
                         return session
 
                     credentials = (
@@ -10675,15 +10683,16 @@ def _serve_installed_regular_v1(
                     session.collect_worker = collect_worker
                     return session
 
-                outcome = provider.start_worker(
-                    accepted_order=request, deadline_ns=expires,
-                    projection=_DynamicWorkerProjectionPortV1(project),
-                    home=partial(
-                        remote_worker_home_port, provider=provider, release=release,
-                        require_current_slot=require_slot, deadline_ns=expires,
-                    ),
-                    prepare=prepare, launch=launch,
-                )
+                with ExitStack() as worker_origin:
+                    outcome = provider.start_worker(
+                        accepted_order=request.retain_origin(worker_origin), deadline_ns=expires,
+                        projection=_DynamicWorkerProjectionPortV1(project),
+                        home=partial(
+                            remote_worker_home_port, provider=provider, release=release,
+                            require_current_slot=require_slot, deadline_ns=expires,
+                        ),
+                        prepare=prepare, launch=launch,
+                    )
                 # The project-plan cancellation is only authorized before A3.
                 # Retain the projection when quarantine owns an uncertain start.
                 if outcome["status"] == "started" or outcome["reason"] in {
