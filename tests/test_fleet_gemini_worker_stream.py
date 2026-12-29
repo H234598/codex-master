@@ -4,18 +4,51 @@ import os
 from pathlib import PurePosixPath
 import socket
 import ssl
+import sys
 from threading import Event
 from time import monotonic_ns
 
 import pytest
 
 from the_hive import fleet_gemini_worker_stream as stream
+from the_hive import fleet_worker_executor_files as executor_files
 from the_hive.fleet_home_broker_protocol import (
     AgentStartGeminiSelection,
     WORKER_WORKSPACE_PATH,
 )
 from the_hive.fleet_native_codex_readback import NativeCodexReadbackError
 from the_hive.fleet_runners import FleetRunnerError
+
+
+def test_gemini_file_tools_use_an_executor_connector_child(monkeypatch, tmp_path):
+    child_record = tmp_path / "connector-pid"
+    script = """
+import json
+import os
+from pathlib import Path
+import sys
+
+request = json.loads(sys.stdin.readline())
+assert request["method"] == "initialize"
+reply = {"id": request["id"], "result": {"environmentInfo": {"cwd": sys.argv[1]}}}
+print(json.dumps(reply), flush=True)
+assert json.loads(sys.stdin.readline())["method"] == "initialized"
+assert sys.stdin.readline() == ""
+Path(sys.argv[2]).write_text(str(os.getpid()))
+"""
+    workspace = PurePosixPath(WORKER_WORKSPACE_PATH)
+
+    def command(mcs_pair):
+        assert mcs_pair == "c109,c497"
+        return sys.executable, "-I", "-B", "-c", script, workspace.as_uri(), str(child_record)
+
+    monkeypatch.setattr(executor_files, "worker_executor_stdio_command", command)
+    with executor_files.lease_worker_executor_files(
+        "c109,c497", workspace, allow_writes=False, timeout_seconds=5,
+    ) as files:
+        assert files.declarations()[0]["name"] == "read_project_file"
+
+    assert int(child_record.read_text()) != os.getpid()
 
 
 @pytest.mark.parametrize("kind", ("valid", "wrong_peer", "wrong_marker"))
