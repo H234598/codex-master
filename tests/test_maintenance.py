@@ -1796,7 +1796,8 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
     (source / "worktree-output.txt").write_bytes(b"worktree archive output\n" * 65536)
     producer_before = _file_snapshot(producer)
     before = lifecycle.snapshot()
-    preview = server_module._worktree_maintenance_plan()
+    assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
+    preview = json.loads(capsys.readouterr().out)
     assert any(
         candidate.get("source") == str(source) and candidate.get("eligible") is True
         for candidate in preview["candidates"]
@@ -1805,7 +1806,13 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
         for item in preview["candidates"]
     ]
     assert lifecycle.snapshot() == before
-    server_module._approve_worktree_maintenance(preview["preview_digest"])
+    assert server_module.main_cli([
+        "worktree-maintenance", "approve", "--preview-digest", preview["preview_digest"],
+    ]) == 0
+    approval = json.loads(capsys.readouterr().out)["approval"]
+    assert approval["preview_digest"] == preview["preview_digest"]
+    assert approval["contract_digest"] == preview["contract_digest"]
+    assert lifecycle.snapshot() == before
     exit_code = server_module.main_cli(
         [
             "worktree-maintenance",
