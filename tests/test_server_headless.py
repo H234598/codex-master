@@ -3791,9 +3791,11 @@ def test_worktree_create_registers_public_attestation_without_path_leak(
     assert binding is not None
 
 
-def test_worktree_create_does_not_make_checkout_at_disk_reserve(
+@pytest.mark.parametrize("available_blocks", [(100,), (101, 100)])
+def test_worktree_create_does_not_publish_checkout_at_disk_reserve(
     monkeypatch,
     registered_headless_project,
+    available_blocks,
 ) -> None:
     project = registered_headless_project
     target = project.worktrees / "agent-d1"
@@ -3808,13 +3810,14 @@ def test_worktree_create_does_not_make_checkout_at_disk_reserve(
         opened = os.fstat(fd)
         if (opened.st_dev, opened.st_ino) != (parent.st_dev, parent.st_ino):
             return real_fstatvfs(fd)
-        disk_observations.append(fd)
-        return SimpleNamespace(f_blocks=1000, f_frsize=1024**3, f_bavail=100)
+        remaining = available_blocks[len(disk_observations)]
+        disk_observations.append(remaining)
+        return SimpleNamespace(f_blocks=1000, f_frsize=1024**3, f_bavail=remaining)
 
     monkeypatch.setattr(server.os, "fstatvfs", constrained_space)
     with pytest.raises(server.AgentError, match="^worktree_disk_reserve_unavailable$"):
-        server.worktree_create_for_agent("d1", path=str(target))
-    assert len(disk_observations) == 1
+        server.worktree_create_for_agent("d1", path=str(target), base_ref="HEAD")
+    assert tuple(disk_observations) == available_blocks
     assert not target.exists()
     assert project.lifecycle.snapshot() == before
     assert set(git_worktrees.glob("*")) == git_admin_before
