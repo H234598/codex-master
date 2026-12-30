@@ -2,6 +2,17 @@
 
 Dieses Verfahren zeigt zuerst eine unverbindliche, nur lesende Vorschau. Eine erste Freigabe bindet die geprüfte Vorschau an den aktuellen Code, die Protokollversion, die konfigurierte Projektliste, die Projekt- und Archivverzeichnisse sowie die erkannte Aufrufabdeckung. Der Benutzer-Timer startet ausschließlich den bereits freigegebenen Lauf. Die Freigabe ersetzt keine erneute Prüfung der Kandidaten, der Lifecycle-Evidenz oder der Prozessreferenzen.
 
+## Status
+
+`worktree-maintenance status --summary` liest Dateisystemdaten, globale
+Lifecycle-Barrieren und im gehaltenen Lifecycle-Snapshot beobachtete Nutzungen,
+Wartungsclaims und aktive Producer-Bindungen. Gemeinsam genutzte Repository-
+und Worktree-Pfade bleiben in jeder betroffenen Projektansicht sichtbar. Die
+Ausgabe enthält keine vollständige Kandidatenliste und keine per-Kandidat
+ermittelten RAM- oder Qualitätsreferenzen sowie keine Bereinigungsbewertung.
+Der vollständige `status` zeigt das verfügbare Kandidateninventar und separate
+RAM-Reservierungen; `plan` bleibt die Vorschau zur Freigabe.
+
 ## Vorschau und erste Freigabe
 
 Für jedes Projekt wird in `codex-maintenance.json` unter `repositories` ein eigener Eintrag gepflegt. Die Datei verwendet das Schema der Hive-Konfiguration und hat eine leere `principals`-Liste. Der Installer übernimmt sie, wenn sie im geprüften Release enthalten ist, und bindet sie über das Manifest an die installierte Generation. Die Pilotsteuerung bezieht ihre Konfiguration weiterhin aus `codex-hive.json`.
@@ -29,6 +40,16 @@ the-hive-mcp worktree-maintenance approve --preview-digest sha256:<digest-aus-de
 ```
 
 Die Freigabe speichert nur den Digest und den gebundenen Vertragsdigest im Hive-State. Sie verändert keine Projektquelle. Änderungen an Code, Protokoll, stabiler Projektkonfiguration, konfigurierten Projekt- oder Archivpfaden und Aufrufabdeckung machen die Freigabe ungültig. Eine neue Vorschau und erneute Freigabe sind dann erforderlich. Flüchtige Geräte-, Inode-, Mount- und Namespace-Identitäten gehören nicht zu dieser dauerhaften Freigabe. Der Owner prüft die aktuelle Quell- und Archividentität bei jedem Vorgang erneut und verweigert den Lauf vor einem Claim, wenn die physischen Prüfungen nicht übereinstimmen oder nicht zuverlässig möglich sind. Eine solche momentane Abweichung verbraucht die stabile Freigabe nicht.
+
+Die eigenständigen Befehle `plan` und `status` lesen die kanonische
+Lifecycle-Quelle über die bestehenden Sperren und den bestätigten Native- und
+Pin-Beleg des Host-Owners. Sie können damit vorhandene Schutzreferenzen und
+Claims anzeigen. Fehlt diese Bindung oder stimmt ein Beleg nicht mehr, melden
+die Befehle den weiterhin lesbaren Registrierungsstand und behandeln die
+betroffenen Quellen als geschützt. Die lesende Abfrage legt keine
+Lifecycle-Bindung und keinen Claim an. Die separat erforderliche Abdeckung
+der nativen Aufrufwege bleibt eine Voraussetzung für die automatische
+Freigabe.
 
 ## Schwellen und Schutzregeln
 

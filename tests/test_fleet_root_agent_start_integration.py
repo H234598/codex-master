@@ -8167,7 +8167,7 @@ def test_root_review_view_refuses_an_unbound_mount_in_an_ordinary_start(tmp_path
 
 
 def test_root_review_view_publication_resumes_after_interrupted_rename(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, restore_fixture_directory_mode
 ):
     registry_path = tmp_path / "registry"
     registry_path.mkdir(mode=0o700)
@@ -8211,6 +8211,7 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(
     def install(_fd, assets, owner):
         assert owner == (0, 0)
         if staged.stat().st_mode & 0o200:
+            restore_fixture_directory_mode(staged)
             for asset in assets:
                 member = asset.member
                 path = staged / member.relative_path
@@ -8334,11 +8335,14 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(
 
 
 @pytest.mark.parametrize("drift", [None, "manifest", "patch"])
-def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drift):
+def test_root_review_input_uses_only_the_pinned_diff(
+    tmp_path, monkeypatch, drift, restore_fixture_directory_mode,
+):
     from the_hive.dynamic_teamlead_a3_registry import PreparedRootReviewAssignment
 
     view = tmp_path / f"review-view-{MCS}"
     view.mkdir()
+    restore_fixture_directory_mode(view)
     label = f"system_u:object_r:the_hive_review_project_t:s0:{MCS}".encode()
     label_name = "user.hive_review_test_label"
     os.setxattr(view, label_name, label)

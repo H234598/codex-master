@@ -627,6 +627,40 @@ def staged_formatter_cwd(
     return parts[1]
 
 
+def project_evidence_logs(evidence_directory: Path, binding: dict) -> Path:
+    """Keep precommit evidence outside the checkout and within its project."""
+    collection = next(
+        (
+            parent
+            for parent in evidence_directory.parents
+            if parent.name == "artifacts" and parent.parent.name == ".hive"
+        ),
+        None,
+    )
+    if collection is None:
+        raise ValueError("qlty_evidence_directory_invalid")
+    source = collection.parent.parent / "repo"
+    try:
+        if (
+            evidence_directory.resolve(strict=True) != evidence_directory
+            or source.resolve(strict=True) != source
+        ):
+            raise ValueError("qlty_evidence_directory_invalid")
+        primary = (
+            binding
+            if Path(binding["repository"]) == source
+            else repository_binding(source)
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ValueError("qlty_evidence_directory_invalid") from error
+    if (
+        primary["repository"] != str(source)
+        or primary["identity"] != binding["identity"]
+    ):
+        raise ValueError("qlty_evidence_directory_invalid")
+    return evidence_directory / "qlty"
+
+
 def precommit(
     repository: Path,
     state_root: Path,
@@ -637,7 +671,8 @@ def precommit(
     evidence_directory: Path | None = None,
 ) -> int:
     """Run one explicitly ordered check; there is no repository time claim."""
-    repository = Path(repository_binding(repository)["repository"])
+    binding = repository_binding(repository)
+    repository = Path(binding["repository"])
     if not format_paths or len(set(format_paths)) != len(format_paths):
         raise ValueError("qlty_format_scope_required")
     for name in format_paths:
@@ -649,17 +684,14 @@ def precommit(
             or not path.is_file()
         ):
             raise ValueError("qlty_format_scope_invalid")
-    private_directory(state_root)
     if evidence_directory is None:
         logs = state_root / "logs"
     else:
-        logs = evidence_directory / "qlty"
-        if (
-            evidence_directory.resolve(strict=True) != evidence_directory
-            or logs.is_relative_to(repository)
-        ):
+        logs = project_evidence_logs(evidence_directory, binding)
+        if logs.is_relative_to(repository):
             raise ValueError("qlty_evidence_directory_invalid")
         private_directory(evidence_directory)
+    private_directory(state_root)
     private_directory(logs)
     logs = logs / uuid4().hex
     logs.mkdir(mode=0o700)
@@ -1042,6 +1074,10 @@ def main() -> int:
     ):
         parser.error("--repo and the operation's owner/guard fields are required")
     if args.operation == "precommit":
+        if args.evidence_directory is None:
+            parser.error(
+                "precommit requires --evidence-directory in the registered project"
+            )
         return precommit(
             args.repo,
             args.state_root,

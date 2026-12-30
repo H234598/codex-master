@@ -32,6 +32,19 @@ def workflow_step_run(name: str) -> str:
     )
 
 
+def test_ci_triggers_keep_pull_requests_main_and_explicit_branch_checks() -> None:
+    workflow = yaml.safe_load(workflow_text())
+    # PyYAML interprets an unquoted "on" key as True.
+    triggers = workflow.get("on", workflow.get(True))
+    expected = {
+        "push": {"branches": ["main", "ci/**"], "tags": ["**"]},
+        "pull_request": None,
+        "workflow_dispatch": None,
+    }
+    if triggers != expected:
+        pytest.fail(f"Unexpected CI triggers: {triggers!r}")
+
+
 def test_ruff_gate_is_pinned_and_non_mutating() -> None:
     workflow = workflow_text()
 
@@ -90,12 +103,15 @@ def test_remaining_suite_uses_private_home_pytest_basetemp() -> None:
     step = workflow_step_run("Run remaining unit tests with Python 3.12")
 
     make_temp = 'mktemp -d "${HOME}/.the-hive-pytest.XXXXXX"'
+    cleanup_temp = "trap 'rm -rf -- \"${pytest_parent}\"' EXIT"
     chmod_temp = 'chmod 700 "${pytest_parent}"'
     set_basetemp = '--basetemp="${pytest_tmp}"'
-    assert make_temp in step
-    assert chmod_temp in step
-    assert set_basetemp in step
-    assert step.index(make_temp) < step.index(chmod_temp) < step.index(set_basetemp)
+    created = step.find(make_temp)
+    cleanup_registered = step.find(cleanup_temp)
+    permissions_set = step.find(chmod_temp)
+    pytest_started = step.find(set_basetemp)
+    if not 0 <= created < cleanup_registered < permissions_set < pytest_started:
+        pytest.fail("Expected scratch creation, cleanup trap and basetemp in order")
 
 
 def test_structural_qualification_node_runs_once() -> None:

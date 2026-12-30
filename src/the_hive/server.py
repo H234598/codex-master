@@ -16856,8 +16856,7 @@ def _maintenance_status_lifecycle(
             ram = ()
             if include_inventory:
                 producers = tuple(
-                    (run, lifecycle.producer_state(run))
-                    for run in lifecycle.producer_runs()
+                    (state.run, state) for state in lifecycle.producer_states()
                 )
                 ram = lifecycle.ram_runs()
             staged = []
@@ -16872,6 +16871,20 @@ def _maintenance_status_lifecycle(
                         binding.repository_id == repository_identity
                         and binding.git_common_directory
                         == registered.common_git_identity.path
+                    )
+
+                worktrees = (
+                    registered.project_container / ".hive" / "worktrees"
+                    if registered.project_container is not None
+                    else None
+                )
+
+                def holds_producer(producer_project, binding):
+                    source = binding.canonical_source_path
+                    return belongs(binding) and (
+                        producer_project == project
+                        or source == registered.local_root
+                        or (worktrees is not None and source.is_relative_to(worktrees))
                     )
 
                 claims = [
@@ -16896,13 +16909,17 @@ def _maintenance_status_lifecycle(
                     for reason, bindings in (
                         ("worktree_in_use", (use.binding for use in snapshot.active_uses)),
                         ("maintenance_claim_active", (claim.candidate for claim in claims)),
-                        ("producer_reference_active", snapshot.active_producer_bindings),
                     ):
                         for binding in bindings:
                             if belongs(binding):
                                 protected.setdefault(
                                     binding.canonical_source_path, set()
                                 ).add(reason)
+                    for producer_project, binding in snapshot.active_producer_bindings:
+                        if holds_producer(producer_project, binding):
+                            protected.setdefault(
+                                binding.canonical_source_path, set()
+                            ).add("producer_reference_active")
                     staged.append(
                         {
                             "claims": observed_claims,
@@ -16940,6 +16957,10 @@ def _maintenance_status_lifecycle(
                         run.binding.canonical_source_path: run.binding
                         for run, state in producers
                         if run.project_id == project
+                        or (
+                            state.phase != "ended"
+                            and holds_producer(run.project_id, run.binding)
+                        )
                     }
                 )
                 candidates = []
@@ -17070,6 +17091,30 @@ def _read_only_maintenance_gate(runtime: HiveRuntime) -> ResourceGateRuntime:
     )
 
 
+def _build_maintenance_read_owner() -> HiveRuntime:
+    """Keep the Registry view available when Lifecycle proof is missing."""
+    from the_hive.hive.runtime import HiveRuntimeError
+    from the_hive.hive.state import HiveStateError
+
+    try:
+        root, inputs = _current_hive_input_files()
+        return build_current_hive_runtime(
+            repository_roots=None,
+            read_only=True,
+            lifecycle_source=_host_lifecycle_source(root, inputs, observation=True),
+        )
+    except (
+        AgentError,
+        HiveRuntimeError,
+        HiveStateError,
+        WorktreeLifecycleError,
+        RepositoryError,
+        HiveConfigError,
+        OSError,
+    ):
+        return build_current_hive_runtime(repository_roots=None, read_only=True)
+
+
 def _worktree_maintenance_status(*, include_inventory: bool = True) -> dict[str, object]:
     """One read-only view; preview scans and writable maintenance guards excluded."""
     from the_hive.hive.runtime import HiveRuntimeError
@@ -17170,11 +17215,7 @@ def _worktree_maintenance_status(*, include_inventory: bool = True) -> dict[str,
                     raise
     # Build only the existing read-only Hive owner; no G5 startup or adapter bind.
     try:
-        read_owner = build_current_hive_runtime(
-            repository_roots=None,
-            materialize_principals=False,
-            read_only=True,
-        )
+        read_owner = _build_maintenance_read_owner()
     except (
         AgentError,
         HiveRuntimeError,
@@ -17200,11 +17241,7 @@ def _worktree_maintenance_preview_scope() -> Iterator[None]:
         yield
         return
     try:
-        owner = build_current_hive_runtime(
-            repository_roots=None,
-            materialize_principals=False,
-            read_only=True,
-        )
+        owner = _build_maintenance_read_owner()
     except (AgentError, HiveRuntimeError, HiveStateError, RepositoryError, HiveConfigError, OSError) as exc:
         raise AgentError("maintenance_owner_unavailable") from exc
     with owner as runtime, _resource_gate_runtime_scope(_read_only_maintenance_gate(runtime)):
@@ -47606,7 +47643,10 @@ def _main_cli_impl(argv: list[str]) -> int:
     )
     p_maintenance_status.add_argument(
         "--summary", action="store_true",
-        help="Read filesystem and protection status without walking project inventories",
+        help=(
+            "Read filesystem, global guards, and observed use, claim, and producer "
+            "bindings without a full candidate inventory"
+        ),
     )
     p_approve_worktree = worktree_maintenance_sub.add_parser("approve")
     p_approve_worktree.add_argument("--preview-digest", required=True)
@@ -48496,6 +48536,38 @@ def current_admission_store() -> FileAdmissionStore:
     return FileAdmissionStore(ADMISSION_STATE_FILE, ADMISSION_LOCK_FILE)
 
 
+def _current_hive_input_files() -> tuple[Path, dict[Path, bytes] | None]:
+    from the_hive.runtime_layout import (
+        MAINTENANCE_CONFIG_NAME,
+        _PLUGIN_BUNDLE_DIRECTORY,
+    )
+
+    root = repo_root()
+    if root.name != _PLUGIN_BUNDLE_DIRECTORY:
+        return root, None
+    layout = _runtime_layout()
+    contents = layout.read_attested_files(
+        ("codex-hive.json", "codex-agent-classes.json"),
+        optional=(MAINTENANCE_CONFIG_NAME,),
+    )
+    return layout.root, {layout.root / name: raw for name, raw in contents.items()}
+
+
+def _host_lifecycle_source(
+    root: Path, inputs: dict[Path, bytes] | None, *, observation: bool = False
+):
+    from the_hive.hive.lifecycle_owner import HostLifecycleSource
+
+    return HostLifecycleSource(
+        config_path=root / "codex-hive.json",
+        classes_path=root / "codex-agent-classes.json",
+        state_root=STATE_ROOT / "hive",
+        native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
+        runtime_inputs=inputs,
+        observation=observation,
+    )
+
+
 def build_current_hive_runtime(
     *,
     repository_roots: Mapping[str, Path] | None,
@@ -48510,27 +48582,17 @@ def build_current_hive_runtime(
     from the accepted protected configuration.
     """
 
-    from the_hive.runtime_layout import (
-        MAINTENANCE_CONFIG_NAME,
-        _PLUGIN_BUNDLE_DIRECTORY,
-    )
+    from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME
 
-    root = repo_root()
-    runtime_inputs = None
-    if root.name == _PLUGIN_BUNDLE_DIRECTORY:
-        layout = _runtime_layout()
-        root = layout.root
-        config_path = root / "codex-hive.json"
-        classes_path = root / "codex-agent-classes.json"
-        maintenance_path = root / MAINTENANCE_CONFIG_NAME
-        contents = layout.read_attested_files(
-            (config_path.name, classes_path.name), optional=(maintenance_path.name,)
-        )
-        runtime_inputs = {root / name: raw for name, raw in contents.items()}
+    root, runtime_inputs = _current_hive_input_files()
+    config_path = root / "codex-hive.json"
+    classes_path = root / "codex-agent-classes.json"
+    if runtime_inputs is not None:
         classes = load_agent_class_catalog_snapshot_bytes(
-            contents[classes_path.name]
+            runtime_inputs[classes_path]
         ).classes
-        baseline = load_hive_config_bytes(contents[config_path.name], classes)
+        baseline = load_hive_config_bytes(runtime_inputs[config_path], classes)
+        maintenance_path = root / MAINTENANCE_CONFIG_NAME
         maintenance = None
         if maintenance_path in runtime_inputs:
             maintenance = load_maintenance_declarations(
@@ -48539,8 +48601,8 @@ def build_current_hive_runtime(
             if maintenance is None:
                 raise AgentError("native_hook_runtime_configuration_changed")
     else:
-        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-        baseline = load_hive_config(root / "codex-hive.json", classes)
+        classes = load_agent_class_catalog(classes_path)
+        baseline = load_hive_config(config_path, classes)
         maintenance = _load_runtime_maintenance_declarations(root, classes)
     config, _registration = select_protected_runtime_config(
         baseline, classes, maintenance=maintenance
@@ -48553,17 +48615,7 @@ def build_current_hive_runtime(
             for item in config.repositories
         }
     if lifecycle_source is None and not read_only:
-        from the_hive.hive.lifecycle_owner import HostLifecycleSource
-
-        lifecycle_source = HostLifecycleSource(
-            config_path=root / "codex-hive.json",
-            classes_path=root / "codex-agent-classes.json",
-            state_root=STATE_ROOT / "hive",
-            native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
-            **(
-                {"runtime_inputs": runtime_inputs} if runtime_inputs is not None else {}
-            ),
-        )
+        lifecycle_source = _host_lifecycle_source(root, runtime_inputs)
     clock = now if callable(now) else None
     options = (
         {"lifecycle_source": lifecycle_source} if lifecycle_source is not None else {}
