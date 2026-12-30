@@ -106,12 +106,11 @@ def test_remaining_suite_uses_private_home_pytest_basetemp() -> None:
     cleanup_temp = "trap 'rm -rf -- \"${pytest_parent}\"' EXIT"
     chmod_temp = 'chmod 700 "${pytest_parent}"'
     set_basetemp = '--basetemp="${pytest_tmp}"'
-    if not (
-        0 <= step.find(make_temp)
-        < step.find(cleanup_temp)
-        < step.find(chmod_temp)
-        < step.find(set_basetemp)
-    ):
+    created = step.find(make_temp)
+    cleanup_registered = step.find(cleanup_temp)
+    permissions_set = step.find(chmod_temp)
+    pytest_started = step.find(set_basetemp)
+    if not 0 <= created < cleanup_registered < permissions_set < pytest_started:
         pytest.fail("Expected scratch creation, cleanup trap and basetemp in order")
 
 
