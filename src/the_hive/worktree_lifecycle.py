@@ -251,7 +251,7 @@ class WorktreeLifecycleSnapshot:
     revision: int
     active_uses: tuple[UseLease, ...]
     maintenance_claims: tuple[MaintenanceClaim, ...]
-    active_producer_bindings: tuple[WorktreeBinding, ...] = ()
+    active_producer_bindings: tuple[tuple[str, WorktreeBinding], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2843,9 +2843,12 @@ class WorktreeLifecycleStore:
                 claims.append(tree.maintenance_claim)
         active_producer_bindings = (
             tuple(
-                _producer_from_payload(row["run"]).binding
-                for row in _producer_runs(document).values()
-                if row["phase"] != "ended"
+                (producer.project_id, producer.binding)
+                for producer in (
+                    _producer_from_payload(row["run"])
+                    for row in _producer_runs(document).values()
+                    if row["phase"] != "ended"
+                )
             )
             if include_active_producers
             else ()

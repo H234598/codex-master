@@ -16874,6 +16874,20 @@ def _maintenance_status_lifecycle(
                         == registered.common_git_identity.path
                     )
 
+                worktrees = (
+                    registered.project_container / ".hive" / "worktrees"
+                    if registered.project_container is not None
+                    else None
+                )
+
+                def holds_producer(producer_project, binding):
+                    source = binding.canonical_source_path
+                    return belongs(binding) and (
+                        producer_project == project
+                        or source == registered.local_root
+                        or (worktrees is not None and source.is_relative_to(worktrees))
+                    )
+
                 claims = [
                     claim
                     for claim in snapshot.maintenance_claims
@@ -16896,13 +16910,17 @@ def _maintenance_status_lifecycle(
                     for reason, bindings in (
                         ("worktree_in_use", (use.binding for use in snapshot.active_uses)),
                         ("maintenance_claim_active", (claim.candidate for claim in claims)),
-                        ("producer_reference_active", snapshot.active_producer_bindings),
                     ):
                         for binding in bindings:
                             if belongs(binding):
                                 protected.setdefault(
                                     binding.canonical_source_path, set()
                                 ).add(reason)
+                    for producer_project, binding in snapshot.active_producer_bindings:
+                        if holds_producer(producer_project, binding):
+                            protected.setdefault(
+                                binding.canonical_source_path, set()
+                            ).add("producer_reference_active")
                     staged.append(
                         {
                             "claims": observed_claims,
@@ -16940,6 +16958,10 @@ def _maintenance_status_lifecycle(
                         run.binding.canonical_source_path: run.binding
                         for run, state in producers
                         if run.project_id == project
+                        or (
+                            state.phase != "ended"
+                            and holds_producer(run.project_id, run.binding)
+                        )
                     }
                 )
                 candidates = []
@@ -47622,7 +47644,10 @@ def _main_cli_impl(argv: list[str]) -> int:
     )
     p_maintenance_status.add_argument(
         "--summary", action="store_true",
-        help="Read filesystem and protection status without walking project inventories",
+        help=(
+            "Read filesystem, global guards, and observed use, claim, and producer "
+            "bindings without a full candidate inventory"
+        ),
     )
     p_approve_worktree = worktree_maintenance_sub.add_parser("approve")
     p_approve_worktree.add_argument("--preview-digest", required=True)
