@@ -2279,15 +2279,31 @@ def test_maintenance_summary_reports_positive_lifecycle_evidence(
     assert row["global_protection"]["value"]["reasons"] == ["native_reference_active"]
 
 
-def test_maintenance_summary_filters_active_producers_by_project_id(
+@pytest.mark.parametrize("include_inventory", (False, True))
+@pytest.mark.parametrize("share_worktree", (False, True))
+def test_maintenance_status_keeps_shared_and_filters_foreign_producers(
     registered_archive_owner: OwnerFixture,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    include_inventory: bool,
+    share_worktree: bool,
 ) -> None:
     owner = registered_archive_owner
     binding = owner.binding
     foreign_binding = replace(binding, canonical_source_path=Path("/other/worktree"))
     project = owner.runtime.repositories.get("repo-one")
+    root_info = project.local_root.stat()
+    root_binding = replace(
+        binding,
+        canonical_source_path=project.local_root,
+        device=root_info.st_dev,
+        inode=root_info.st_ino,
+    )
+    local_binding, shared_binding = (
+        (root_binding, binding) if share_worktree else (binding, root_binding)
+    )
+    state = HiveStateStore(tmp_path / "snapshot-state")
+    local_device, local_inode = state.physical_identity
 
     def producer_row(project_id: str, producer_binding: WorktreeBinding):
         producer = lifecycle_module.ProducerRun(
@@ -2306,8 +2322,8 @@ def test_maintenance_summary_filters_active_producers_by_project_id(
             owner_process=lifecycle_module.ProcessIdentity(
                 pid=os.getpid(), start_time_ticks=1, boot_id="fixture"
             ),
-            local_device=producer_binding.device,
-            local_inode=producer_binding.inode,
+            local_device=local_device,
+            local_inode=local_inode,
             created_at=1,
         )
         return {
@@ -2322,18 +2338,19 @@ def test_maintenance_summary_filters_active_producers_by_project_id(
             "ended_at": None,
         }
 
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "snapshot-state"))
+    lifecycle = WorktreeLifecycleStore(state)
     monkeypatch.setattr(lifecycle, "hold_owner_inputs", nullcontext)
     monkeypatch.setattr(lifecycle, "_owner_entry", lambda *, read_only: nullcontext())
     monkeypatch.setattr(
         lifecycle,
         "_read_locked",
         lambda: {
+            **lifecycle_module._empty_document(),
             "revision": 7,
-            "worktrees": {},
             "producer_runs": {
-                "producer-repo-one": producer_row("repo-one", binding),
-                "producer-repo-alias": producer_row("repo-alias", foreign_binding),
+                "producer-repo-one": producer_row("repo-one", local_binding),
+                "producer-repo-alias": producer_row("repo-alias", shared_binding),
+                "producer-repo-other": producer_row("repo-other", foreign_binding),
             },
         },
     )
@@ -2345,30 +2362,44 @@ def test_maintenance_summary_filters_active_producers_by_project_id(
     monkeypatch.setattr(
         server_module, "_worktree_lifecycle_store", lambda **_: lifecycle
     )
-    row = {"repository_id": "repo-one"}
+    row = {
+        "repository_id": "repo-one",
+        "candidate_inventory": {"state": "known"},
+    }
     gate = SimpleNamespace(now_utc=lambda: datetime(2026, 12, 30, tzinfo=timezone.utc))
     server_module._maintenance_status_lifecycle(
         owner.runtime,
         [row],
         {"repo-one": []},
         gate,
-        include_inventory=False,
+        include_inventory=include_inventory,
     )
 
     observation = row["protected_candidates"]
+    reasons = ["producer_reference_active"]
+    if include_inventory:
+        reasons.append("runtime_end_evidence_unavailable")
     expected = {
         "revision": 7,
         "candidates": [
             {
-                "source": str(binding.canonical_source_path),
-                "reasons": ["producer_reference_active"],
+                "source": str(source),
+                "reasons": reasons,
                 "last_use_ended_at": None,
                 "cleanup_eligibility": "not_evaluated",
             }
+            for source in sorted(
+                {local_binding.canonical_source_path, shared_binding.canonical_source_path}
+            )
         ],
     }
+    status = (
+        ("known", None)
+        if include_inventory
+        else ("unknown", "candidate_inventory_not_requested")
+    )
     actual = (observation["state"], observation["reason"], observation["value"])
-    if actual != ("unknown", "candidate_inventory_not_requested", expected):
+    if actual != (*status, expected):
         pytest.fail(f"Unexpected project producer observation: {observation}")
 
 

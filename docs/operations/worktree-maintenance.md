@@ -6,7 +6,8 @@ Dieses Verfahren zeigt zuerst eine unverbindliche, nur lesende Vorschau. Eine er
 
 `worktree-maintenance status --summary` liest Dateisystemdaten, globale
 Lifecycle-Barrieren und im gehaltenen Lifecycle-Snapshot beobachtete Nutzungen,
-Wartungsclaims und aktive Producer-Bindungen des registrierten Projekts. Die
+Wartungsclaims und aktive Producer-Bindungen. Gemeinsam genutzte Repository-
+und Worktree-Pfade bleiben in jeder betroffenen Projektansicht sichtbar. Die
 Ausgabe enthält keine vollständige Kandidatenliste und keine per-Kandidat
 ermittelten RAM- oder Qualitätsreferenzen sowie keine Bereinigungsbewertung.
 Der vollständige `status` zeigt das verfügbare Kandidateninventar und separate

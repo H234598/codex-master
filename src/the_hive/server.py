@@ -16874,6 +16874,20 @@ def _maintenance_status_lifecycle(
                         == registered.common_git_identity.path
                     )
 
+                worktrees = (
+                    registered.project_container / ".hive" / "worktrees"
+                    if registered.project_container is not None
+                    else None
+                )
+
+                def holds_producer(producer_project, binding):
+                    source = binding.canonical_source_path
+                    return belongs(binding) and (
+                        producer_project == project
+                        or source == registered.local_root
+                        or (worktrees is not None and source.is_relative_to(worktrees))
+                    )
+
                 claims = [
                     claim
                     for claim in snapshot.maintenance_claims
@@ -16903,7 +16917,7 @@ def _maintenance_status_lifecycle(
                                     binding.canonical_source_path, set()
                                 ).add(reason)
                     for producer_project, binding in snapshot.active_producer_bindings:
-                        if producer_project == project and belongs(binding):
+                        if holds_producer(producer_project, binding):
                             protected.setdefault(
                                 binding.canonical_source_path, set()
                             ).add("producer_reference_active")
@@ -16944,6 +16958,10 @@ def _maintenance_status_lifecycle(
                         run.binding.canonical_source_path: run.binding
                         for run, state in producers
                         if run.project_id == project
+                        or (
+                            state.phase != "ended"
+                            and holds_producer(run.project_id, run.binding)
+                        )
                     }
                 )
                 candidates = []
