@@ -1,12 +1,13 @@
 """Only upgrades are time-limited; precommit checks bind current bytes and tools."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, redirect_stderr
 import importlib.machinery
 import importlib.util
 import json
 import hashlib
 import copy
 import fnmatch
+from io import StringIO
 import tomllib
 from pathlib import Path
 import subprocess
@@ -356,6 +357,30 @@ class MaintenanceTests(unittest.TestCase):
             evidence_directory=evidence_directory,
         )
 
+    def test_precommit_cli_requires_evidence_directory_before_opening_state(self):
+        argv = [
+            str(SCRIPT),
+            "precommit",
+            "--state-root",
+            str(self.state),
+            "--repo",
+            str(self.root / "unopened-repo"),
+            "--owner",
+            "queen-ordered-fixture",
+            "--format-path",
+            "candidate.py",
+        ]
+        errors = StringIO()
+        with (
+            patch("sys.argv", argv),
+            redirect_stderr(errors),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            maintenance.main()
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("precommit requires --evidence-directory", errors.getvalue())
+        self.assertFalse(self.state.exists())
+
     def receipts(self):
         return [
             json.loads(path.read_text())
@@ -625,9 +650,11 @@ class MaintenanceTests(unittest.TestCase):
 
         self.effect = verify_guard
         with spy:
-            self.assertEqual(self.invoke_precommit(repo, evidence_directory=evidence), 0)
+            self.assertEqual(
+                self.invoke_precommit(repo, evidence_directory=evidence), 0
+            )
 
-        record, = (evidence / "qlty").glob("*/precommit.json")
+        (record,) = (evidence / "qlty").glob("*/precommit.json")
         receipt = json.loads(record.read_text())
         self.assertEqual(receipt["status"], "complete")
         for step in receipt["steps"]:

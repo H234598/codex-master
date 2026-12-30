@@ -86,9 +86,12 @@ Konfiguration, Pluginset und CLI sowie seine Driftprüfungen bei.
 Die bestehenden `work`-, `test`- und `freeze`-Guards werden mit ihrer eigenen
 Owner- und Guardkennung regulär beendet. Fremde Guards werden nicht entfernt.
 Vor jedem Commit veranlasst die Königin den frischen vollständigen
-`precommit`-Lauf über den geprüften gemeinsamen Qualitätsowner
-`<UID-Home>/the_hive/scripts/the-hive-qlty-maintenance`. Er führt nach der
-begrenzten Formatierung `metrics --all`, `smells --all --no-snippets` und
+`precommit`-Lauf über den geprüften gemeinsamen Qualitätsowner.
+Der Aufruf benötigt `--evidence-directory` mit einem bereits angelegten,
+privaten Artefaktverzeichnis des Laufs im registrierten Projektcontainer.
+Der gemeinsame Guard verwendet weiterhin den Zustandspfad des Owners.
+Der Owner führt nach der begrenzten Formatierung `metrics --all`,
+`smells --all --no-snippets` und
 `check --all --no-fix --no-cache --sarif --print-errors` aus. Ad-hoc-Filter oder
 Skip-Flags ersetzen keinen vollständigen Check. SARIF, native Aufrufnachweise,
 echte Exitcodes und die Abdeckung der tatsächlichen Commitdateien bleiben
@@ -254,12 +257,14 @@ Der Trivy-Konfigurationstreiber prüft das Literalziel `.` mit seinem eigenen
 Dateibaumdurchlauf. Qltys Dateiauswahl und Gitignore verhindern diesen
 internen Durchlauf nicht. Ein vollständiger Lauf scheiterte beim `lstat`
 einer inzwischen entfernten temporären Datei in `.mypy_cache/3.11/`.
-Deshalb überspringt ausschließlich dieser Treiber mit der offiziellen
-Option `--skip-dirs .mypy_cache` den nachweislich generierten, bereits von
-Git ignorierten MyPy-Cache. Die MyPy-Prüfung selbst bleibt unverändert.
-Eine private echte Trivy-Regression vergleicht identische unsichere
-Dockerfiles: Das Cacheexemplar wird ausgelassen, die Exemplare unter
-`deployment/` und `.qlty/active/` behalten ihre IaC-Befunde.
+Auch die Geheimnisprüfung mit dem Literalziel `.` scheiterte beim
+gleichzeitigen Zugriff auf eine solche temporäre Cachedatei. Beide Treiber
+überspringen mit `--skip-dirs .mypy_cache` den von Git ignorierten,
+generierten MyPy-Cache. Die MyPy-Prüfung selbst bleibt unverändert.
+Die Trivy-Regressionen legen dieselben Testdaten im Cache und in regulären
+Verzeichnissen ab. Die IaC-Prüfung meldet weiterhin ihre Befunde unter
+`deployment/` und `.qlty/active/`. Die Geheimnisprüfung meldet weiterhin
+das synthetische Test-Token unter `deployment/`.
 [Trivy 0.69: Dateiauswahl](https://trivy.dev/docs/v0.69/guide/configuration/skipping/).
 
 Die Bestandsaufnahme fand außerdem `.ruff_cache`, `.pytest_cache` sowie
