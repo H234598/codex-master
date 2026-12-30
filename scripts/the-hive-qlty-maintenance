@@ -654,10 +654,9 @@ def precommit(
         logs = state_root / "logs"
     else:
         logs = evidence_directory / "qlty"
-        if (
-            evidence_directory.resolve(strict=True) != evidence_directory
-            or logs.is_relative_to(repository)
-        ):
+        if evidence_directory.resolve(
+            strict=True
+        ) != evidence_directory or logs.is_relative_to(repository):
             raise ValueError("qlty_evidence_directory_invalid")
         private_directory(evidence_directory)
     private_directory(logs)
@@ -1042,6 +1041,10 @@ def main() -> int:
     ):
         parser.error("--repo and the operation's owner/guard fields are required")
     if args.operation == "precommit":
+        if args.evidence_directory is None:
+            parser.error(
+                "precommit requires --evidence-directory in the registered project"
+            )
         return precommit(
             args.repo,
             args.state_root,

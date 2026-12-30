@@ -88,6 +88,44 @@ def test_trivy_skips_generated_mypy_cache_and_keeps_iac_checks(tmp_path):
     )
 
 
+def test_trivy_secret_scan_skips_mypy_cache_and_keeps_source_checks(tmp_path):
+    executable = _tool("trivy")
+    paths = [".mypy_cache/probe/cache.txt", "deployment/source.txt"]
+    token = "ghp_" + "a1B2c3" * 6
+    for name in paths:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True)
+        path.write_text(f"token={token}\n")
+
+    def secret_findings(checked):
+        if checked.returncode != 0:
+            pytest.fail(f"Trivy exited with {checked.returncode}: {checked.stderr}")
+        return {
+            location["physicalLocation"]["artifactLocation"]["uri"].lstrip("/")
+            for run in json.loads(checked.stdout)["runs"]
+            for result in run.get("results", [])
+            for location in result["locations"]
+        }
+
+    # The test-selected scanner receives fixed arguments without a shell.
+    baseline = subprocess.run(  # nosec B603
+        [executable, "fs", ".", "--scanners", "secret", "--format", "sarif"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+    )
+    baseline_paths = secret_findings(baseline)
+    if baseline_paths != set(paths):
+        pytest.fail(f"Unexpected baseline secret findings: {sorted(baseline_paths)}")
+
+    checked = _configured_command("trivy", "fs-secret", ["."], tmp_path)
+    configured_paths = secret_findings(checked)
+    if configured_paths != {paths[1]}:
+        pytest.fail(
+            f"Unexpected configured secret findings: {sorted(configured_paths)}"
+        )
+
+
 def test_mypy_entrypoints_preserve_findings_and_typed_application_imports(tmp_path):
     executable = _tool("mypy")
     paths = ["bin/probe", "libexec/probe"]
