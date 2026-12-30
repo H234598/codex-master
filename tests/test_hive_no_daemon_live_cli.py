@@ -552,6 +552,16 @@ def test_real_cli_start_resume_stop_hooks_and_empty_scopes(tmp_path: Path) -> No
         ["systemctl", "--user", "show", "--property=Version"], env=env, cwd=root
     ).returncode:
         pytest.skip("systemd user manager unavailable")
+    scanner = (
+        Path.home()
+        / ".codex/plugins/cache/openai-curated-remote"
+        / "agent-skillguard/0.1.5/scripts/skillguard.py"
+    )
+    if not scanner.is_file():
+        pytest.fail(
+            f"official Codex SkillGuard 0.1.5 scanner unavailable: {scanner}; "
+            "provision the official scanner before setting HIVE_LIVE_CODEX_TEST=1"
+        )
 
     requests: list[dict] = []
     active_cgroups: list[str] = []
@@ -609,6 +619,22 @@ def test_real_cli_start_resume_stop_hooks_and_empty_scopes(tmp_path: Path) -> No
             f"[features]\ndaemon_auto_start=false\n"
         )
         _fixture_plugin(root, home)
+        scan = _run(
+            [
+                sys.executable,
+                str(scanner),
+                "scan",
+                str(root / "plugins" / "fixture-plugin"),
+                "--format",
+                "json",
+            ],
+            env=env,
+            cwd=root,
+        )
+        assert scan.returncode == 0, scan.stderr[-500:]
+        report = json.loads(scan.stdout)
+        assert report["summary"]["active_findings"] == 0
+
         for command in (
             [str(CODEX), "--no-daemon", "plugin", "marketplace", "add", str(root)],
             [
@@ -619,26 +645,6 @@ def test_real_cli_start_resume_stop_hooks_and_empty_scopes(tmp_path: Path) -> No
                 "fixture-plugin@local-fixture",
             ],
         ):
-            if command[2:4] == ["plugin", "add"]:
-                scanner = Path(
-                    "/home/teladi/.codex/plugins/cache/openai-curated-remote/"
-                    "agent-skillguard/0.1.5/scripts/skillguard.py"
-                )
-                scan = _run(
-                    [
-                        sys.executable,
-                        str(scanner),
-                        "scan",
-                        str(root / "plugins" / "fixture-plugin"),
-                        "--format",
-                        "json",
-                    ],
-                    env=env,
-                    cwd=root,
-                )
-                assert scan.returncode == 0, scan.stderr[-500:]
-                report = json.loads(scan.stdout)
-                assert report["summary"]["active_findings"] == 0
             result = _run(command, env=env, cwd=root)
             assert result.returncode == 0, result.stderr[-500:]
         wrapper = home / "codex"
