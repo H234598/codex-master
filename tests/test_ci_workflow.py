@@ -98,6 +98,20 @@ def test_remaining_suite_uses_private_home_pytest_basetemp() -> None:
     assert step.index(make_temp) < step.index(chmod_temp) < step.index(set_basetemp)
 
 
+def test_structural_qualification_node_runs_once() -> None:
+    job = yaml.safe_load(workflow_text())["jobs"]["test"]
+    gate = "Diagnose structural qualification on Python 3.12"
+    suite = "Run remaining unit tests with Python 3.12"
+    node = job["env"]["STRUCTURAL_QUALIFICATION_TEST"]
+    module, test = node.split("::")
+    assert f"def {test}(" in (ROOT / module).read_text(encoding="utf-8")
+    steps = {step["name"]: step for step in job["steps"] if "name" in step}
+    assert list(steps).index(gate) < list(steps).index(suite)
+    assert "if" not in steps[gate] and "continue-on-error" not in steps[gate]
+    assert '"${STRUCTURAL_QUALIFICATION_TEST}"' in steps[gate]["run"]
+    assert '--deselect="${STRUCTURAL_QUALIFICATION_TEST}"' in steps[suite]["run"]
+
+
 def test_manpage_gate_builds_and_renders_repository_source() -> None:
     workflow = workflow_text()
 

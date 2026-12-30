@@ -304,10 +304,11 @@ jobs:
         run: |
           set -eu
           pytest_parent="$(mktemp -d "${HOME}/.the-hive-pytest.XXXXXX")"
-          trap 'rm -rf -- "${pytest_parent}"' EXIT
+          chmod 700 "${pytest_parent}"
+          pytest_tmp="${pytest_parent}/basetemp"
           # The preceding mandatory step already ran the qualification node.
           PYTHONPATH="src:${THE_HIVE_TEST_CODEX_USAGE_ROOT}/src:${THE_HIVE_TEST_NATIVE_PYTHON}" \
-            python -m pytest -q --basetemp="${pytest_parent}/basetemp" \
+            python -m pytest -q --basetemp="${pytest_tmp}" \
             --ignore=tests/test_usage_snapshot.py --deselect="${STRUCTURAL_QUALIFICATION_TEST}" \
             -m 'not archive_mount_namespace'
 
