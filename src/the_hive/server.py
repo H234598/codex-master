@@ -376,6 +376,7 @@ from the_hive.hive.repositories import (
     RepositoryBinding,
     RepositoryError,
     RepositoryRegistry,
+    StorageAccess,
 )
 from the_hive.hive.config import (
     HiveConfigError,
@@ -16624,44 +16625,33 @@ def _managed_worktree_temporary_root(binding: WorktreeBinding) -> Path | None:
 
 
 def _maintenance_cache_observation(
-    repository_id: str,
-    repository_root: Path,
-    config_digest: str,
+    runtime: HiveRuntime,
+    access: StorageAccess,
+    binding: RepositoryBinding,
     common_identity: tuple[int, int],
 ) -> dict[str, object]:
-    """Measure only the matching registry's held cache, without mutation."""
-    from the_hive.hive.repositories import RepositoryError
+    """Measure the cache under the preview's held repository access."""
     from the_hive.hive.state import HiveStateError
     from the_hive.maintenance import bounded_directory_usage
 
-    gate = _RESOURCE_GATE_RUNTIME.get()
-    runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
     if not isinstance(runtime, HiveRuntime):
         return {"status": "runtime_unavailable", "allocated_bytes": None}
     try:
         runtime.config.revalidate_digest()
-        binding = runtime.repositories.get(repository_id)
         common = binding.common_git_identity
         if (
-            binding.local_root != repository_root
-            or binding.config_digest != config_digest
+            runtime.repositories.get(binding.repo_id) != binding
             or common is None
             or (common.device, common.inode) != common_identity
         ):
             return {"status": "binding_unavailable", "allocated_bytes": None}
-        with runtime.repositories.storage_access(
-            repository_id,
-            common_git_identity=common.key,
-            expected_generation=runtime.repositories.storage_generation,
-        ) as access:
-            location = access.location("cache")
-            if location.relative_parts:
-                return {"status": "directory_absent", "allocated_bytes": None}
-            location.revalidate()
-            observation = bounded_directory_usage(location.dir_fd)
-            location.revalidate()
-            runtime.config.revalidate_digest()
-            return {"status": "observed", **observation}
+        location = access.location("cache")
+        if location.relative_parts:
+            return {"status": "directory_absent", "allocated_bytes": None}
+        observation = bounded_directory_usage(location.dir_fd)
+        location.revalidate()
+        runtime.config.revalidate_digest()
+        return {"status": "observed", **observation}
     except (RepositoryError, HiveConfigError, HiveStateError, OSError):
         return {"status": "storage_unavailable", "allocated_bytes": None}
 
@@ -16774,8 +16764,8 @@ def _maintenance_status_project(
                         if name == "worktrees":
                             inventory_reason = "worktree_directory_absent"
                         continue
-                    location.revalidate()
-                    measured = bounded_directory_usage(location.dir_fd)
+                    directory_fd = location.dir_fd
+                    measured = bounded_directory_usage(directory_fd)
                     occupancy[name] = observation(
                         measured,
                         None
@@ -16785,7 +16775,7 @@ def _maintenance_status_project(
                     if name == "worktrees":
                         # Reuse the existing observer's bound; inspect metadata only.
                         limit = measured["entry_limit"]
-                        with os.scandir(location.dir_fd) as children:
+                        with os.scandir(directory_fd) as children:
                             for index, child in enumerate(children):
                                 if index >= limit:
                                     inventory_reason = "entry_budget_exhausted"
@@ -17438,13 +17428,6 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                         "temporary_age_seconds": 7 * 86400,
                     },
                 }
-                project_row["cache_observation"] = _maintenance_cache_observation(
-                    binding.repo_id,
-                    root,
-                    binding.config_digest,
-                    (common_info.st_dev, common_info.st_ino),
-                )
-                configured.append(project_row)
                 try:
                     children = sorted(
                         worktree_root.iterdir(), key=lambda path: path.name
@@ -17552,6 +17535,13 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                                     ],
                                 }
                             )
+                project_row["cache_observation"] = _maintenance_cache_observation(
+                    runtime,
+                    access,
+                    binding,
+                    (common_info.st_dev, common_info.st_ino),
+                )
+                configured.append(project_row)
     finally:
         if root_fd is not None:
             os.close(root_fd)

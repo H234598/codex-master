@@ -30,6 +30,7 @@ from the_hive.storage_policy import StorageClass
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _BRANCH_RE = re.compile(r"[A-Za-z0-9._/-]{1,128}\Z")
+_CONTROL_CODE_RE = re.compile(r"[\x00-\x1f]")
 MAX_REMOTE_LENGTH = 512
 MAX_GIT_OUTPUT = 64 * 1024
 GIT_TIMEOUT_SECONDS = 5
@@ -66,7 +67,7 @@ def _validate_storage_root(path: Path) -> None:
         or not path.is_absolute()
         or ".." in path.parts
         or path.anchor != "/"
-        or any(ord(character) < 32 for character in str(path))
+        or _CONTROL_CODE_RE.search(str(path))
     ):
         raise RepositoryError("storage_root_invalid")
 
@@ -148,7 +149,7 @@ def _canonical_path_text(value: str) -> Path:
         path.anchor != "/"
         or str(path) != value
         or ".." in path.parts
-        or any(ord(char) < 32 for char in value)
+        or _CONTROL_CODE_RE.search(value)
     ):
         raise RepositoryError("metadata_path_invalid")
     return path
@@ -167,7 +168,7 @@ def _integer(value: object) -> int:
 
 
 def _text(value: object) -> str:
-    if type(value) is not str or not value or any(ord(c) < 32 for c in value):
+    if type(value) is not str or not value or _CONTROL_CODE_RE.search(value):
         raise RepositoryError("metadata_text_invalid")
     return value
 
@@ -1018,7 +1019,7 @@ class RegisteredMetadata:
 
     @property
     def generation(self) -> str:
-        return _metadata_digest(self)
+        return _registered_metadata_generation(self)
 
     def to_payload(self) -> dict[str, object]:
         return {
@@ -1060,6 +1061,11 @@ class RegisteredMetadata:
                 kind.from_payload(item) for item in _sequence(data[name])
             )
         return cls(**data)
+
+
+@lru_cache(maxsize=16)
+def _registered_metadata_generation(metadata: RegisteredMetadata) -> str:
+    return _metadata_digest(metadata)
 
 
 def _observe_metadata_directory(
@@ -1698,6 +1704,17 @@ class StorageAccess:
             raise
 
 
+@lru_cache(maxsize=32)
+def _bound_storage_generation(
+    config_generation: str | None,
+    metadata: RegisteredMetadata | None,
+    record_digest: str | None,
+    root_values: tuple,
+) -> str:
+    # Cache serialization only. The caller still checks the held roots and lease.
+    return _metadata_digest((config_generation, metadata, record_digest, root_values))
+
+
 class RepositoryRegistry:
     """Immutable-in-memory registry with fresh read-only git validation."""
 
@@ -1826,6 +1843,13 @@ class RepositoryRegistry:
             key: tuple((pin.path, pin.identity, pin.mount) for pin in pins)
             for key, pins in self._root_pins.items()
         }
+        if not self._unavailable_witnessed_roots:
+            return _bound_storage_generation(
+                self._config_generation,
+                self._vault_metadata,
+                record_digest,
+                tuple(sorted(root_values.items())),
+            )
         root_values.update(self._unavailable_witnessed_roots)
         return _metadata_digest(
             (
