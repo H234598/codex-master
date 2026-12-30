@@ -257,25 +257,31 @@ def test_root_owner_upgrades_from_an_exact_read_only_snapshot_pin(safe_tmp_path)
     "drift",
     [
         None, "retry", "published", "second_boot", "backup", "receipt",
-        "filesystem", "subvolume", "marker", "unauthenticated_stage",
+        "filesystem", "subvolume", "marker", "unauthenticated_stage", "historical_backup",
     ],
 )
 def test_committed_root_rebind_requires_same_objects_and_contents(
     safe_tmp_path, monkeypatch, drift
 ):
-    first_home, parent, _, first_pin = _fixture(safe_tmp_path, "e" * 40)
-    assert _install(first_home, parent, first_pin, "e" * 40) == "installed"
+    first_id = "e" * 40
+    first_home, parent, first_generation, first_pin = _fixture(safe_tmp_path, first_id)
+    assert _install(first_home, parent, first_pin, first_id) == "installed"
     home, _, _, old_pin = _fixture(safe_tmp_path / "old")
     assert _install(home, parent, old_pin) == "upgraded"
     prior = GATE["_inspect_root_state"](
         parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid()
     )
+    historical_name, = prior["root_state"]["legacy_backups"]
     generation = "c" * 40
     next_home, _, _, next_pin = _fixture(safe_tmp_path / "next", generation)
     assert _install(next_home, parent, next_pin, generation) == "upgraded"
     marker = parent / ".root-hook-abi-upgrade-v1.json"
     state = json.loads(marker.read_bytes())
     backup = parent / state["backup_name"]
+    historical = parent / historical_name
+    assert historical.is_dir() and historical != backup
+    # The archived ABI survives retirement of the runtime that produced it.
+    shutil.rmtree(first_generation)
     receipt = parent / GATE["ROOT_EFFECT_RECEIPT"]
     old_device = parent.stat().st_dev + 1
 
@@ -304,8 +310,9 @@ def test_committed_root_rebind_requires_same_objects_and_contents(
     observed_uuid = (
         "5a688d21-4933-40c3-8f00-53d32531e828" if drift == "filesystem" else uuid
     )
-    if drift == "backup":
-        _put(backup / "launcher", b"changed", mode=0o755)
+    if drift in {"backup", "historical_backup"}:
+        damaged_backup = {"backup": backup, "historical_backup": historical}[drift]
+        _put(damaged_backup / "launcher", b"changed", mode=0o755)
     if drift == "receipt":
         _put(receipt, receipt.read_bytes() + b"\n")
     if drift == "marker":
@@ -385,8 +392,9 @@ def test_committed_root_rebind_requires_same_objects_and_contents(
     "stage", "prior_boot_stage", "unexpected_stage", "non_boolean_stage",
 ])
 def test_root_boot_recovery_requires_reviewed_observation_and_release_pair(safe_tmp_path, monkeypatch, drift):
-    first_home, parent, _, first_pin = _fixture(safe_tmp_path, "e" * 40)
-    assert _install(first_home, parent, first_pin, "e" * 40) == "installed"
+    first_id = "e" * 40
+    first_home, parent, first_generation, first_pin = _fixture(safe_tmp_path, first_id)
+    assert _install(first_home, parent, first_pin, first_id) == "installed"
     old_home, _, old_generation, old_pin = _fixture(safe_tmp_path / "old")
     assert _install(old_home, parent, old_pin) == "upgraded"
     next_id = "c" * 40
@@ -397,6 +405,7 @@ def test_root_boot_recovery_requires_reviewed_observation_and_release_pair(safe_
     pointers = json.loads(pointer.read_bytes())
     pointers["previous"] = {"generation": GENERATION, "manifest_digest": old_pin}
     _put(pointer, GATE["_canonical"](pointers))
+    shutil.rmtree(first_generation)
 
     marker = parent / ".root-hook-abi-upgrade-v1.json"
     committed = json.loads(marker.read_bytes())
