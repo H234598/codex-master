@@ -1977,7 +1977,22 @@ class WorktreeLifecycleStore:
         """Read the actual phase/end for maintenance; a Run alone is no end."""
         with self._owner_entry(read_only=True):
             row = self._producer_match(self._read_locked(), run)
-            return ProducerState(run, cast(int, row['revision']), cast(str, row['phase']), cast(dict[str, object] | None, row['runtime']), cast(dict[str, object] | None, row['results']), cast(int | None, row['ended_at']), cast(str | None, row['teardown']))
+            return _producer_state_from_row(run, row)
+
+    def producer_states(self) -> tuple[ProducerState, ...]:
+        """Read all producer phases from one held owner document."""
+        with self._owner_entry(read_only=True):
+            rows = _producer_runs(self._read_locked())
+            local_identity = self._state.physical_identity
+            states = []
+            for row in rows.values():
+                run = _producer_from_payload(row["run"])
+                if (run.local_device, run.local_inode) != local_identity:
+                    raise WorktreeLifecycleError("producer_local_identity_changed")
+                if row["run"] != _producer_payload(run):
+                    raise WorktreeLifecycleError("producer_run_stale")
+                states.append(_producer_state_from_row(run, row))
+            return tuple(states)
 
     def recover_producer_commit(self, run: ProducerRun, *, transaction_id: str) -> ProducerState:
         with self._coordinator().enter(self, recovery=True, recover_update=True) as session:
@@ -5442,6 +5457,20 @@ class ProducerState:
     results: Mapping[str, object] | None
     ended_at: int | None
     teardown_receipt: str | None
+
+
+def _producer_state_from_row(
+    run: ProducerRun, row: Mapping[str, object]
+) -> ProducerState:
+    return ProducerState(
+        run,
+        cast(int, row["revision"]),
+        cast(str, row["phase"]),
+        cast(dict[str, object] | None, row["runtime"]),
+        cast(dict[str, object] | None, row["results"]),
+        cast(int | None, row["ended_at"]),
+        cast(str | None, row["teardown"]),
+    )
 
 
 def _producer_payload(run: ProducerRun) -> dict[str, object]:

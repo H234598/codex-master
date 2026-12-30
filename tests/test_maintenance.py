@@ -2191,6 +2191,60 @@ def registered_archive_owner(archive_owner) -> OwnerFixture:
     return archive_owner()
 
 
+def test_maintenance_producer_states_read_one_owner_document(
+    registered_archive_owner: OwnerFixture,
+) -> None:
+    owner = registered_archive_owner
+    lifecycle = owner.store
+    project = owner.runtime.repositories.get("repo-one")
+    local_device, local_inode = owner.runtime.state.physical_identity
+    producers = {}
+    for index in range(6):
+        run = lifecycle_module.ProducerRun(
+            producer_id=f"producer-{index}",
+            project_id=project.repo_id,
+            run_id=f"run-{index}",
+            principal_id="principal",
+            principal_version=1,
+            assignment_id="assignment",
+            session_id="session",
+            registry_digest=f"sha256:{'a' * 64}",
+            registry_generation=f"sha256:{'b' * 64}",
+            common_git_key=project.common_git_identity.key,
+            binding=owner.binding,
+            medium="disk",
+            owner_process=lifecycle_module._current_process_identity(),
+            local_device=local_device,
+            local_inode=local_inode,
+            created_at=1,
+        )
+        producers[run.producer_id] = {
+            "run": lifecycle_module._producer_payload(run),
+            "revision": 1,
+            "phase": "prepared",
+            "runtime": None,
+            "end": None,
+            "claim": None,
+            "results": None,
+            "teardown": None,
+            "ended_at": None,
+        }
+    document = {**lifecycle_module._empty_document(), "producer_runs": producers}
+    with patch.object(lifecycle, "_read_locked", return_value=document) as read:
+        expected = tuple(
+            lifecycle.producer_state(run) for run in lifecycle.producer_runs()
+        )
+        if read.call_count != 7:
+            pytest.fail(f"Expected seven individual reads, observed {read.call_count}")
+        read.reset_mock()
+        if lifecycle.producer_states() != expected or read.call_count != 1:
+            pytest.fail("The bulk status must return the same states from one read")
+
+        producers["producer-0"]["run"]["local_inode"] = local_inode + 1
+        with pytest.raises(WorktreeLifecycleError, match="producer_local_identity_changed"):
+            lifecycle.producer_states()
+
+
 @pytest.mark.parametrize(("flags", "include_inventory"), [([], True), (["--summary"], False)])
 def test_maintenance_cli_status_selects_inventory(
     monkeypatch: pytest.MonkeyPatch,
@@ -2578,7 +2632,7 @@ def test_maintenance_cadence_reads_bound_owner_without_inventory(
         pytest.fail("cadence observation must not walk candidate inventory")
 
     monkeypatch.setattr(maintenance_module, "bounded_directory_usage", unexpected_inventory)
-    monkeypatch.setattr(WorktreeLifecycleStore, "producer_runs", unexpected_inventory)
+    monkeypatch.setattr(WorktreeLifecycleStore, "producer_states", unexpected_inventory)
     monkeypatch.setattr(WorktreeLifecycleStore, "binding_for_source", unexpected_inventory)
     result = server_module._maintenance_cadence_observation(
         registered_archive_owner.runtime.state
