@@ -221,7 +221,7 @@ extra_packages = ["types-PyYAML@6.0.12.20260906"]
 # Keep application imports typed when checking each entrypoint on its own.
 [plugins.definitions.mypy.drivers.format]
 batch = false
-script = "MYPYPATH=src mypy --ignore-missing-imports --output json --follow-imports=silent --no-incremental --show-error-codes --show-column-numbers ${target}"
+script = "MYPYPATH=src mypy --ignore-missing-imports --output json --follow-imports=silent --no-incremental --cache-dir=/dev/null --show-error-codes --show-column-numbers ${target}"
 runs_from = { type = "root" }
 
 [plugins.definitions.bandit]
