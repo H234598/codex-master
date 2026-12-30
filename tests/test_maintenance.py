@@ -2185,6 +2185,17 @@ def test_maintenance_cli_status_selects_inventory(
 def test_maintenance_status_reports_signed_disk_headroom(
     registered_archive_owner: OwnerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from the_hive.hive.repositories import StorageLocation
+
+    directory_fd = StorageLocation.dir_fd
+    observed_fds = []
+
+    def observe_fd(location):
+        fd = directory_fd.__get__(location)
+        observed_fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(StorageLocation, "dir_fd", property(observe_fd))
     gib = 1024**3
     block_size = 4096
     monkeypatch.setattr(
@@ -2208,6 +2219,7 @@ def test_maintenance_status_reports_signed_disk_headroom(
     )
 
     assert not paths
+    assert len(observed_fds) == 1
     assert row["filesystem"]["state"] == "known"
     filesystem = row["filesystem"]["value"]
     assert filesystem["scope"] == "shared_held_filesystem"
