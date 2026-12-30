@@ -251,6 +251,7 @@ class WorktreeLifecycleSnapshot:
     revision: int
     active_uses: tuple[UseLease, ...]
     maintenance_claims: tuple[MaintenanceClaim, ...]
+    active_producer_bindings: tuple[WorktreeBinding, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2830,7 +2831,7 @@ class WorktreeLifecycleStore:
                 else None,
             )
 
-    def snapshot(self) -> WorktreeLifecycleSnapshot:
+    def snapshot(self, *, include_active_producers: bool = False) -> WorktreeLifecycleSnapshot:
         with self._owner_entry(read_only=True):
             document = self._read_locked()
         uses: list[UseLease] = []
@@ -2840,6 +2841,15 @@ class WorktreeLifecycleStore:
             uses.extend(tree.active_uses)
             if tree.maintenance_claim is not None:
                 claims.append(tree.maintenance_claim)
+        active_producer_bindings = (
+            tuple(
+                _producer_from_payload(row["run"]).binding
+                for row in _producer_runs(document).values()
+                if row["phase"] != "ended"
+            )
+            if include_active_producers
+            else ()
+        )
         return WorktreeLifecycleSnapshot(
             revision=document["revision"],
             active_uses=tuple(
@@ -2853,6 +2863,7 @@ class WorktreeLifecycleStore:
                     key=lambda item: (item.candidate.repository_id, item.claim_id),
                 )
             ),
+            active_producer_bindings=active_producer_bindings,
         )
 
     @staticmethod
