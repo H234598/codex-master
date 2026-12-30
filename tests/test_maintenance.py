@@ -2231,52 +2231,143 @@ def test_maintenance_status_reports_signed_disk_headroom(
 
 
 def test_maintenance_summary_reports_positive_lifecycle_evidence(
-    registered_archive_owner: OwnerFixture, monkeypatch: pytest.MonkeyPatch
+    registered_archive_owner: OwnerFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     owner = registered_archive_owner
     binding = owner.binding
-    other_project = replace(
-        binding, repository_id="repo:0:0", canonical_source_path=Path("/other/worktree")
-    )
     snapshot = SimpleNamespace(
         revision=7,
         active_uses=(SimpleNamespace(binding=binding),),
-        maintenance_claims=(),
-        active_producer_bindings=(binding, binding, other_project),
+        maintenance_claims=(SimpleNamespace(candidate=binding, claimed_at=6),),
+        active_producer_bindings=(),
     )
-    calls = []
-
-    def observe(*, include_active_producers: bool):
-        calls.append(include_active_producers)
-        return snapshot
-
     lifecycle = SimpleNamespace(
         hold_owner_inputs=nullcontext,
         _owner_entry=lambda *, read_only: nullcontext(),
-        snapshot=observe,
+        snapshot=lambda **_: snapshot,
         maintenance_global_reference_reasons=lambda: ("native_reference_active",),
     )
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda **_: lifecycle)
+    monkeypatch.setattr(
+        server_module, "_worktree_lifecycle_store", lambda **_: lifecycle
+    )
     row = {"repository_id": "repo-one"}
     gate = SimpleNamespace(now_utc=lambda: datetime(2026, 12, 30, tzinfo=timezone.utc))
     server_module._maintenance_status_lifecycle(
-        owner.runtime, [row], {"repo-one": []}, gate, include_inventory=False,
+        owner.runtime,
+        [row],
+        {"repo-one": []},
+        gate,
+        include_inventory=False,
     )
 
-    assert calls == [True]
     assert row["protected_candidates"]["reason"] == "candidate_inventory_not_requested"
     assert row["protected_candidates"]["value"] == {
         "revision": 7,
         "candidates": [
             {
                 "source": str(binding.canonical_source_path),
-                "reasons": ["producer_reference_active", "worktree_in_use"],
+                "reasons": [
+                    "maintenance_claim_active",
+                    "worktree_in_use",
+                ],
                 "last_use_ended_at": None,
                 "cleanup_eligibility": "not_evaluated",
             }
         ],
     }
     assert row["global_protection"]["value"]["reasons"] == ["native_reference_active"]
+
+
+def test_maintenance_summary_filters_active_producers_by_project_id(
+    registered_archive_owner: OwnerFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    owner = registered_archive_owner
+    binding = owner.binding
+    foreign_binding = replace(binding, canonical_source_path=Path("/other/worktree"))
+    project = owner.runtime.repositories.get("repo-one")
+
+    def producer_row(project_id: str, producer_binding: WorktreeBinding):
+        producer = lifecycle_module.ProducerRun(
+            producer_id=f"producer-{project_id}",
+            project_id=project_id,
+            run_id=f"run-{project_id}",
+            principal_id="principal",
+            principal_version=1,
+            assignment_id="assignment",
+            session_id="session",
+            registry_digest=f"sha256:{'a' * 64}",
+            registry_generation=f"sha256:{'b' * 64}",
+            common_git_key=project.common_git_identity.key,
+            binding=producer_binding,
+            medium="disk",
+            owner_process=lifecycle_module.ProcessIdentity(
+                pid=os.getpid(), start_time_ticks=1, boot_id="fixture"
+            ),
+            local_device=producer_binding.device,
+            local_inode=producer_binding.inode,
+            created_at=1,
+        )
+        return {
+            "run": lifecycle_module._producer_payload(producer),
+            "revision": 1,
+            "phase": "prepared",
+            "runtime": None,
+            "end": None,
+            "claim": None,
+            "results": None,
+            "teardown": None,
+            "ended_at": None,
+        }
+
+    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "snapshot-state"))
+    monkeypatch.setattr(lifecycle, "hold_owner_inputs", nullcontext)
+    monkeypatch.setattr(lifecycle, "_owner_entry", lambda *, read_only: nullcontext())
+    monkeypatch.setattr(
+        lifecycle,
+        "_read_locked",
+        lambda: {
+            "revision": 7,
+            "worktrees": {},
+            "producer_runs": {
+                "producer-repo-one": producer_row("repo-one", binding),
+                "producer-repo-alias": producer_row("repo-alias", foreign_binding),
+            },
+        },
+    )
+    monkeypatch.setattr(
+        lifecycle,
+        "maintenance_global_reference_reasons",
+        lambda: ("native_reference_active",),
+    )
+    monkeypatch.setattr(
+        server_module, "_worktree_lifecycle_store", lambda **_: lifecycle
+    )
+    row = {"repository_id": "repo-one"}
+    gate = SimpleNamespace(now_utc=lambda: datetime(2026, 12, 30, tzinfo=timezone.utc))
+    server_module._maintenance_status_lifecycle(
+        owner.runtime,
+        [row],
+        {"repo-one": []},
+        gate,
+        include_inventory=False,
+    )
+
+    assert row["protected_candidates"]["state"] == "unknown"
+    assert row["protected_candidates"]["reason"] == "candidate_inventory_not_requested"
+    assert row["protected_candidates"]["value"] == {
+        "revision": 7,
+        "candidates": [
+            {
+                "source": str(binding.canonical_source_path),
+                "reasons": ["producer_reference_active"],
+                "last_use_ended_at": None,
+                "cleanup_eligibility": "not_evaluated",
+            }
+        ],
+    }
 
 
 @pytest.fixture

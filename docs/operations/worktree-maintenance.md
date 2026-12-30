@@ -2,6 +2,16 @@
 
 Dieses Verfahren zeigt zuerst eine unverbindliche, nur lesende Vorschau. Eine erste Freigabe bindet die geprüfte Vorschau an den aktuellen Code, die Protokollversion, die konfigurierte Projektliste, die Projekt- und Archivverzeichnisse sowie die erkannte Aufrufabdeckung. Der Benutzer-Timer startet ausschließlich den bereits freigegebenen Lauf. Die Freigabe ersetzt keine erneute Prüfung der Kandidaten, der Lifecycle-Evidenz oder der Prozessreferenzen.
 
+## Status
+
+`worktree-maintenance status --summary` liest Dateisystemdaten, globale
+Lifecycle-Barrieren und im gehaltenen Lifecycle-Snapshot beobachtete Nutzungen,
+Wartungsclaims und aktive Producer-Bindungen des registrierten Projekts. Die
+Ausgabe enthält keine vollständige Kandidatenliste und keine per-Kandidat
+ermittelten RAM- oder Qualitätsreferenzen sowie keine Bereinigungsbewertung.
+Der vollständige `status` zeigt das verfügbare Kandidateninventar und separate
+RAM-Reservierungen; `plan` bleibt die Vorschau zur Freigabe.
+
 ## Vorschau und erste Freigabe
 
 Für jedes Projekt wird in `codex-maintenance.json` unter `repositories` ein eigener Eintrag gepflegt. Die Datei verwendet das Schema der Hive-Konfiguration und hat eine leere `principals`-Liste. Der Installer übernimmt sie, wenn sie im geprüften Release enthalten ist, und bindet sie über das Manifest an die installierte Generation. Die Pilotsteuerung bezieht ihre Konfiguration weiterhin aus `codex-hive.json`.

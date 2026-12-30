@@ -16896,13 +16896,17 @@ def _maintenance_status_lifecycle(
                     for reason, bindings in (
                         ("worktree_in_use", (use.binding for use in snapshot.active_uses)),
                         ("maintenance_claim_active", (claim.candidate for claim in claims)),
-                        ("producer_reference_active", snapshot.active_producer_bindings),
                     ):
                         for binding in bindings:
                             if belongs(binding):
                                 protected.setdefault(
                                     binding.canonical_source_path, set()
                                 ).add(reason)
+                    for producer_project, binding in snapshot.active_producer_bindings:
+                        if producer_project == project and belongs(binding):
+                            protected.setdefault(
+                                binding.canonical_source_path, set()
+                            ).add("producer_reference_active")
                     staged.append(
                         {
                             "claims": observed_claims,
@@ -47606,7 +47610,10 @@ def _main_cli_impl(argv: list[str]) -> int:
     )
     p_maintenance_status.add_argument(
         "--summary", action="store_true",
-        help="Read filesystem and protection status without walking project inventories",
+        help=(
+            "Read filesystem, global guards, and observed use, claim, and producer "
+            "bindings without a full candidate inventory"
+        ),
     )
     p_approve_worktree = worktree_maintenance_sub.add_parser("approve")
     p_approve_worktree.add_argument("--preview-digest", required=True)
