@@ -38,7 +38,12 @@ from the_hive.hive.state import (
     _LIFECYCLE_AGENT_LOCK_HELD,
 )
 from the_hive.hive.repositories import (
-    _fd_identity, _hold_mount_observation, _mount_identity, _open_data_directory,
+    MountIdentity,
+    NodeIdentity,
+    _fd_identity,
+    _hold_mount_observation,
+    _mount_identity,
+    _open_data_directory,
 )
 from the_hive.hive.source_input import _SourceInput
 
@@ -2073,7 +2078,11 @@ class LifecycleCoordinator:
                     binding = registry.get(row["repo_id"])
                     paths = binding.project_container, binding.local_root, binding.common_git_identity.path
                     registry._unavailable_witnessed_roots[binding.repo_id] = tuple(
-                        (path, entry["node"], entry["mount"])
+                        (
+                            path,
+                            NodeIdentity.from_payload(entry["node"]),
+                            MountIdentity.from_payload(entry["mount"]),
+                        )
                         for path, entry in zip(paths, row["roots"], strict=True)
                     )
                 if not self.continuing_boot and any(row["generation"] != registry.storage_generation for row in rows):

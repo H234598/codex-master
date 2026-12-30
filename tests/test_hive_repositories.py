@@ -56,11 +56,31 @@ def test_storage_generation_reuses_only_identical_bound_inputs(tmp_path):
     pin.identity = ("device", 2)
     assert registry._storage_generation("owner-record") != generation
 
-    witness = ((tmp_path, {"inode": 3}, {"mount_id": 4}),)
-    registry._unavailable_witnessed_roots["project"] = witness
-    assert registry._storage_generation("owner-record") == repositories._metadata_digest(
+    directory = repositories._open_data_directory(tmp_path)
+    try:
+        identity = directory.identity
+        mount = directory.mount
+    finally:
+        directory.close()
+    witness = (
+        (
+            tmp_path,
+            repositories._metadata_payload(identity),
+            repositories._metadata_payload(mount),
+        ),
+    )
+    registry._unavailable_witnessed_roots["project"] = ((tmp_path, identity, mount),)
+    expected = repositories._metadata_digest(
         (None, None, "owner-record", (("project", witness),))
     )
+    assert registry._storage_generation("owner-record") == expected
+    hits = repositories._bound_storage_generation.cache_info().hits
+    assert registry._storage_generation("owner-record") == expected
+    assert repositories._bound_storage_generation.cache_info().hits == hits + 1
+    registry._unavailable_witnessed_roots["project"] = (
+        (tmp_path, replace(identity, inode=identity.inode + 1), mount),
+    )
+    assert registry._storage_generation("owner-record") != expected
 
 
 def test_unique_mount_id_reuses_only_libc_binding(monkeypatch):

@@ -1731,7 +1731,9 @@ class RepositoryRegistry:
         self._protection_pin = None
         self._root_pins: dict[str, tuple[_OpenedDirectory, ...]] = {}
         self._unavailable_bindings: dict[str, str] = {}
-        self._unavailable_witnessed_roots: dict[str, tuple] = {}
+        self._unavailable_witnessed_roots: dict[
+            str, tuple[tuple[Path, NodeIdentity, MountIdentity], ...]
+        ] = {}
         self._closed = False
         self._close_requested = False
         self._storage_borrowers = set()
@@ -1843,21 +1845,12 @@ class RepositoryRegistry:
             key: tuple((pin.path, pin.identity, pin.mount) for pin in pins)
             for key, pins in self._root_pins.items()
         }
-        if not self._unavailable_witnessed_roots:
-            return _bound_storage_generation(
-                self._config_generation,
-                self._vault_metadata,
-                record_digest,
-                tuple(sorted(root_values.items())),
-            )
         root_values.update(self._unavailable_witnessed_roots)
-        return _metadata_digest(
-            (
-                self._config_generation,
-                self._vault_metadata,
-                record_digest,
-                tuple(sorted(root_values.items())),
-            )
+        return _bound_storage_generation(
+            self._config_generation,
+            self._vault_metadata,
+            record_digest,
+            tuple(sorted(root_values.items())),
         )
 
     def _check_lifecycle_thread(self):
