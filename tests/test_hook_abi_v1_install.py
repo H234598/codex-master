@@ -310,10 +310,9 @@ def test_committed_root_rebind_requires_same_objects_and_contents(
     observed_uuid = (
         "5a688d21-4933-40c3-8f00-53d32531e828" if drift == "filesystem" else uuid
     )
-    if drift == "backup":
-        _put(backup / "launcher", b"changed", mode=0o755)
-    if drift == "historical_backup":
-        _put(historical / "launcher", b"changed", mode=0o755)
+    if drift in {"backup", "historical_backup"}:
+        damaged_backup = {"backup": backup, "historical_backup": historical}[drift]
+        _put(damaged_backup / "launcher", b"changed", mode=0o755)
     if drift == "receipt":
         _put(receipt, receipt.read_bytes() + b"\n")
     if drift == "marker":
