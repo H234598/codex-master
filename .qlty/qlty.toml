@@ -221,7 +221,7 @@ extra_packages = ["types-PyYAML@6.0.12.20260906"]
 # Keep application imports typed when checking each entrypoint on its own.
 [plugins.definitions.mypy.drivers.format]
 batch = false
-script = "MYPYPATH=src mypy --ignore-missing-imports --output json --follow-imports=silent --no-incremental --show-error-codes --show-column-numbers ${target}"
+script = "MYPYPATH=src mypy --ignore-missing-imports --output json --follow-imports=silent --no-incremental --cache-dir=/dev/null --show-error-codes --show-column-numbers ${target}"
 runs_from = { type = "root" }
 
 [plugins.definitions.bandit]
@@ -251,10 +251,13 @@ cache_results = true
 success_codes = [0, 1]
 timeout = 1200
 
-# This root-target driver walks beyond Qlty's selected files. MyPy writes
+# These root-target drivers walk beyond Qlty's selected files. MyPy writes
 # temporary cache files concurrently; they are generated, ignored inputs.
 [plugins.definitions.trivy.drivers.config]
 script = "trivy config ${target} --format sarif --skip-dirs .mypy_cache"
+
+[plugins.definitions.trivy.drivers.fs-secret]
+script = "trivy fs ${target} --scanners secret --format sarif --no-progress --skip-dirs .mypy_cache"
 
 [plugins.definitions.flake8.drivers.lint]
 script = "flake8 --max-line-length=88 ${target} --output-file ${tmpfile} --exit-zero"

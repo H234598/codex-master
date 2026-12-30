@@ -32,6 +32,19 @@ def workflow_step_run(name: str) -> str:
     )
 
 
+def test_ci_triggers_keep_pull_requests_main_and_explicit_branch_checks() -> None:
+    workflow = yaml.safe_load(workflow_text())
+    # PyYAML interprets an unquoted "on" key as True.
+    triggers = workflow.get("on", workflow.get(True))
+    expected = {
+        "push": {"branches": ["main", "ci/**"], "tags": ["**"]},
+        "pull_request": None,
+        "workflow_dispatch": None,
+    }
+    if triggers != expected:
+        pytest.fail(f"Unexpected CI triggers: {triggers!r}")
+
+
 def test_ruff_gate_is_pinned_and_non_mutating() -> None:
     workflow = workflow_text()
 
