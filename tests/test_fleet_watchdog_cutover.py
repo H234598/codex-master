@@ -150,27 +150,48 @@ def test_default_state_normalizes_only_a_both_exit_four_successor_absence_attest
 
     assert module["_default_state"](unit) == (False, False)
     assert calls == [
-        ("/usr/bin/systemctl", "--user", "is-enabled", "--quiet", unit),
+        ("/usr/bin/systemctl", "--user", "is-enabled", unit),
         ("/usr/bin/systemctl", "--user", "is-active", "--quiet", unit),
     ]
     assert [received_unit for _adapter, received_unit in adapter_calls] == [unit]
 
 
-def test_default_state_preserves_the_existing_disabled_inactive_and_enabled_active_contracts(
+@pytest.mark.parametrize(
+    ("unit_file_state", "returncodes", "expected"),
+    (
+        ("disabled", (1, 3), (False, False)),
+        ("enabled", (0, 0), (True, True)),
+        ("enabled-runtime", (0, 0), (True, True)),
+        ("static", (0, 3), (False, False)),
+        ("indirect", (0, 3), (False, False)),
+        ("unknown", (0, 3), None),
+        ("enabled", (1, 3), None),
+    ),
+)
+def test_default_state_reads_persistent_enablement(
+    unit_file_state: str,
+    returncodes: tuple[int, int],
+    expected: tuple[bool, bool] | None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Break caught: normal installed-unit truth values are changed by the absent-state repair."""
+    """Systemd also returns success for units without their own startup link."""
 
     module = _script()
-    responses = iter((1, 3, 0, 0))
+    responses = iter(returncodes)
 
-    def run(_arguments: list[str], **_kwargs: object) -> SimpleNamespace:
-        return SimpleNamespace(returncode=next(responses))
+    def run(arguments: list[str], **_kwargs: object) -> SimpleNamespace:
+        return SimpleNamespace(
+            returncode=next(responses),
+            stdout=unit_file_state + "\n" if arguments[2] == "is-enabled" else "",
+        )
 
     monkeypatch.setattr(module["subprocess"], "run", run)
 
-    assert module["_default_state"](NEW_UNITS[0]) == (False, False)
-    assert module["_default_state"](NEW_UNITS[1]) == (True, True)
+    if expected is None:
+        with pytest.raises(module["CutoverError"], match="watchdog_cutover_systemd_state_unknown"):
+            module["_default_state"](NEW_UNITS[0])
+    else:
+        assert module["_default_state"](NEW_UNITS[0]) == expected
 
 
 @pytest.mark.parametrize(
@@ -288,7 +309,7 @@ def test_default_state_fails_closed_when_the_validated_absent_state_adapter_fail
         module["_default_state"](NEW_UNITS[0])
 
     assert calls == [
-        ("/usr/bin/systemctl", "--user", "is-enabled", "--quiet", NEW_UNITS[0]),
+        ("/usr/bin/systemctl", "--user", "is-enabled", NEW_UNITS[0]),
         ("/usr/bin/systemctl", "--user", "is-active", "--quiet", NEW_UNITS[0]),
     ]
     assert [received_unit for _adapter, received_unit in adapter_calls] == [
