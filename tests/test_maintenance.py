@@ -2351,6 +2351,29 @@ def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
         lifecycle.assert_claim(claim)
 
 
+def test_allocated_bytes_reuses_manifest_and_excludes_only_root_git(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root_git = tmp_path / ".git"
+    nested_git = tmp_path / "nested" / ".git"
+    root_git.mkdir()
+    nested_git.mkdir(parents=True)
+    excluded = root_git / "index"
+    included = nested_git / "index"
+    excluded.write_bytes(b"x" * 8192)
+    included.write_bytes(b"y" * 8192)
+    entries = _tree_manifest(tmp_path)
+
+    def unexpected_manifest(*_args, **_kwargs):
+        pytest.fail("the tree was read a second time for allocation")
+
+    monkeypatch.setattr(maintenance_module, "_tree_manifest", unexpected_manifest)
+    assert maintenance_module._allocated_bytes(tmp_path, entries) == included.stat().st_blocks * 512
+    included.write_bytes(b"changed")
+    with pytest.raises(MaintenanceError, match="source_changed"):
+        maintenance_module._allocated_bytes(tmp_path, entries)
+
+
 def test_archive_tar_entry_budget_covers_small_files_and_pax_attributes(
     tmp_path: Path,
 ) -> None:
@@ -3962,7 +3985,7 @@ def test_preview_uses_exact_age_and_allocated_size_thresholds(
         maintenance, "_git_layout", lambda path, bound: (common, "worktrees/x")
     )
     monkeypatch.setattr(maintenance, "_tree_manifest", lambda path, **kwargs: [])
-    monkeypatch.setattr(maintenance, "_allocated_bytes", lambda path: allocated)
+    monkeypatch.setattr(maintenance, "_allocated_bytes", lambda path, entries: allocated)
     source_origins = (
         WorktreeSourceOriginSnapshot(frozenset({source}), frozenset())
         if with_snapshot else None
