@@ -16702,6 +16702,7 @@ def _maintenance_status_project(
     include_inventory: bool,
 ) -> tuple[dict[str, object], list[Path]]:
     from the_hive.maintenance import bounded_directory_usage, _mount_id
+    from the_hive.storage_policy import STORAGE_POLICY
 
     def observation(value, reason=None):
         return _MaintenanceStatusObservation(
@@ -16732,18 +16733,16 @@ def _maintenance_status_project(
             repo = access.location("repo")
             try:
                 info = os.fstatvfs(repo.dir_fd)
-                if (
-                    min(info.f_frsize, info.f_blocks) <= 0
-                    or not 0 <= info.f_bavail <= info.f_blocks
-                ):
-                    raise ValueError("filesystem_observation_invalid")
+                available, headroom = STORAGE_POLICY.disk_headroom_bytes(info)
                 fixed_valid = info.f_files > 0 and 0 <= info.f_favail <= info.f_files
                 row["filesystem"] = observation(
                     {
                         "scope": "shared_held_filesystem",
                         "mount_id": _mount_id(repo.dir_fd),
-                        "available_bytes": info.f_bavail * info.f_frsize,
+                        "available_bytes": available,
                         "total_bytes": info.f_blocks * info.f_frsize,
+                        "reserve_bytes": available - headroom,
+                        "headroom_after_reserve_bytes": headroom,
                         "fixed_inode_available": info.f_favail if fixed_valid else None,
                         "fixed_inode_reason": None
                         if fixed_valid
