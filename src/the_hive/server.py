@@ -16856,8 +16856,7 @@ def _maintenance_status_lifecycle(
             ram = ()
             if include_inventory:
                 producers = tuple(
-                    (run, lifecycle.producer_state(run))
-                    for run in lifecycle.producer_runs()
+                    (state.run, state) for state in lifecycle.producer_states()
                 )
                 ram = lifecycle.ram_runs()
             staged = []
