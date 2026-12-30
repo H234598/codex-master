@@ -2163,6 +2163,25 @@ def registered_archive_owner(archive_owner) -> OwnerFixture:
     return archive_owner()
 
 
+@pytest.mark.parametrize(("flags", "include_inventory"), [([], True), (["--summary"], False)])
+def test_maintenance_cli_status_selects_inventory(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    flags: list[str],
+    include_inventory: bool,
+) -> None:
+    calls = []
+
+    def observe(*, include_inventory: bool):
+        calls.append(include_inventory)
+        return {"operation": "status", "read_only": True}
+
+    monkeypatch.setattr(server_module, "_worktree_maintenance_status", observe)
+    assert server_module.main_cli(["worktree-maintenance", "status", *flags]) == 0
+    assert calls == [include_inventory]
+    assert json.loads(capsys.readouterr().out) == {"operation": "status", "read_only": True}
+
+
 def test_maintenance_status_reports_signed_disk_headroom(
     registered_archive_owner: OwnerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

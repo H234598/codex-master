@@ -47561,8 +47561,12 @@ def _main_cli_impl(argv: list[str]) -> int:
         dest="worktree_maintenance_command", required=False
     )
     worktree_maintenance_sub.add_parser("plan")
-    worktree_maintenance_sub.add_parser(
+    p_maintenance_status = worktree_maintenance_sub.add_parser(
         "status", help="Read qualified storage and lifecycle observations"
+    )
+    p_maintenance_status.add_argument(
+        "--summary", action="store_true",
+        help="Read filesystem and protection status without walking project inventories",
     )
     p_approve_worktree = worktree_maintenance_sub.add_parser("approve")
     p_approve_worktree.add_argument("--preview-digest", required=True)
@@ -47612,7 +47616,9 @@ def _main_cli_impl(argv: list[str]) -> int:
             return write_bounded_raw_log(Path(args.path), args.max_bytes)
         if args.command == "worktree-maintenance":
             if args.worktree_maintenance_command == "status":
-                return print_json(_worktree_maintenance_status())
+                return print_json(
+                    _worktree_maintenance_status(include_inventory=not args.summary)
+                )
             if args.worktree_maintenance_command == "plan":
                 return print_json(_worktree_maintenance_cli_preview())
             if args.worktree_maintenance_command == "approve":
