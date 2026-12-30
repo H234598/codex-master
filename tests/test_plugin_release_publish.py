@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
 import hashlib
 import json
 import os
@@ -8,6 +9,7 @@ import runpy
 import shutil
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -36,10 +38,43 @@ FILES = (
 )
 
 
-@pytest.fixture
-def release(tmp_path: Path) -> tuple[Path, Path, str, str, str]:
+def _build_release_image(root: Path, generation: str) -> Path:
+    stage = root / generation
+    stage.mkdir(mode=0o700)
     installer = runpy.run_path(str(INSTALLER))
-    home = tmp_path / "home"
+    installer["_build_runtime_image"](
+        repository=ROOT, stage=stage, generation=generation, commit=generation
+    )
+    return stage
+
+
+@pytest.fixture(scope="module")
+def initial_release_image(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    with TemporaryDirectory(
+        dir=tmp_path_factory.getbasetemp(), prefix="initial-plugin-release-"
+    ) as directory:
+        yield _build_release_image(Path(directory), "a" * 40)
+
+
+@pytest.fixture(scope="module")
+def successor_release_image(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    with TemporaryDirectory(
+        dir=tmp_path_factory.getbasetemp(), prefix="successor-plugin-release-"
+    ) as directory:
+        yield _build_release_image(Path(directory), "b" * 40)
+
+
+@pytest.fixture
+def publisher_case_dir(tmp_path: Path) -> Iterator[Path]:
+    with TemporaryDirectory(dir=tmp_path, prefix="publisher-") as directory:
+        yield Path(directory)
+
+
+@pytest.fixture
+def release(
+    publisher_case_dir: Path, initial_release_image: Path
+) -> tuple[Path, Path, str, str, str]:
+    home = publisher_case_dir / "home"
     home.mkdir(mode=0o700)
     (home / ".local" / "lib").mkdir(parents=True, mode=0o700)
     for path in (home / ".local", home / ".local" / "lib"):
@@ -52,12 +87,10 @@ def release(tmp_path: Path) -> tuple[Path, Path, str, str, str]:
         lock_parent.parents[2],
     ):
         path.chmod(0o700)
-    generation = "a" * 40
-    stage = tmp_path / "stage"
-    stage.mkdir(mode=0o700)
-    installer["_build_runtime_image"](
-        repository=ROOT, stage=stage, generation=generation, commit=generation
-    )
+    generation = initial_release_image.name
+    stage = publisher_case_dir / "stage"
+    # Each publisher test owns the files and inodes it moves or modifies.
+    shutil.copytree(initial_release_image, stage)
     manifest = (stage / ".the-hive-runtime-manifest.json").read_bytes()
     manifest_digest = "sha256:" + hashlib.sha256(manifest).hexdigest()
     bundle = stage / "TheHivePluginBundleV1"
@@ -86,6 +119,7 @@ def release(tmp_path: Path) -> tuple[Path, Path, str, str, str]:
             }
         )
     )
+    installer = runpy.run_path(str(INSTALLER))
     installer["_publish_runtime_generation"](
         stage=stage, release_root=home / ".local" / "lib" / "the-hive-runtime"
     )
@@ -378,20 +412,16 @@ def test_post_link_races_hold_and_remove_only_own_descriptor(
 
 
 @pytest.fixture
-def upgrade_release(release, private_pin_host):
+def upgrade_release(release, private_pin_host, successor_release_image: Path):
     assert _run(release).returncode == 0
     home, plugin, _, _, _ = release
     target = plugin / "release-binding.json"
     previous = target.read_bytes()
     previous_info = target.stat()
     HookSessionPinStoreV1.create_at(home / ".local/state/the-hive/hook-session-pins-v1")
-    generation = "b" * 40
+    generation = successor_release_image.name
     stage = home.parent / "upgrade-stage"
-    stage.mkdir(mode=0o700)
-    installer = runpy.run_path(str(INSTALLER))
-    installer["_build_runtime_image"](
-        repository=ROOT, stage=stage, generation=generation, commit=generation
-    )
+    shutil.copytree(successor_release_image, stage)
     manifest_digest = (
         "sha256:"
         + hashlib.sha256(
@@ -404,6 +434,7 @@ def upgrade_release(release, private_pin_host):
             (stage / "TheHivePluginBundleV1/release-binding.json").read_bytes()
         ).hexdigest()
     )
+    installer = runpy.run_path(str(INSTALLER))
     installer["_publish_runtime_generation"](
         stage=stage, release_root=home / ".local/lib/the-hive-runtime"
     )
