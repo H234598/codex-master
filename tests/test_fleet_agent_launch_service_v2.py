@@ -176,12 +176,15 @@ def test_worker_credential_rejects_review_view_and_unbound_principal(prepared):
 @pytest.mark.parametrize(
     "drift", [None, "missing", "extra", "mount_mode", "no_mount", "nested_manifest", "digest", "label", "inode"],
 )
-def test_review_workspace_requires_the_prepared_readonly_mount(prepared, tmp_path, monkeypatch, drift):
+def test_review_workspace_requires_the_prepared_readonly_mount(
+    prepared, tmp_path, monkeypatch, drift, restore_fixture_directory_mode,
+):
     workspace = tmp_path / "view"
     monkeypatch.setattr(launcher, "REVIEW_WORKSPACE_PATH", str(workspace))
     data = b'{"review":"fixture"}\n'
     if drift != "missing":
         workspace.mkdir()
+        restore_fixture_directory_mode(workspace)
         (workspace / "manifest.json").write_bytes(data)
         workspace.chmod(0o555)
     if drift == "extra":
