@@ -17033,6 +17033,18 @@ def _maintenance_status_resources(gate: ResourceGateRuntime) -> dict[str, object
         ).document()
 
 
+def _read_only_maintenance_gate(runtime: HiveRuntime) -> ResourceGateRuntime:
+    return ResourceGateRuntime(
+        state=runtime.state,
+        expected_boot_id=read_current_resource_boot_id(),
+        now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
+        monotonic_ns=time.monotonic_ns,
+        cgroup_profile=None,
+        cgroup_adapter=None,
+        hive_runtime=runtime,
+    )
+
+
 def _worktree_maintenance_status(*, include_inventory: bool = True) -> dict[str, object]:
     """One read-only view; preview scans and writable maintenance guards excluded."""
     from the_hive.hive.runtime import HiveRuntimeError
@@ -17148,27 +17160,41 @@ def _worktree_maintenance_status(*, include_inventory: bool = True) -> dict[str,
     ):
         return current(None, None)
     with read_owner as runtime:
-        gate = ResourceGateRuntime(
-            state=runtime.state,
-            expected_boot_id=read_current_resource_boot_id(),
-            now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
-            monotonic_ns=time.monotonic_ns,
-            cgroup_profile=None,
-            cgroup_adapter=None,
-            hive_runtime=runtime,
-        )
+        gate = _read_only_maintenance_gate(runtime)
         with _resource_gate_runtime_scope(gate):
             return current(runtime, gate)
 
 
-def _worktree_maintenance_plan() -> dict[str, object]:
+@contextlib.contextmanager
+def _worktree_maintenance_preview_scope() -> Iterator[None]:
+    """Open the same read-only owner as status, without launch composition."""
+    from the_hive.hive.runtime import HiveRuntimeError
+    from the_hive.hive.state import HiveStateError
+
+    if _RESOURCE_GATE_RUNTIME.get() is not None:
+        yield
+        return
+    try:
+        owner = build_current_hive_runtime(
+            repository_roots=None,
+            materialize_principals=False,
+            read_only=True,
+        )
+    except (AgentError, HiveRuntimeError, HiveStateError, RepositoryError, HiveConfigError, OSError) as exc:
+        raise AgentError("maintenance_owner_unavailable") from exc
+    with owner as runtime, _resource_gate_runtime_scope(_read_only_maintenance_gate(runtime)):
+        yield
+
+
+def _worktree_maintenance_plan(*, preview_only: bool = False) -> dict[str, object]:
     """Read-only current Registry preview; no issuer or cleanup grant inferred."""
     from the_hive.hive.runtime import HiveRuntimeError
     from the_hive.hive.state import HiveStateError
 
     result = None
     try:
-        with _resource_gate_composer_scope():
+        scope = _worktree_maintenance_preview_scope if preview_only else _resource_gate_composer_scope
+        with scope():
             gate = _RESOURCE_GATE_RUNTIME.get()
             runtime = (
                 gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
@@ -17215,7 +17241,7 @@ def _protected_maintenance_project(
 
 def _worktree_maintenance_cli_preview() -> dict[str, object]:
     try:
-        return _worktree_maintenance_plan()
+        return _worktree_maintenance_plan(preview_only=True)
     except AgentError as exc:
         if str(exc) != "maintenance_owner_unavailable":
             raise
@@ -17630,7 +17656,7 @@ def _approve_worktree_maintenance(preview_digest: str) -> dict[str, object]:
         r"sha256:[0-9a-f]{64}", preview_digest
     ):
         raise AgentError("maintenance_preview_digest_invalid")
-    preview = _worktree_maintenance_plan()
+    preview = _worktree_maintenance_plan(preview_only=True)
     if preview.get("preview_digest") != preview_digest:
         raise AgentError("maintenance_preview_stale")
     state = HiveStateStore(STATE_ROOT / "hive")

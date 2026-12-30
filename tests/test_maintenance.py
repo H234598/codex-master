@@ -883,13 +883,75 @@ def test_worktree_maintenance_without_subcommand_defaults_to_read_only_plan(
 ) -> None:
     preview = {"operation": "plan", "preview_digest": "sha256:fixture"}
     monkeypatch.setattr(
-        server_module, "_worktree_maintenance_plan", lambda: preview, raising=False
+        server_module, "_worktree_maintenance_plan", lambda *, preview_only: preview
     )
 
     exit_code = server_module.main_cli(["worktree-maintenance"])
 
     assert exit_code == 0
     assert json.loads(capsys.readouterr().out) == preview
+
+
+def test_maintenance_cli_plan_uses_read_only_owner_without_composing_launch_services(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    runtime = SimpleNamespace(state=None)
+    calls = []
+
+    def open_owner(**options):
+        assert options == {"repository_roots": None, "materialize_principals": False, "read_only": True}
+        calls.append("read-only owner")
+        return nullcontext(runtime)
+
+    def plan(owner):
+        assert owner is runtime
+        gate = server_module._RESOURCE_GATE_RUNTIME.get()
+        assert gate.hive_runtime is runtime and gate.cgroup_adapter is None
+        return {"operation": "plan", "read_only": True, "caller_coverage": server_module._maintenance_caller_coverage()}
+
+    monkeypatch.setattr(server_module, "HiveRuntime", SimpleNamespace)
+    monkeypatch.setattr(server_module, "build_current_hive_runtime", open_owner)
+    monkeypatch.setattr(server_module, "_worktree_maintenance_plan_current", plan)
+    monkeypatch.setattr(
+        server_module, "_compose_resource_gate_runtime",
+        lambda: pytest.fail("the CLI preview must not compose launch services"),
+    )
+    monkeypatch.setattr(server_module, "read_current_resource_boot_id", lambda: "boot")
+    assert server_module._worktree_maintenance_cli_preview() == {
+        "operation": "plan", "read_only": True, "caller_coverage": server_module._maintenance_caller_coverage(),
+    }
+    assert calls == ["read-only owner"]
+
+
+def test_maintenance_cli_approves_the_digest_from_the_same_read_only_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    preview = {
+        "operation": "plan",
+        "read_only": True,
+        "contract_digest": "sha256:" + "a" * 64,
+        "preview_digest": "sha256:" + "b" * 64,
+    }
+
+    def plan(*, preview_only: bool):
+        assert preview_only is True
+        return preview
+
+    state_root = tmp_path / "state"
+    monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
+    monkeypatch.setattr(server_module, "_worktree_maintenance_plan", plan)
+    assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
+    observed = json.loads(capsys.readouterr().out)
+    assert observed == preview
+    assert not state_root.exists()
+
+    assert server_module.main_cli([
+        "worktree-maintenance", "approve", "--preview-digest", observed["preview_digest"],
+    ]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["operation"] == "approve"
+    assert result["approval"]["preview_digest"] == observed["preview_digest"]
+    assert result["approval"]["contract_digest"] == observed["contract_digest"]
 
 
 @pytest.mark.parametrize("error", [None, "lifecycle_registration_continuation_scope_changed"])
@@ -941,7 +1003,10 @@ def test_maintenance_cli_protects_projects_when_the_owner_is_unavailable(
         server_module, "_maintenance_repository_registry",
         lambda: (RepositoryRegistry(()), declarations),
     )
-    def unavailable():
+    modes = []
+
+    def unavailable(*, preview_only: bool = False):
+        modes.append(preview_only)
         raise server_module.AgentError("maintenance_owner_unavailable")
 
     monkeypatch.setattr(server_module, "_worktree_maintenance_plan", unavailable)
@@ -961,6 +1026,7 @@ def test_maintenance_cli_protects_projects_when_the_owner_is_unavailable(
         ["worktree-maintenance", "approve", "--preview-digest", "sha256:" + "a" * 64]
     ) == 1
     assert json.loads(capsys.readouterr().out)["error"] == "maintenance_owner_unavailable"
+    assert modes == [True, True]
     assert not (tmp_path / "state").exists()
 
 
@@ -1730,7 +1796,8 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
     (source / "worktree-output.txt").write_bytes(b"worktree archive output\n" * 65536)
     producer_before = _file_snapshot(producer)
     before = lifecycle.snapshot()
-    preview = server_module._worktree_maintenance_plan()
+    assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
+    preview = json.loads(capsys.readouterr().out)
     assert any(
         candidate.get("source") == str(source) and candidate.get("eligible") is True
         for candidate in preview["candidates"]
@@ -1739,7 +1806,13 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
         for item in preview["candidates"]
     ]
     assert lifecycle.snapshot() == before
-    server_module._approve_worktree_maintenance(preview["preview_digest"])
+    assert server_module.main_cli([
+        "worktree-maintenance", "approve", "--preview-digest", preview["preview_digest"],
+    ]) == 0
+    approval = json.loads(capsys.readouterr().out)["approval"]
+    assert approval["preview_digest"] == preview["preview_digest"]
+    assert approval["contract_digest"] == preview["contract_digest"]
+    assert lifecycle.snapshot() == before
     exit_code = server_module.main_cli(
         [
             "worktree-maintenance",
