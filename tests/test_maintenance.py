@@ -2163,6 +2163,42 @@ def registered_archive_owner(archive_owner) -> OwnerFixture:
     return archive_owner()
 
 
+def test_maintenance_status_reports_signed_disk_headroom(
+    registered_archive_owner: OwnerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gib = 1024**3
+    block_size = 4096
+    monkeypatch.setattr(
+        os,
+        "fstatvfs",
+        lambda _fd: SimpleNamespace(
+            f_blocks=40 * gib // block_size,
+            f_frsize=block_size,
+            f_bavail=4 * gib // block_size,
+            f_files=1024,
+            f_favail=768,
+        ),
+    )
+    gate = SimpleNamespace(now_utc=lambda: datetime(2026, 12, 30, tzinfo=timezone.utc))
+
+    row, paths = server_module._maintenance_status_project(
+        registered_archive_owner.runtime,
+        "repo-one",
+        gate,
+        include_inventory=False,
+    )
+
+    assert not paths
+    assert row["filesystem"]["state"] == "known"
+    filesystem = row["filesystem"]["value"]
+    assert filesystem["scope"] == "shared_held_filesystem"
+    assert filesystem["total_bytes"] == 40 * gib
+    assert filesystem["available_bytes"] == 4 * gib
+    assert filesystem["reserve_bytes"] == 10 * gib
+    assert filesystem["headroom_after_reserve_bytes"] == -6 * gib
+    assert filesystem["fixed_inode_available"] == 768
+
+
 @pytest.fixture
 def registered_archive_producer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered_archive_owner: OwnerFixture
