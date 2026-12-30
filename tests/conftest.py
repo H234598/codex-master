@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import ExitStack
 import errno
 import os
 import runpy
@@ -13,6 +14,18 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 _TEST_MANIFEST_COMMIT = "a" * 40
+
+
+@pytest.fixture
+def restore_fixture_directory_mode():
+    """Restore explicitly registered fixture directories, even after rename."""
+    with ExitStack() as cleanup:
+        def preserve(path):
+            fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            cleanup.callback(os.close, fd)
+            cleanup.callback(os.fchmod, fd, stat.S_IMODE(os.fstat(fd).st_mode))
+
+        yield preserve
 
 
 @pytest.fixture(scope="session")
