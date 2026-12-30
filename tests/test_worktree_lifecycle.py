@@ -2158,6 +2158,9 @@ def test_native_writer_persists_reference_before_pruning_expired_reservation(
         patch.object(
             server_module, "_worktree_lifecycle_store", return_value=lifecycle
         ),
+        patch.object(
+            lifecycle, "hold_owner_inputs", wraps=lifecycle.hold_owner_inputs
+        ) as hold_inputs,
         _check_native_reference_at_registry_write(state_root, native_file) as replace_registry,
         patch(
             "the_hive.native_registry.retained_pin_session_ids",
@@ -2180,6 +2183,7 @@ def test_native_writer_persists_reference_before_pruning_expired_reservation(
             },
             now=2_000,
         )
+        hold_inputs.assert_called_once_with()
         replace_registry.assert_called_once()
         assert json.loads(native_file.read_text(encoding="utf-8"))["reservations"] == []
         with pytest.raises(WorktreeLifecycleError, match="native_reference_active"):
