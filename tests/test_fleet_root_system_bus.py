@@ -174,10 +174,29 @@ def test_worker_project_diagnostics_only_report_allowlisted_codes(capsys):
 def test_worker_start_diagnostic_reports_source_location_without_exception_text(capsys):
     namespace = {"__name__": "the_hive.fleet_v1_admission_mount"}
     with pytest.raises(ValueError) as raised:
-        exec(compile('raise ValueError("private path")', "/private/source.py", "exec"), namespace)
+        exec(
+            compile('raise ValueError("private path")', "/private/source.py", "exec"),
+            namespace,
+        )
     system_bus._report_control2_failure(raised.value, include_location=True)
     assert capsys.readouterr().err.splitlines() == [
         "HIVE_CONTROL2_FAILURE ValueError location=the_hive.fleet_v1_admission_mount:1",
+    ]
+
+
+def test_control2_relay_diagnostic_only_reports_known_boot_refusals(capsys):
+    from the_hive.fleet_openai_canary_proxy import CanaryProxyError
+
+    error = CanaryProxyError
+    system_bus._report_control2_failure(error("relay_boot_unit_occupied"))
+    system_bus._report_control2_failure(error("relay_boot_credential_label_unverified"))
+    system_bus._report_control2_failure(error("relay_boot_systemd_private_detail"))
+    system_bus._report_control2_failure(error("private input"))
+    assert capsys.readouterr().err.splitlines() == [
+        "HIVE_CONTROL2_FAILURE relay_boot_unit_occupied",
+        "HIVE_CONTROL2_FAILURE relay_boot_credential_label_unverified",
+        "HIVE_CONTROL2_FAILURE CanaryProxyError",
+        "HIVE_CONTROL2_FAILURE CanaryProxyError",
     ]
 
 
@@ -187,7 +206,9 @@ def test_worker_start_diagnostic_preserves_safe_prestart_cause(capsys):
         system_bus.WorkerProjectHandoffError("private_token"),
         system_bus.RootSystemBusError("root_worker_project_plan_unverified"),
         system_bus._WorkerHomeNotPublished("Worker credential changed"),
-        system_bus._WorkerHomeNotPublished("Worker lease expired before Home publication"),
+        system_bus._WorkerHomeNotPublished(
+            "Worker lease expired before Home publication"
+        ),
         system_bus._WorkerHomeNotPublished("Worker backend binding unverified"),
         system_bus._WorkerHomeNotPublished("Worker signing keys unavailable"),
         system_bus._WorkerHomeNotPublished("private input"),
@@ -237,7 +258,7 @@ def test_managed_worker_start_reports_primary_failure(capsys, worker_project):
     if worker_project is None:
         assert reported == []
     else:
-        failure, = reported
+        (failure,) = reported
         assert failure.startswith(
             "HIVE_CONTROL2_FAILURE root_worker_project_start_unverified location=the_hive.fleet_root_system_bus:"
         )
@@ -264,7 +285,9 @@ def test_worker_checks_pinned_authority_on_selection_owner_before_pid1_job(
 
     def require_current() -> None:
         with requester_state.existing_pinned_locked(
-            lock_identity, nonblocking=True, borrow_read=True,
+            lock_identity,
+            nonblocking=True,
+            borrow_read=True,
         ):
             assert current_thread() is owner
         if not authorized:
@@ -284,9 +307,13 @@ def test_worker_checks_pinned_authority_on_selection_owner_before_pid1_job(
         assert not adapter_closed.is_set()
         return None, None, None
 
-    adapter = SimpleNamespace(close=close_adapter, close_and_wait=lambda _deadline: True)
+    adapter = SimpleNamespace(
+        close=close_adapter, close_and_wait=lambda _deadline: True
+    )
     job = SimpleNamespace(start_unit=start_unit, unit_is_active=lambda _unit: True)
-    monkeypatch.setattr(system_bus, "_DBusSystemdJobConnection", lambda *_a, **_kw: adapter)
+    monkeypatch.setattr(
+        system_bus, "_DBusSystemdJobConnection", lambda *_a, **_kw: adapter
+    )
     monkeypatch.setattr(system_bus, "_SystemdJobOperations", lambda *_a, **_kw: job)
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
     attempt._observer = SimpleNamespace(_host=host, _owner=":1.9")
@@ -307,7 +334,8 @@ def test_worker_checks_pinned_authority_on_selection_owner_before_pid1_job(
             assert submissions == [(unit, "fail")]
         else:
             with pytest.raises(
-                system_bus.RootSystemBusError, match="root_worker_requester_unverified",
+                system_bus.RootSystemBusError,
+                match="root_worker_requester_unverified",
             ):
                 attempt._run_prepared(None, pending, "c1,c2", None)
             assert not submissions
@@ -4006,9 +4034,13 @@ def test_pid1_resume_reference_requires_the_previous_successful_inactive_invocat
     assert connection.close_calls == 1
 
 
-@pytest.mark.parametrize(("active", "substate"), [("inactive", "dead"), ("failed", "failed")])
+@pytest.mark.parametrize(
+    ("active", "substate"), [("inactive", "dead"), ("failed", "failed")]
+)
 def test_pid1_managed_start_pins_idle_prior_invocation_without_requiring_success(
-    pid1_reference_inputs, active, substate,
+    pid1_reference_inputs,
+    active,
+    substate,
 ):
     observer, connection, release = pid1_reference_inputs
     unit, service = system_bus._UNIT_INTERFACE, system_bus._SERVICE_INTERFACE
@@ -4023,41 +4055,63 @@ def test_pid1_managed_start_pins_idle_prior_invocation_without_requiring_success
         }
     )
     with observer.lease_start_unit(
-        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE,
+        PID1_AGENT_MCS,
+        _pid1_reference_pin(release),
+        deadline_ns=PID1_DEADLINE,
         managed_start=True,
     ) as current:
         assert current.pre_start.prior_invocation_id == INVOCATION.hex()
         current.require_pre_start_current()
-        connection.fields[unit, "Job"] = dbus.Struct((dbus.UInt32(8), dbus.ObjectPath("/job/8")))
-        with pytest.raises(RootSystemBusError, match="pid1_prior_invocation_incomplete"):
+        connection.fields[unit, "Job"] = dbus.Struct(
+            (dbus.UInt32(8), dbus.ObjectPath("/job/8"))
+        )
+        with pytest.raises(
+            RootSystemBusError, match="pid1_prior_invocation_incomplete"
+        ):
             current.require_pre_start_current()
     assert not connection.reference
     assert connection.close_calls == 1
 
 
-@pytest.mark.parametrize(("recover", "name", "allowed"), [
-    (True, system_bus._CONTROL2_GATEWAY_UNIT, True),
-    (False, system_bus._CONTROL2_GATEWAY_UNIT, False),
-    (True, "the-hive-v1-openai-relay.service", False),
-])
-def test_pid1_only_retries_the_failed_regular_gateway(monkeypatch, recover, name, allowed):
+@pytest.mark.parametrize(
+    ("recover", "name", "allowed"),
+    [
+        (True, system_bus._CONTROL2_GATEWAY_UNIT, True),
+        (False, system_bus._CONTROL2_GATEWAY_UNIT, False),
+        (True, "the-hive-v1-openai-relay.service", False),
+    ],
+)
+def test_pid1_only_retries_the_failed_regular_gateway(
+    monkeypatch, recover, name, allowed
+):
     manager = system_bus._Pid1BootManager(object(), gateway_recover_failed=recover)
-    unit = system_bus.OpenAICanaryInstalledUnit(name, f"/usr/lib/systemd/system/{name}", ())
+    unit = system_bus.OpenAICanaryInstalledUnit(
+        name, f"/usr/lib/systemd/system/{name}", ()
+    )
     calls = []
 
     def submit(requested, _deadline):
         calls.append(requested)
         return dbus.ObjectPath("/org/freedesktop/systemd1/job/123")
 
-    monkeypatch.setattr(manager, "unit_state", lambda *_: system_bus._BootUnitState(
-        "failed", "failed", "a" * 32, False,
-    ))
+    monkeypatch.setattr(
+        manager,
+        "unit_state",
+        lambda *_: system_bus._BootUnitState(
+            "failed",
+            "failed",
+            "a" * 32,
+            False,
+        ),
+    )
     monkeypatch.setattr(manager, "_submit_start", submit)
     if allowed:
         manager.change_unit(unit, True, PID1_DEADLINE)
         assert calls == [name]
     else:
-        with pytest.raises(system_bus._BootStartNotSubmitted, match="control2_boot_unit_occupied"):
+        with pytest.raises(
+            system_bus._BootStartNotSubmitted, match="control2_boot_unit_occupied"
+        ):
             manager.change_unit(unit, True, PID1_DEADLINE)
         assert calls == []
 
@@ -4120,7 +4174,9 @@ def test_root_boot_witness_blocks_another_approval_after_any_creation(
                 if failure == "write":
                     patch.setattr(system_bus.os, "write", interrupted_write)
                 with pytest.raises(RootSystemBusError) as failed:
-                    system_bus._record_installed_v1_boot_witness(directory, boot, approved)
+                    system_bus._record_installed_v1_boot_witness(
+                        directory, boot, approved
+                    )
                 assert failed.value.code == "control2_boot_witness_unavailable"
             assert witness.read_bytes() == b""
         else:
@@ -6318,8 +6374,13 @@ def test_owner_unit_view_carries_verified_manifest_files_and_runner_binding(
 
 
 @pytest.mark.parametrize("overlay", ("signed", "modified", "absent_from_release"))
-def test_owner_unit_view_requires_signed_worker_overlay(owner_unit_view_inputs, tmp_path, monkeypatch, overlay):
-    from the_hive.fleet_control_release_v2 import WORKER_OPENAI_AGENT_OVERLAY, _WORKER_SYSTEMD_MODES
+def test_owner_unit_view_requires_signed_worker_overlay(
+    owner_unit_view_inputs, tmp_path, monkeypatch, overlay
+):
+    from the_hive.fleet_control_release_v2 import (
+        WORKER_OPENAI_AGENT_OVERLAY,
+        _WORKER_SYSTEMD_MODES,
+    )
     from test_fleet_control_release_v2 import UNIT_MEMBERS, _systemd_fixture
 
     _, _, release, inputs = owner_unit_view_inputs
@@ -6330,7 +6391,10 @@ def test_owner_unit_view_requires_signed_worker_overlay(owner_unit_view_inputs, 
         entries = dict(UNIT_MEMBERS)
         entries[WORKER_OPENAI_AGENT_OVERLAY] = contents
         raw = _systemd_fixture(
-            entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_SYSTEMD_MODES)),
+            entries=tuple(
+                (name, entries.get(name, b"fixture"))
+                for name in sorted(_WORKER_SYSTEMD_MODES)
+            ),
         )
         release = replace(
             release,
@@ -6339,69 +6403,129 @@ def test_owner_unit_view_requires_signed_worker_overlay(owner_unit_view_inputs, 
                 replace(release.payloads[-1], sha256=hashlib.sha256(raw).hexdigest()),
             ),
         )
-        inputs = {**inputs, **_owner_view_manifest(release), "systemd_units_payload": raw}
+        inputs = {
+            **inputs,
+            **_owner_view_manifest(release),
+            "systemd_units_payload": raw,
+        }
     if overlay == "modified":
         contents = b"[Service]\nPrivateNetwork=no\n"
     target = tmp_path / path.lstrip("/")
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_bytes(contents)
     target.chmod(0o644)
-    spec = system_bus._Pid1UnitFileSpec(path, 0o644, hashlib.sha256(contents).hexdigest(), "host")
+    spec = system_bus._Pid1UnitFileSpec(
+        path, 0o644, hashlib.sha256(contents).hexdigest(), "host"
+    )
     options = dict(approved_host_drop_ins=(spec,), observed_drop_in_paths=(path,))
     if overlay == "signed":
         from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
         from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff
-        from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+        from the_hive.worktree_lifecycle import (
+            UseLease,
+            WorktreeBinding,
+            _current_process_identity,
+        )
 
         view = _issue_owner_unit_view(inputs, **options)
         assert view.profile.drop_ins == (spec,)
-        privileged_inputs = {k: v for k, v in inputs.items() if k not in {"host", "runner_units"}}
-        receipt = system_bus._read_privileged_pid1_unit_view(**(privileged_inputs | options))
+        privileged_inputs = {
+            k: v for k, v in inputs.items() if k not in {"host", "runner_units"}
+        }
+        receipt = system_bus._read_privileged_pid1_unit_view(
+            **(privileged_inputs | options)
+        )
         principal = "dw-" + "7" * 32
-        identity = system_bus.BrokerIdentity(principal, 3, PID1_AGENT_MCS, "slot", 7, "a" * 64, "b" * 64, 4)
+        identity = system_bus.BrokerIdentity(
+            principal, 3, PID1_AGENT_MCS, "slot", 7, "a" * 64, "b" * 64, 4
+        )
         project = system_bus.DirectoryIdentity(7, 9, stat.S_IFDIR | 0o750)
         lease = UseLease(
-            "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 9, 1),
-            principal, "worker-session", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+            "worker-use",
+            WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 9, 1),
+            principal,
+            "worker-session",
+            "workpackage-one",
+            1,
+            2,
+            _current_process_identity(),
+            None,
+            None,
+            1,
         )
-        binding = PendingStartBinding(release, 7, principal, identity, None, "prepared", 0, 0, None, None)
+        binding = PendingStartBinding(
+            release, 7, principal, identity, None, "prepared", 0, 0, None, None
+        )
         request = WorkerProjectHandoff.from_lease(lease)
         packet = system_bus._encode_worker_project_prepared(request, receipt, project)
         monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: view.boot_id)
         assert system_bus._bind_worker_project_prepared(
-            packet, lease, binding, inputs["host"], inputs["runner_units"],
+            packet,
+            lease,
+            binding,
+            inputs["host"],
+            inputs["runner_units"],
         ) == (view, project)
         changed_lease = replace(lease, assignment_id="another-workpackage")
-        with pytest.raises(RootSystemBusError, match="root_worker_project_preparation_unverified"):
+        with pytest.raises(
+            RootSystemBusError, match="root_worker_project_preparation_unverified"
+        ):
             system_bus._bind_worker_project_prepared(
-                packet, changed_lease, binding, inputs["host"], inputs["runner_units"],
+                packet,
+                changed_lease,
+                binding,
+                inputs["host"],
+                inputs["runner_units"],
             )
     else:
-        with pytest.raises(RootSystemBusError, match="pid1_worker_openai_overlay_unverified"):
+        with pytest.raises(
+            RootSystemBusError, match="pid1_worker_openai_overlay_unverified"
+        ):
             _issue_owner_unit_view(inputs, **options)
 
 
-@pytest.mark.parametrize(("project_overlay", "worker_project"), (
-    (True, True), (True, False), (False, True), (False, False),
-))
+@pytest.mark.parametrize(
+    ("project_overlay", "worker_project"),
+    (
+        (True, True),
+        (True, False),
+        (False, True),
+        (False, False),
+    ),
+)
 def test_owner_unit_view_binds_the_overlay_to_the_runner_role(
-    owner_unit_view_inputs, tmp_path, project_overlay, worker_project,
+    owner_unit_view_inputs,
+    tmp_path,
+    project_overlay,
+    worker_project,
 ):
     from the_hive.fleet_control_release_v2 import (
-        WORKER_OPENAI_AGENT_OVERLAY, WORKER_PROJECT_AGENT_OVERLAY, _WORKER_PROJECT_SYSTEMD_MODES,
+        WORKER_OPENAI_AGENT_OVERLAY,
+        WORKER_PROJECT_AGENT_OVERLAY,
+        _WORKER_PROJECT_SYSTEMD_MODES,
     )
     from test_fleet_control_release_v2 import UNIT_MEMBERS, _systemd_fixture
 
     _, _, release, inputs = owner_unit_view_inputs
     shared = b"[Service]\nBindReadOnlyPaths=/etc/shared:/etc/codex/requirements.toml\n"
-    project = b"[Service]\nBindReadOnlyPaths=/etc/project:/etc/codex/requirements.toml\n"
-    sources = dict(UNIT_MEMBERS) | {WORKER_OPENAI_AGENT_OVERLAY: shared, WORKER_PROJECT_AGENT_OVERLAY: project}
+    project = (
+        b"[Service]\nBindReadOnlyPaths=/etc/project:/etc/codex/requirements.toml\n"
+    )
+    sources = dict(UNIT_MEMBERS) | {
+        WORKER_OPENAI_AGENT_OVERLAY: shared,
+        WORKER_PROJECT_AGENT_OVERLAY: project,
+    }
     raw = _systemd_fixture(
-        entries=tuple((name, sources.get(name, b"fixture")) for name in sorted(_WORKER_PROJECT_SYSTEMD_MODES)),
+        entries=tuple(
+            (name, sources.get(name, b"fixture"))
+            for name in sorted(_WORKER_PROJECT_SYSTEMD_MODES)
+        ),
     )
     release = replace(
-        release, payloads=(
-            *release.payloads[:-1], replace(release.payloads[-1], sha256=hashlib.sha256(raw).hexdigest()),
+        release,
+        payloads=(
+            *release.payloads[:-1],
+            replace(release.payloads[-1], sha256=hashlib.sha256(raw).hexdigest()),
         ),
     )
     unit = system_bus.agent_unit_name_for_mcs(PID1_AGENT_MCS)
@@ -6411,45 +6535,87 @@ def test_owner_unit_view_binds_the_overlay_to_the_runner_role(
     contents = project if project_overlay else shared
     target.write_bytes(contents)
     target.chmod(0o644)
-    spec = system_bus._Pid1UnitFileSpec(path, 0o644, hashlib.sha256(contents).hexdigest(), "host")
-    privileged = {key: value for key, value in inputs.items() if key not in {"host", "runner_units"}}
+    spec = system_bus._Pid1UnitFileSpec(
+        path, 0o644, hashlib.sha256(contents).hexdigest(), "host"
+    )
+    privileged = {
+        key: value
+        for key, value in inputs.items()
+        if key not in {"host", "runner_units"}
+    }
     privileged.update(
-        _owner_view_manifest(release), systemd_units_payload=raw, worker_project=worker_project,
-        approved_host_drop_ins=(spec,), observed_drop_in_paths=(path,),
+        _owner_view_manifest(release),
+        systemd_units_payload=raw,
+        worker_project=worker_project,
+        approved_host_drop_ins=(spec,),
+        observed_drop_in_paths=(path,),
     )
     if project_overlay == worker_project:
-        assert system_bus._read_privileged_pid1_unit_view(**privileged).profile.drop_ins == (spec,)
+        assert system_bus._read_privileged_pid1_unit_view(
+            **privileged
+        ).profile.drop_ins == (spec,)
     else:
-        with pytest.raises(RootSystemBusError, match="pid1_worker_openai_overlay_unverified"):
+        with pytest.raises(
+            RootSystemBusError, match="pid1_worker_openai_overlay_unverified"
+        ):
             system_bus._read_privileged_pid1_unit_view(**privileged)
 
 
-def test_worker_project_handoff_reauthorizes_outside_owner_connection(owner_unit_view_inputs, tmp_path, monkeypatch):
+def test_worker_project_handoff_reauthorizes_outside_owner_connection(
+    owner_unit_view_inputs, tmp_path, monkeypatch
+):
     from the_hive import fleet_v1_boot_owner
     from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
-    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+    from the_hive.worktree_lifecycle import (
+        UseLease,
+        WorktreeBinding,
+        _current_process_identity,
+    )
 
     _, _, release, inputs = owner_unit_view_inputs
     principal = "dw-" + "7" * 32
-    identity = BrokerIdentity(principal, 3, PID1_AGENT_MCS, "slot", 7, "a" * 64, "b" * 64, 4)
-    binding = PendingStartBinding(release, 7, principal, identity, None, "prepared", 0, 0, None, None)
+    identity = BrokerIdentity(
+        principal, 3, PID1_AGENT_MCS, "slot", 7, "a" * 64, "b" * 64, 4
+    )
+    binding = PendingStartBinding(
+        release, 7, principal, identity, None, "prepared", 0, 0, None, None
+    )
     lease = UseLease(
-        "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 9, 1),
-        principal, "worker-session", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+        "worker-use",
+        WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 9, 1),
+        principal,
+        "worker-session",
+        "workpackage-one",
+        1,
+        2,
+        _current_process_identity(),
+        None,
+        None,
+        1,
     )
     plan = b"permission plan"
-    permissions = system_bus.WorkerPermissionReceipt(hashlib.sha256(plan).hexdigest(), len(plan))
+    permissions = system_bus.WorkerPermissionReceipt(
+        hashlib.sha256(plan).hexdigest(), len(plan)
+    )
     worker = SimpleNamespace(principal_id=principal)
-    selection = SimpleNamespace(principal=worker, registry_generation=7, permissions=permissions)
-    start = SimpleNamespace(_attempt=SimpleNamespace(
-        project_permissions=permissions, ticket=SimpleNamespace(work_package_id=lease.assignment_id), home_receipt=None,
-    ))
+    selection = SimpleNamespace(
+        principal=worker, registry_generation=7, permissions=permissions
+    )
+    start = SimpleNamespace(
+        _attempt=SimpleNamespace(
+            project_permissions=permissions,
+            ticket=SimpleNamespace(work_package_id=lease.assignment_id),
+            home_receipt=None,
+        )
+    )
     coordinator = SimpleNamespace(granted_worker=lambda *_args, **_kwargs: worker)
     rechecks = []
     connection_open = False
 
     def require_requester():
-        assert not connection_open, "requester recheck needs the same serialized Native owner"
+        assert not connection_open, (
+            "requester recheck needs the same serialized Native owner"
+        )
         rechecks.append("requester")
 
     @contextmanager
@@ -6468,19 +6634,38 @@ def test_worker_project_handoff_reauthorizes_outside_owner_connection(owner_unit
         assert rechecks[-2:] == ["closed", "requester"]
         raise RootSystemBusError("fixture_reply_handled")
 
-    monkeypatch.setattr(fleet_v1_boot_owner, "_encode_worker_project_home", lambda *_: b"home")
+    monkeypatch.setattr(
+        fleet_v1_boot_owner, "_encode_worker_project_home", lambda *_: b"home"
+    )
     monkeypatch.setattr(system_bus, "_lease_worker_project_receiver", receiver)
-    monkeypatch.setattr(system_bus, "send_worker_project_handoff", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(system_bus, "receive_worker_project_prepared", lambda *_args, **_kwargs: b"reply")
+    monkeypatch.setattr(
+        system_bus, "send_worker_project_handoff", lambda *_args, **_kwargs: None
+    )
+    monkeypatch.setattr(
+        system_bus,
+        "receive_worker_project_prepared",
+        lambda *_args, **_kwargs: b"reply",
+    )
     monkeypatch.setattr(system_bus, "_bind_worker_project_prepared", use_reply)
     authorization = system_bus._ManagedWorkerStartAuthorization(
-        "request", None, selection, coordinator, start, require_requester,
+        "request",
+        None,
+        selection,
+        coordinator,
+        start,
+        require_requester,
     )
 
     with pytest.raises(RootSystemBusError, match="fixture_reply_handled"):
         authorization.handoff_project(
-            lease, 6, plan, binding=binding, host=inputs["host"], runner_units=inputs["runner_units"],
-            runtime_fd=8, deadline_ns=100,
+            lease,
+            6,
+            plan,
+            binding=binding,
+            host=inputs["host"],
+            runner_units=inputs["runner_units"],
+            runtime_fd=8,
+            deadline_ns=100,
         )
 
 

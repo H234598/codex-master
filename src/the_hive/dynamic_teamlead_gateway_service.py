@@ -9,6 +9,7 @@ import os
 import re
 import select
 import socket
+import sys
 from time import monotonic_ns
 from typing import TYPE_CHECKING, NoReturn
 from uuid import UUID
@@ -145,8 +146,10 @@ def _decode_gateway_boot_binding(raw: bytes, release_sha256: str) -> GatewayBoot
 def encode_gateway_regular_binding(binding: GatewayRegularBinding) -> bytes:
     if type(binding) is not GatewayRegularBinding or any(
         type(value) is not str or pattern.fullmatch(value) is None
-        for value, pattern in ((binding.boot_id, _BOOT_ID),
-                               (binding.release_sha256, _SHA256))
+        for value, pattern in (
+            (binding.boot_id, _BOOT_ID),
+            (binding.release_sha256, _SHA256),
+        )
     ):
         _fail()
     document = {
@@ -160,7 +163,8 @@ def encode_gateway_regular_binding(binding: GatewayRegularBinding) -> bytes:
 
 
 def _decode_installed_gateway_binding(
-    raw: bytes, release_sha256: str,
+    raw: bytes,
+    release_sha256: str,
 ) -> GatewayBootBinding | GatewayRegularBinding:
     try:
         document = json.loads(raw.decode("ascii"))
@@ -169,7 +173,8 @@ def _decode_installed_gateway_binding(
             _fail()
         if schema == 2:
             binding = GatewayRegularBinding(
-                document["boot_id"], document["release_sha256"],
+                document["boot_id"],
+                document["release_sha256"],
             )
             if (
                 raw == encode_gateway_regular_binding(binding)
@@ -206,14 +211,22 @@ def _accept(listener: socket.socket, deadline_ns: int) -> socket.socket:
 
 
 def _serve_regular_start(
-    channel: socket.socket, bus: dbus.bus.BusConnection, *, deadline_ns: int,
+    channel: socket.socket,
+    bus: dbus.bus.BusConnection,
+    *,
+    deadline_ns: int,
 ) -> None:
     import dbus
 
     authorization_deadline = min(deadline_ns, monotonic_ns() + _AUTHORIZATION_FRAME_NS)
-    with lease_gateway_queen_start_authorization(
-        channel, deadline_ns=authorization_deadline,
-    ) as authorization, _peer_lease(authorization.worker) as pidfd:
+    with (
+        lease_gateway_queen_start_authorization(
+            channel,
+            deadline_ns=authorization_deadline,
+        ) as authorization,
+        _peer_lease(authorization.worker) as pidfd,
+    ):
+
         def request_model(challenge: RegularModelChallenge) -> bool:
             try:
                 _send(channel, pidfd, _MODEL_REQUEST + challenge.encode(), deadline_ns)
@@ -224,36 +237,67 @@ def _serve_regular_start(
 
         try:
             reply = request_regular_teamlead_start(
-                bus, authorization, deadline_ns=deadline_ns,
-                on_challenge=request_model if authorization.worker_delivery is None else None,
+                bus,
+                authorization,
+                deadline_ns=deadline_ns,
+                on_challenge=request_model
+                if authorization.worker_delivery is None
+                else None,
             )
         except (dbus.DBusException, ValueError, OSError, NativeBindingError):
             reply = None
         response = _UNAVAILABLE
         if reply == {
-            "schema_version": 2, "status": "started", "reason_code": "none",
+            "schema_version": 2,
+            "status": "started",
+            "reason_code": "none",
         }:
             response = _STARTED
         elif authorization.include_thread_id and type(reply) is dict:
             thread_id = reply.get("thread_id")
             if confirmed_thread_id(thread_id) and reply == {
-                "schema_version": 3, "status": "started", "reason_code": "none", "thread_id": thread_id,
+                "schema_version": 3,
+                "status": "started",
+                "reason_code": "none",
+                "thread_id": thread_id,
             }:
                 response = _STARTED_WITH_THREAD + UUID(thread_id).bytes
         _send(channel, pidfd, response, deadline_ns)
         if _receive(channel, authorization.worker, pidfd, deadline_ns) != _ACKNOWLEDGED:
             _fail()
+        if response == _UNAVAILABLE:
+            if reply is None:
+                stage = "root_exchange_failed"
+            elif reply == {
+                "schema_version": 2,
+                "status": "unavailable",
+                "reason_code": "dynamic_teamlead_runtime_unavailable",
+            }:
+                stage = "root_reply_unavailable"
+            else:
+                stage = "root_reply_invalid"
+            try:
+                print(
+                    f"HIVE_CONTROL2_GATEWAY_REFUSAL {stage}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            except OSError:
+                pass
 
 
 def _serve_regular_listener(
-    listener: socket.socket, bus: dbus.bus.BusConnection,
+    listener: socket.socket,
+    bus: dbus.bus.BusConnection,
 ) -> None:
     while select.select([listener], [], [])[0]:
         try:
             channel, _ = listener.accept()
             with channel:
                 _serve_regular_start(
-                    channel, bus, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS,
+                    channel,
+                    bus,
+                    deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS,
                 )
         except (NativeBindingError, ValueError, OSError):
             continue
