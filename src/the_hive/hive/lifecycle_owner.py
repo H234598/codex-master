@@ -1031,12 +1031,9 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                     pins = capture.enter_context(hold_retained_pin_bindings())
                     if pins is None:
                         raise HiveStateError("lifecycle_pin_source_unavailable")
-                    values = self._capture_native(pins, self.native_stack)
-                    (
-                        self.native_inputs, self.pin_directory, self.pin_stamp,
-                        native_head, self.native_certificate,
-                    ) = values
-                    self.pin_root = self.native_certificate["pin_root"]
+                    native_head = self._use_native_inputs(
+                        self._capture_native(pins, self.native_stack)
+                    )
                 # The read-only path uses the existing Host certificate. Writers
                 # serialize Native and Pin effects through the Host lock.
                 with self.host.locked(
@@ -1086,18 +1083,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                     row = previous or {**expected, "fence": 0, "committed": None, "pending": None}
                     certified = row.get("native_certificate")
                     if self.observation:
-                        if previous is None or certified is None:
-                            raise HiveStateError("lifecycle_native_source_unavailable")
-                        _validate_native_certificate(certified)
-                        self.native_certificate = certified
-                        self.pin_root = certified["pin_root"]
-                        values = self._capture_certified_native(
-                            certified, self.native_stack
-                        )
-                        (
-                            self.native_inputs, self.pin_directory, self.pin_stamp,
-                            native_head, self.native_certificate,
-                        ) = values
+                        native_head = self._observe_native_inputs(certified)
                     if certified is not None and certified != self.native_certificate:
                         raise HiveStateError("lifecycle_native_source_changed")
                     rows[self.key] = row
@@ -1297,6 +1283,24 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
     def _capture_native(self, pins, stack):
         return _capture_native_inputs(self.native_registry_path, pins, stack)
 
+    def _use_native_inputs(self, values):
+        (
+            self.native_inputs, self.pin_directory, self.pin_stamp,
+            native_head, self.native_certificate,
+        ) = values
+        self.pin_root = self.native_certificate["pin_root"]
+        return native_head
+
+    def _observe_native_inputs(self, certificate):
+        if certificate is None:
+            raise HiveStateError("lifecycle_native_source_unavailable")
+        _validate_native_certificate(certificate)
+        self.native_certificate = certificate
+        self.pin_root = certificate["pin_root"]
+        return self._use_native_inputs(
+            self._capture_certified_native(certificate, self.native_stack)
+        )
+
     def _capture_certified_native(self, certificate, stack):
         """Read exactly an authenticated owner manifest without taking Native locks.
 
@@ -1336,7 +1340,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
     def _install_native(self, values, stack):
         previous = self.native_stack
         self.native_stack = stack.pop_all()
-        self.native_inputs, self.pin_directory, self.pin_stamp, native_head, self.native_certificate = values
+        native_head = self._use_native_inputs(values)
         self.heads = tuple((kind, path, native_head if kind == "native" else head) for kind, path, head in self.heads)
         previous.close()
 
