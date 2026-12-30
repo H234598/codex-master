@@ -25860,6 +25860,14 @@ def _worktree_create_for_agent_owned(
     worktree_registered = False
     lifecycle_handoff_started = False
 
+    def require_checkout_headroom() -> None:
+        try:
+            _, remaining = STORAGE_POLICY.disk_headroom_bytes(os.fstatvfs(parent_fd))
+        except (OSError, ValueError) as exc:
+            raise AgentError("worktree_disk_evidence_unavailable") from exc
+        if remaining <= 0:
+            raise AgentError("worktree_disk_reserve_unavailable")
+
     def raise_rollback_incomplete(
         reason: str, cause: BaseException | None = None
     ) -> None:
@@ -25940,12 +25948,7 @@ def _worktree_create_for_agent_owned(
         raise_rollback_incomplete("rollback_target_still_exists")
 
     try:
-        try:
-            _, remaining = STORAGE_POLICY.disk_headroom_bytes(os.fstatvfs(parent_fd))
-        except (OSError, ValueError) as exc:
-            raise AgentError("worktree_disk_evidence_unavailable") from exc
-        if remaining <= 0:
-            raise AgentError("worktree_disk_reserve_unavailable")
+        require_checkout_headroom()
         try:
             os.mkdir(target.name, 0o755, dir_fd=parent_fd)
         except FileExistsError as exc:
@@ -26019,6 +26022,7 @@ def _worktree_create_for_agent_owned(
         resolved_target = target.resolve(strict=False)
         if resolved_target != target or resolved_target.parent != collection:
             raise AgentError("headless_attestation_invalid")
+        require_checkout_headroom()
         public_path = repo_relative_public_path(
             resolved_target, registered.project_container
         )
