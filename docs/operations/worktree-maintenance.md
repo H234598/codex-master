@@ -30,6 +30,16 @@ the-hive-mcp worktree-maintenance approve --preview-digest sha256:<digest-aus-de
 
 Die Freigabe speichert nur den Digest und den gebundenen Vertragsdigest im Hive-State. Sie verändert keine Projektquelle. Änderungen an Code, Protokoll, stabiler Projektkonfiguration, konfigurierten Projekt- oder Archivpfaden und Aufrufabdeckung machen die Freigabe ungültig. Eine neue Vorschau und erneute Freigabe sind dann erforderlich. Flüchtige Geräte-, Inode-, Mount- und Namespace-Identitäten gehören nicht zu dieser dauerhaften Freigabe. Der Owner prüft die aktuelle Quell- und Archividentität bei jedem Vorgang erneut und verweigert den Lauf vor einem Claim, wenn die physischen Prüfungen nicht übereinstimmen oder nicht zuverlässig möglich sind. Eine solche momentane Abweichung verbraucht die stabile Freigabe nicht.
 
+Die eigenständigen Befehle `plan` und `status` lesen die kanonische
+Lifecycle-Quelle über die bestehenden Sperren und den bestätigten Native- und
+Pin-Beleg des Host-Owners. Sie können damit vorhandene Schutzreferenzen und
+Claims anzeigen. Fehlt diese Bindung oder stimmt ein Beleg nicht mehr, melden
+die Befehle den weiterhin lesbaren Registrierungsstand und behandeln die
+betroffenen Quellen als geschützt. Die lesende Abfrage legt keine
+Lifecycle-Bindung und keinen Claim an. Die separat erforderliche Abdeckung
+der nativen Aufrufwege bleibt eine Voraussetzung für die automatische
+Freigabe.
+
 ## Schwellen und Schutzregeln
 
 Normale Worktrees werden erst nach fünf Tagen ohne Nutzung vorgeschlagen. Worktrees mit mindestens 10 GiB zugewiesenen Blöcken können nach drei Tagen vorgeschlagen werden. Verwaltete temporäre Verzeichnisse werden frühestens sieben Tage nach einem belegten Ende ihrer erzeugenden Runtime vorgeschlagen. Alter, Verzeichnisname, Prozessstatus oder fehlende Rückmeldung ersetzen keinen Ende-Nachweis.
