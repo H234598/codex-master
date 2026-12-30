@@ -2302,8 +2302,7 @@ def scan_candidates(
             if not stat.S_ISDIR(info.st_mode):
                 reasons.append("source_not_directory")
             allowed = any(
-                canonical == root.resolve(strict=True)
-                or root.resolve(strict=True) in canonical.parents
+                canonical.is_relative_to(root.resolve(strict=True))
                 for root in policy.allowed_source_roots
             )
             if not allowed:
@@ -2312,7 +2311,7 @@ def scan_candidates(
             canonical = source
             reasons.append("source_unavailable")
         archive_root = policy.archive_root.resolve(strict=False)
-        if canonical == archive_root or archive_root in canonical.parents:
+        if canonical.is_relative_to(archive_root):
             reasons.append("archive_path_excluded")
         try:
             if lifecycle is None:

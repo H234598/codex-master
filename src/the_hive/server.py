@@ -17454,6 +17454,9 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                     children = []
                 except OSError as exc:
                     raise AgentError("maintenance_project_scan_unavailable") from exc
+                foreign_project_containers = _maintenance_foreign_containers(
+                    binding.repo_id, declarations
+                )
                 for source in children:
                     if source.name.startswith("."):
                         continue
@@ -17485,9 +17488,7 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                         archive_root=archive_root,
                         repository_id=f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}",
                         git_common_directory=git_common_directory,
-                        foreign_project_containers=_maintenance_foreign_containers(
-                            binding.repo_id, declarations
-                        ),
+                        foreign_project_containers=foreign_project_containers,
                     )
                     for candidate in scan_candidates(
                         (policy,),
