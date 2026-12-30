@@ -247,7 +247,9 @@ class _PrivateStartManager(PrivateManager):
                     _PID if started else 0, variant_level=1
                 ),
                 (_SERVICE_INTERFACE, "Result"): dbus.String(
-                    "exit-code" if self.previous_invocation and not started else "success",
+                    "exit-code"
+                    if self.previous_invocation and not started
+                    else "success",
                     variant_level=1,
                 ),
                 (_SERVICE_INTERFACE, "ControlGroup"): dbus.String(
@@ -646,54 +648,107 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
 def test_install_owner_prepares_regular_scope_without_a_queen_session(monkeypatch):
     owner = activation_journal._InstallJournalOwner(0, (1, 2), (1, 3))
     binding = activation_journal._V1ActivationBinding(
-        "b" * 32, "01234567-89ab-cdef-0123-456789abcdef", SPEC,
-        1, 7, "c" * 64, "tl-" + "a" * 32,
+        "b" * 32,
+        "01234567-89ab-cdef-0123-456789abcdef",
+        SPEC,
+        1,
+        7,
+        "c" * 64,
+        "tl-" + "a" * 32,
     )
     inputs = {field: None for field in system_bus._V1_REGULAR_FIELDS}
-    inputs.update(schema_version=1, participants={participant.value: 7 for participant in RootHostParticipant})
+    inputs.update(
+        schema_version=1,
+        participants={participant.value: 7 for participant in RootHostParticipant},
+    )
 
     def qualify(**options):
         assert options["queen_mcp_peer"] is None
-        assert options["owner"] is owner and options["activation_id"] == binding.activation_id
+        assert (
+            options["owner"] is owner
+            and options["activation_id"] == binding.activation_id
+        )
         return binding, inputs, ()
 
     monkeypatch.setattr(boot_owner, "_qualify_installed_v1", qualify)
     approved = boot_owner.prepare_installed_v1_regular(
-        host=reconciled_host(), owner=owner, expected_manifest_sha256="a" * 64,
-        preparation_id=binding.activation_id, pending=object(), home_parent=object(),
-        profile=profile_binding(profile_id="GPT1"), staged_auth=object(),
-        broker_group=17, vendor_drop_in=None, deadline_ns=monotonic_ns() + 10**9,
+        host=reconciled_host(),
+        owner=owner,
+        expected_manifest_sha256="a" * 64,
+        preparation_id=binding.activation_id,
+        pending=object(),
+        home_parent=object(),
+        profile=profile_binding(profile_id="GPT1"),
+        staged_auth=object(),
+        broker_group=17,
+        vendor_drop_in=None,
+        deadline_ns=monotonic_ns() + 10**9,
     )
     scope = boot_preparation.RegularV1Preparation.decode(approved)
-    assert scope.boot_id == binding.boot_id and scope.registry_sha256 == binding.registry_sha256
-    assert scope.inputs == inputs and set(scope.inputs).isdisjoint({"mcp_peer", "deadline_ns"})
+    assert (
+        scope.boot_id == binding.boot_id
+        and scope.registry_sha256 == binding.registry_sha256
+    )
+    assert scope.inputs == inputs and set(scope.inputs).isdisjoint(
+        {"mcp_peer", "deadline_ns"}
+    )
 
 
-@pytest.mark.parametrize("drift", [None, "approval", "boot", "registry", "admission", "previous", "replace", "replay"])
+@pytest.mark.parametrize(
+    "drift",
+    [
+        None,
+        "approval",
+        "boot",
+        "registry",
+        "admission",
+        "previous",
+        "replace",
+        "replay",
+    ],
+)
 @pytest.mark.parametrize("model_id", ("gpt-6.2-sol", "gpt-6.12-sol"))
-def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypatch, drift, model_id):
+def test_install_owner_publishes_regular_scope_only_with_live_selection(
+    monkeypatch, drift, model_id
+):
     owner = activation_journal._InstallJournalOwner(0, (1, 2), (1, 3))
     boot = "01234567-89ab-cdef-0123-456789abcdef"
     snapshot = registry_snapshot()
     selected_principal = replace(
-        snapshot.runtime_principals[0], profile_id="GPT1", model=model_id, reasoning="low",
+        snapshot.runtime_principals[0],
+        profile_id="GPT1",
+        model=model_id,
+        reasoning="low",
     )
-    raw_registry = _fleet_bytes(replace(snapshot, runtime_principals=(selected_principal,)))
+    raw_registry = _fleet_bytes(
+        replace(snapshot, runtime_principals=(selected_principal,))
+    )
     principal = selected_principal.principal_id
     identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
     runtime = DirectoryIdentity(12, 14, 0o40750)
     admission = (1, 23, 1000, 1000)
     inputs = {field: None for field in system_bus._V1_REGULAR_FIELDS}
     inputs.update(
-        schema_version=1, participants={item.value: 7 for item in RootHostParticipant},
-        state_root_identity=list(owner.root_identity), state_lock_identity=list(owner.lock_identity),
-        identity=asdict(identity), credential_binding_id=selected_principal.credential_binding_id,
-        home=asdict(DirectoryIdentity(12, 15, 0o40700)), staged_auth_sha256="d" * 64,
-        backend_account_sha256="e" * 64, broker_group=17, runtime_directory=asdict(runtime),
+        schema_version=1,
+        participants={item.value: 7 for item in RootHostParticipant},
+        state_root_identity=list(owner.root_identity),
+        state_lock_identity=list(owner.lock_identity),
+        identity=asdict(identity),
+        credential_binding_id=selected_principal.credential_binding_id,
+        home=asdict(DirectoryIdentity(12, 15, 0o40700)),
+        staged_auth_sha256="d" * 64,
+        backend_account_sha256="e" * 64,
+        broker_group=17,
+        runtime_directory=asdict(runtime),
         legacy_admission=list(admission),
     )
     scope = boot_preparation.RegularV1Preparation(
-        "b" * 32, boot, "a" * 64, principal, sha256(raw_registry).hexdigest(), inputs,
+        "b" * 32,
+        boot,
+        "a" * 64,
+        principal,
+        sha256(raw_registry).hexdigest(),
+        inputs,
     )
     raw = scope.encode()
     previous_scope = replace(scope, preparation_id="f" * 32)
@@ -701,11 +756,19 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
 
     @contextmanager
     def selected(root_fd, release, actual_boot, registry_sha, stage, *, publish):
-        assert (root_fd, release, actual_boot, registry_sha, publish) == (3, scope.release_sha256, boot, scope.registry_sha256, True)
+        assert (root_fd, release, actual_boot, registry_sha, publish) == (
+            3,
+            scope.release_sha256,
+            boot,
+            scope.registry_sha256,
+            True,
+        )
         assert stage["mcs_pair"] == identity.mcs_pair and stage["home"][1] == 15
         legacy = SimpleNamespace(
             admission_lock_identity=(1, 24) if drift == "admission" else admission[:2],
-            owner=admission[2:], selected_registry_generation=None, teamlead_slots=(),
+            owner=admission[2:],
+            selected_registry_generation=None,
+            teamlead_slots=(),
         )
         yield lambda: observed.append("legacy verified"), legacy, 5, registry_sha
 
@@ -723,7 +786,10 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
         assert root_fd == 3 and owner_ids == (0, 0)
         (asset,) = assets
         assert asset.member.data == raw and asset.member.mode == 0o400
-        assert asset.target == f"/run/{boot_preparation.regular_v1_preparation_name(scope.release_sha256)}"
+        assert (
+            asset.target
+            == f"/run/{boot_preparation.regular_v1_preparation_name(scope.release_sha256)}"
+        )
         if drift != "replay":
             before_publication(asset, 4, "staged", (1, 2))
         observed.append("published")
@@ -731,15 +797,30 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
 
     monkeypatch.setattr(boot_owner.os, "geteuid", lambda: 0)
     monkeypatch.setattr(boot_owner.os, "getegid", lambda: 0)
-    monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", lambda: SimpleNamespace(_lease=lambda *_: nullcontext(3)))
-    monkeypatch.setattr(system_bus, "_lease_installed_v1_runtime", lambda *_: nullcontext((4, runtime)))
-    monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: "wrong" if drift == "boot" else boot)
+    monkeypatch.setattr(
+        system_bus,
+        "_NativePid1ProcessOperations",
+        lambda: SimpleNamespace(_lease=lambda *_: nullcontext(3)),
+    )
+    monkeypatch.setattr(
+        system_bus, "_lease_installed_v1_runtime", lambda *_: nullcontext((4, runtime))
+    )
+    monkeypatch.setattr(
+        system_bus,
+        "_read_pid1_unit_boot_id",
+        lambda _: "wrong" if drift == "boot" else boot,
+    )
     monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", selected)
     monkeypatch.setattr(boot_owner, "_require_pid1_state_owner", require_state)
     monkeypatch.setattr(boot_owner, "_check_pool_start_directory", require_usage)
     monkeypatch.setattr(
-        boot_owner, "read_regular_v1_preparation",
-        lambda *_a, **_kw: scope if drift == "replay" else previous_scope if drift in {"previous", "replace"} else None,
+        boot_owner,
+        "read_regular_v1_preparation",
+        lambda *_a, **_kw: scope
+        if drift == "replay"
+        else previous_scope
+        if drift in {"previous", "replace"}
+        else None,
     )
     monkeypatch.setattr(boot_owner, "publish_admission_mount", mount)
     monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
@@ -748,14 +829,27 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
         existing_pinned_locked=lambda *_a, **_kw: nullcontext(),
         _verify_held_existing_locks=lambda: None,
     )
-    registry = SimpleNamespace(_state=state, _read_bytes=lambda: b"drift" if drift == "registry" else raw_registry)
-    monkeypatch.setattr(system_bus, "RootFleetV2RegistryStore", lambda *_a, **_kw: registry)
+    registry = SimpleNamespace(
+        _state=state,
+        _read_bytes=lambda: b"drift" if drift == "registry" else raw_registry,
+    )
     monkeypatch.setattr(
-        activation_journal, "_V2InstallActivationJournal",
+        system_bus, "RootFleetV2RegistryStore", lambda *_a, **_kw: registry
+    )
+    monkeypatch.setattr(
+        activation_journal,
+        "_V2InstallActivationJournal",
         lambda *_a, **_kw: pytest.fail("regular publication used the Boot journal"),
     )
-    def publish_replacement(root_fd, mcs_pair, asset, previous, next_digest, verify_publication):
-        assert drift == "replace" and (root_fd, mcs_pair, previous) == (3, MCS, previous_scope.encode())
+
+    def publish_replacement(
+        root_fd, mcs_pair, asset, previous, next_digest, verify_publication
+    ):
+        assert drift == "replace" and (root_fd, mcs_pair, previous) == (
+            3,
+            MCS,
+            previous_scope.encode(),
+        )
         assert next_digest == sha256(raw).hexdigest() and asset.member.data == raw
         verify_publication()
         observed.append("published")
@@ -764,10 +858,16 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
     monkeypatch.setattr(boot_owner, "_replace_regular_preparation", publish_replacement)
     digest = "f" * 64 if drift == "approval" else sha256(raw).hexdigest()
     denied = drift not in {None, "replace", "replay"}
-    expected_previous = sha256(previous_scope.encode()).hexdigest() if drift in {"replace", "replay"} else None
+    expected_previous = (
+        sha256(previous_scope.encode()).hexdigest()
+        if drift in {"replace", "replay"}
+        else None
+    )
     with pytest.raises(system_bus.RootSystemBusError) if denied else nullcontext():
         boot_owner.publish_installed_v1_regular(
-            owner=owner, preparation=raw, expected_preparation_sha256=digest,
+            owner=owner,
+            preparation=raw,
+            expected_preparation_sha256=digest,
             expected_previous_sha256=expected_previous,
         )
     expected = ["legacy verified", "mounted", "published"]
@@ -777,11 +877,14 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
 
 
 @pytest.mark.parametrize("drift", [None, "unmasked", "previous-changed"])
-def test_regular_preparation_replacement_is_atomic_and_requires_closed_units(tmp_path, monkeypatch, drift):
+def test_regular_preparation_replacement_is_atomic_and_requires_closed_units(
+    tmp_path, monkeypatch, drift
+):
     final = tmp_path / "scope.json"
     final.write_bytes(b"old")
     asset = boot_owner._ControlReleaseHostAsset(
-        "/run/scope.json", boot_owner.ReleasePayloadSourceV2(final.name, 0o400, b"new"),
+        "/run/scope.json",
+        boot_owner.ReleasePayloadSourceV2(final.name, 0o400, b"new"),
         boot_preparation._SELINUX_CONTEXT,
     )
     held = False
@@ -806,7 +909,10 @@ def test_regular_preparation_replacement_is_atomic_and_requires_closed_units(tmp
             raise boot_owner._InstallStageError("release_host_assets_unverified")
         stat = path.stat()
         return boot_owner._ControlReleaseHostAssetPin(
-            projected.target, (stat.st_dev, stat.st_ino), projected.member.mode, sha256(data).hexdigest(),
+            projected.target,
+            (stat.st_dev, stat.st_ino),
+            projected.member.mode,
+            sha256(data).hexdigest(),
         )
 
     def install(_fd, all_assets, _owner):
@@ -827,17 +933,25 @@ def test_regular_preparation_replacement_is_atomic_and_requires_closed_units(tmp
     monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
     fd = os.open(tmp_path, os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((fd, final.name)))
+        monkeypatch.setattr(
+            boot_owner, "_lease_parent", lambda *_: nullcontext((fd, final.name))
+        )
         with pytest.raises(boot_owner._InstallStageError) if drift else nullcontext():
-            boot_owner._replace_regular_preparation(fd, MCS, asset, b"old", sha256(b"new").hexdigest(), verify_publication)
+            boot_owner._replace_regular_preparation(
+                fd, MCS, asset, b"old", sha256(b"new").hexdigest(), verify_publication
+            )
     finally:
         os.close(fd)
     expected = {None: b"new", "unmasked": b"old", "previous-changed": b"different"}
     assert final.read_bytes() == expected[drift]
-    assert checks == ([] if drift == "unmasked" else ["registry verified", "units masked"])
+    assert checks == (
+        [] if drift == "unmasked" else ["registry verified", "units masked"]
+    )
 
 
-@pytest.mark.parametrize("legacy_drift", [None, "occupied-admission", "changed-registry"])
+@pytest.mark.parametrize(
+    "legacy_drift", [None, "occupied-admission", "changed-registry"]
+)
 def test_install_owner_holds_the_real_package_and_legacy_locks(
     tmp_path, monkeypatch, legacy_drift
 ):
@@ -851,8 +965,14 @@ def test_install_owner_holds_the_real_package_and_legacy_locks(
     install = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     competing = os.open(journal_path, os.O_RDONLY | os.O_DIRECTORY)
     admission = tmp_path / "locks" / "spawn-admission.lock"
-    monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((install, journal_path.name)))
-    monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", lambda *_: (pin, "registry"))
+    monkeypatch.setattr(
+        boot_owner,
+        "_lease_parent",
+        lambda *_: nullcontext((install, journal_path.name)),
+    )
+    monkeypatch.setattr(
+        boot_owner, "_require_selected_v1_stage", lambda *_: (pin, "registry")
+    )
     monkeypatch.setattr(boot_owner, "_require_protected_v1_stage", lambda *_: None)
     if legacy_drift == "changed-registry":
         (legacy / "registry.json").write_bytes(raw + b" ")
@@ -862,11 +982,14 @@ def test_install_owner_holds_the_real_package_and_legacy_locks(
             with admission.open("rb") as contender:
                 if legacy_drift == "occupied-admission":
                     fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                with pytest.raises(
-                    system_bus.RootSystemBusError,
-                    match="control2_boot_activation_selection_mismatch",
-                ), boot_owner._require_installed_v1_selection(
-                    install, "release", "boot", "registry", {}
+                with (
+                    pytest.raises(
+                        system_bus.RootSystemBusError,
+                        match="control2_boot_activation_selection_mismatch",
+                    ),
+                    boot_owner._require_installed_v1_selection(
+                        install, "release", "boot", "registry", {}
+                    ),
                 ):
                     pytest.fail("the install owner accepted a stale Legacy observation")
         else:
@@ -875,11 +998,22 @@ def test_install_owner_holds_the_real_package_and_legacy_locks(
             ):
                 with pytest.raises(BlockingIOError):
                     fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                for lock_path in (admission, legacy / "mutation.lock", legacy / "registry.lock"):
-                    with lock_path.open("rb") as contender, pytest.raises(BlockingIOError):
+                for lock_path in (
+                    admission,
+                    legacy / "mutation.lock",
+                    legacy / "registry.lock",
+                ):
+                    with (
+                        lock_path.open("rb") as contender,
+                        pytest.raises(BlockingIOError),
+                    ):
                         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        for lock_path in (admission, legacy / "mutation.lock", legacy / "registry.lock"):
+        for lock_path in (
+            admission,
+            legacy / "mutation.lock",
+            legacy / "registry.lock",
+        ):
             with lock_path.open("rb") as contender:
                 fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
@@ -984,7 +1118,11 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             return registry_bytes
 
         def publish_initial_approval(
-            self, actual, *, expected_approved_sha256, _lock_held=False,
+            self,
+            actual,
+            *,
+            expected_approved_sha256,
+            _lock_held=False,
             _before_publication=None,
         ):
             if state != "registry-changed-after-preview":
@@ -1020,7 +1158,10 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         (asset,) = assets
         assert asset.member.data == preparation and asset.member.mode == 0o400
         assert asset.target == "/etc/the-hive/home-broker/v1-boot.json"
-        assert asset.selinux_context == b"system_u:object_r:the_hive_home_broker_config_t:s0"
+        assert (
+            asset.selinux_context
+            == b"system_u:object_r:the_hive_home_broker_config_t:s0"
+        )
         before_publication(asset, runtime_fd, "staged", (1, 2))
         calls.append("publish-config")
         return (asset_pin,)
@@ -1042,20 +1183,28 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
     else:
         present = None
     monkeypatch.setattr(boot_owner, "read_v1_boot_preparation", lambda _: present)
+
     @contextmanager
     def verify_selection(*_args, publish=False):
         assert publish
         if state == "wrong-selected-stage":
-            raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
+            raise system_bus.RootSystemBusError(
+                "control2_boot_activation_selection_mismatch"
+            )
 
         def verify_legacy_source():
             if state == "legacy-drift-before-approval" or (
                 state == "legacy-drift-before-config" and "read-approved" in calls
             ):
-                raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
+                raise system_bus.RootSystemBusError(
+                    "control2_boot_activation_selection_mismatch"
+                )
 
         legacy = SimpleNamespace(
-            admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
+            admission_lock_identity=(
+                1,
+                24 if state == "wrong-legacy-admission" else 23,
+            ),
             owner=(1000, 1000),
             selected_registry_generation=None,
             teamlead_slots=(),
@@ -1067,15 +1216,22 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         assert identity == (1, 23, 1000, 1000)
 
     def obsolete_alias(*_args):
-        pytest.fail("the install owner followed the legacy path instead of using its lease")
+        pytest.fail(
+            "the install owner followed the legacy path instead of using its lease"
+        )
 
-    monkeypatch.setattr(boot_owner, "publish_admission_mount", publish_mount, raising=False)
-    monkeypatch.setattr(boot_owner, "_publish_legacy_admission_alias", obsolete_alias, raising=False)
+    monkeypatch.setattr(
+        boot_owner, "publish_admission_mount", publish_mount, raising=False
+    )
+    monkeypatch.setattr(
+        boot_owner, "_publish_legacy_admission_alias", obsolete_alias, raising=False
+    )
     monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", verify_selection)
     if state == "spent-in-this-boot":
         (tmp_path / system_bus._V1_BOOT_WITNESS).touch()
     runtime_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
+
         def lease(operation, *args):
             if operation is os.open:
                 assert args[0] == "/proc/1/root"
@@ -1140,14 +1296,20 @@ def test_installed_broker_recognizes_only_the_bound_spent_witness(
     def root_owned_fstat(fd):
         observed = os.fstat(fd)
         return SimpleNamespace(
-            st_dev=observed.st_dev, st_ino=observed.st_ino,
-            st_mode=observed.st_mode, st_nlink=observed.st_nlink,
-            st_uid=0, st_gid=0, st_size=observed.st_size,
+            st_dev=observed.st_dev,
+            st_ino=observed.st_ino,
+            st_mode=observed.st_mode,
+            st_nlink=observed.st_nlink,
+            st_uid=0,
+            st_gid=0,
+            st_size=observed.st_size,
             st_ctime_ns=observed.st_ctime_ns,
         )
 
     monkeypatch.setattr(
-        system_bus, "os", SimpleNamespace(
+        system_bus,
+        "os",
+        SimpleNamespace(
             **{
                 **vars(os),
                 "fstat": root_owned_fstat,
@@ -1160,14 +1322,17 @@ def test_installed_broker_recognizes_only_the_bound_spent_witness(
     descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         monkeypatch.setattr(
-            system_bus, "_lease_installed_v1_runtime",
+            system_bus,
+            "_lease_installed_v1_runtime",
             lambda *_: nullcontext((descriptor, runtime)),
         )
         monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: boot)
         inputs = {
             "broker_group": 1000,
             "runtime_directory": {
-                "dev": info.st_dev, "ino": info.st_ino, "mode": info.st_mode,
+                "dev": info.st_dev,
+                "ino": info.st_ino,
+                "mode": info.st_mode,
             },
         }
         check = system_bus._installed_v1_preparation_is_spent
@@ -1182,13 +1347,18 @@ def test_installed_broker_recognizes_only_the_bound_spent_witness(
         os.close(descriptor)
 
 
-@pytest.mark.parametrize("case", ["activate", "disconnect", "spent", "regular", "direct", "direct-no-publisher"])
+@pytest.mark.parametrize(
+    "case",
+    ["activate", "disconnect", "spent", "regular", "direct", "direct-no-publisher"],
+)
 def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
     inputs.update(
         schema_version=1,
         participants={participant.value: 7 for participant in RootHostParticipant},
-        deadline_ns=0 if case in {"spent", "regular"} else monotonic_ns() + 2_000_000_000,
+        deadline_ns=0
+        if case in {"spent", "regular"}
+        else monotonic_ns() + 2_000_000_000,
         legacy_admission=[1, 23, 1000, 1000],
     )
     marker = object()
@@ -1202,7 +1372,11 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     manifest = system_bus.encode_control_release_v2(SPEC)
     boot = "01234567-89ab-cdef-0123-456789abcdef"
     scope = boot_preparation.RegularV1Preparation(
-        "b" * 32, boot, sha256(manifest).hexdigest(), "tl-" + "a" * 32, "c" * 64,
+        "b" * 32,
+        boot,
+        sha256(manifest).hexdigest(),
+        "tl-" + "a" * 32,
+        "c" * 64,
         {name: inputs[name] for name in system_bus._V1_REGULAR_FIELDS},
     )
 
@@ -1294,7 +1468,8 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     monkeypatch.setattr(system_bus, "_publish_v1_native_completion", publish)
     if direct or case in {"spent", "regular"}:
         monkeypatch.setattr(
-            GLib, "unix_signal_source_new",
+            GLib,
+            "unix_signal_source_new",
             lambda _: SimpleNamespace(
                 set_callback=signal_callbacks.append,
                 attach=lambda: None,
@@ -1311,12 +1486,19 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     monkeypatch.setattr(system_bus, "_run_installed_regular_v1", run_regular)
     monkeypatch.setattr(system_bus, "_serve_installed_regular_v1", run_direct)
     monkeypatch.setattr(
-        system_bus, "_installed_v1_preparation_is_spent",
+        system_bus,
+        "_installed_v1_preparation_is_spent",
         lambda *_: case in {"spent", "regular"},
     )
-    monkeypatch.setattr(system_bus, "_installed_pool_usage_available", lambda _: case in {"regular", "direct"})
+    monkeypatch.setattr(
+        system_bus,
+        "_installed_pool_usage_available",
+        lambda _: case in {"regular", "direct"},
+    )
     if case == "direct-no-publisher":
-        with pytest.raises(system_bus.RootSystemBusError, match="control2_pool_usage_unavailable"):
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="control2_pool_usage_unavailable"
+        ):
             system_bus.run_installed_control2(manifest, SPEC.payload_version)
         assert not published and not regular_started and not listener_closed.is_set()
     elif direct or case in {"spent", "regular"}:
@@ -1428,7 +1610,9 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
 
     manager = system_bus._Pid1BootManager(
         SimpleNamespace(_owner=":1.1", _read=submit),
-        lambda: system_bus._installed_v1_start_effect(service, cancelled, live_mcp_pidfd),
+        lambda: system_bus._installed_v1_start_effect(
+            service, cancelled, live_mcp_pidfd
+        ),
     )
     monkeypatch.setattr(
         manager,
@@ -1509,7 +1693,9 @@ def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(
     )
     manager = system_bus._Pid1BootManager(
         observer,
-        lambda: system_bus._installed_v1_start_effect(service, cancelled, live_mcp_pidfd),
+        lambda: system_bus._installed_v1_start_effect(
+            service, cancelled, live_mcp_pidfd
+        ),
     )
     monkeypatch.setattr(system_bus, "MethodCallMessage", request_factory)
     monkeypatch.setattr(
@@ -1528,41 +1714,79 @@ def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(
     assert calls == ["queued", "reply"]
 
 
-@pytest.mark.parametrize("case", ["current", "wrong-boot", "wrong-release", "foreign-label"])
-def test_regular_preparation_reader_binds_the_exact_boot_and_release(tmp_path, monkeypatch, case):
+@pytest.mark.parametrize(
+    "case", ["current", "wrong-boot", "wrong-release", "foreign-label"]
+)
+def test_regular_preparation_reader_binds_the_exact_boot_and_release(
+    tmp_path, monkeypatch, case
+):
     boot = "01234567-89ab-cdef-0123-456789abcdef"
     prepared = boot_preparation.RegularV1Preparation(
-        "b" * 32, boot, "a" * 64, "tl-" + "a" * 32, "c" * 64, {},
+        "b" * 32,
+        boot,
+        "a" * 64,
+        "tl-" + "a" * 32,
+        "c" * 64,
+        {},
     )
     runtime = tmp_path / "run"
     runtime.mkdir()
-    member = runtime / boot_preparation.regular_v1_preparation_name(prepared.release_sha256)
+    member = runtime / boot_preparation.regular_v1_preparation_name(
+        prepared.release_sha256
+    )
     if case == "wrong-release":
         member = runtime / boot_preparation.regular_v1_preparation_name("d" * 64)
     member.write_bytes(prepared.encode())
     member.chmod(0o400)
-    def as_root(info):
-        return SimpleNamespace(st_uid=0, st_gid=0, **{
-            name: getattr(info, name) for name in (
-                "st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns",
-            )
-        })
 
-    monkeypatch.setattr(boot_preparation, "os", SimpleNamespace(
-        getxattr=lambda *_: b"foreign" if case == "foreign-label" else boot_preparation._SELINUX_CONTEXT,
-        fstat=lambda fd: as_root(os.fstat(fd)),
-        stat=lambda *a, **k: as_root(os.stat(*a, **k)),
-        pread=os.pread,
-    ))
+    def as_root(info):
+        return SimpleNamespace(
+            st_uid=0,
+            st_gid=0,
+            **{
+                name: getattr(info, name)
+                for name in (
+                    "st_dev",
+                    "st_ino",
+                    "st_mode",
+                    "st_nlink",
+                    "st_size",
+                    "st_mtime_ns",
+                    "st_ctime_ns",
+                )
+            },
+        )
+
+    monkeypatch.setattr(
+        boot_preparation,
+        "os",
+        SimpleNamespace(
+            getxattr=lambda *_: b"foreign"
+            if case == "foreign-label"
+            else boot_preparation._SELINUX_CONTEXT,
+            fstat=lambda fd: as_root(os.fstat(fd)),
+            stat=lambda *a, **k: as_root(os.stat(*a, **k)),
+            pread=os.pread,
+        ),
+    )
     fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        read_boot = "11234567-89ab-cdef-0123-456789abcdef" if case == "wrong-boot" else boot
+        read_boot = (
+            "11234567-89ab-cdef-0123-456789abcdef" if case == "wrong-boot" else boot
+        )
         release = "d" * 64 if case == "wrong-release" else prepared.release_sha256
         if case == "current":
-            assert boot_preparation.read_regular_v1_preparation(fd, boot_id=read_boot, release_sha256=release) == prepared
+            assert (
+                boot_preparation.read_regular_v1_preparation(
+                    fd, boot_id=read_boot, release_sha256=release
+                )
+                == prepared
+            )
         else:
             with pytest.raises(boot_preparation.V1BootPreparationError):
-                boot_preparation.read_regular_v1_preparation(fd, boot_id=read_boot, release_sha256=release)
+                boot_preparation.read_regular_v1_preparation(
+                    fd, boot_id=read_boot, release_sha256=release
+                )
     finally:
         os.close(fd)
 
@@ -1721,32 +1945,65 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
 
 
 @pytest.mark.parametrize(
-    "drift", [None, "boot", "request", "profile", "boot_approval",
-              "worker", "worker_profile_drift", "worker_receipt_drift",
-              "worker_without_view", "worker_without_relay", "teamlead_with_worker_view",
-              "worker_shorter_start", "worker_wrong_relay_deadline",
-              "worker_shorter_relay_deadline", "teamlead_with_worker_deadline",
-              "worker_gemini", "worker_gemini_openai_relay", "worker_gemini_staged_auth",
-              "worker_gemini_wrong_mcs", "worker_gemini_wrong_credential"],
+    "drift",
+    [
+        None,
+        "boot",
+        "request",
+        "profile",
+        "boot_approval",
+        "worker",
+        "worker_profile_drift",
+        "worker_receipt_drift",
+        "worker_without_view",
+        "worker_without_relay",
+        "teamlead_with_worker_view",
+        "worker_shorter_start",
+        "worker_wrong_relay_deadline",
+        "worker_shorter_relay_deadline",
+        "teamlead_with_worker_deadline",
+        "worker_gemini",
+        "worker_gemini_openai_relay",
+        "worker_gemini_staged_auth",
+        "worker_gemini_wrong_mcs",
+        "worker_gemini_wrong_credential",
+    ],
 )
-def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drift, tmp_path, request):
+def test_managed_stdio_requires_the_profile_bound_to_the_start(
+    monkeypatch, drift, tmp_path, request
+):
     deadline = monotonic_ns() + 10_000_000_000
     separate_deadlines = drift in {
-        "worker_shorter_start", "worker_wrong_relay_deadline",
-        "worker_shorter_relay_deadline", "teamlead_with_worker_deadline",
+        "worker_shorter_start",
+        "worker_wrong_relay_deadline",
+        "worker_shorter_relay_deadline",
+        "teamlead_with_worker_deadline",
     }
     start_deadline = deadline - 1_000_000_000 if separate_deadlines else deadline
-    relay_deadline = start_deadline if drift == "worker_wrong_relay_deadline" else deadline
-    expected_relay_deadline = start_deadline - 1 if drift == "worker_shorter_relay_deadline" else deadline
+    relay_deadline = (
+        start_deadline if drift == "worker_wrong_relay_deadline" else deadline
+    )
+    expected_relay_deadline = (
+        start_deadline - 1 if drift == "worker_shorter_relay_deadline" else deadline
+    )
     boot = "00000000-0000-0000-0000-000000000001"
     worker = drift is not None and drift.startswith("worker")
     gemini = drift is not None and drift.startswith("worker_gemini")
     principal = ("dw-" if worker else "tl-") + "1" * 32
-    gemini_selection = AgentStartGeminiSelection(
-        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
-    ) if gemini else None
+    gemini_selection = (
+        AgentStartGeminiSelection(
+            "gemini-project",
+            "hmac-sha256:" + "a" * 64,
+            "gemini-3.1-flash-lite",
+            "low",
+        )
+        if gemini
+        else None
+    )
     worker_project = None
-    if (worker and drift != "worker_without_view") or drift == "teamlead_with_worker_view":
+    if (
+        worker and drift != "worker_without_view"
+    ) or drift == "teamlead_with_worker_view":
         descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
         request.addfinalizer(lambda: os.close(descriptor))
         observed = os.fstat(descriptor)
@@ -1754,20 +2011,36 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
             DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode),
             system_bus.NativeWorkerWorkspace(
                 system_bus.WORKER_WORKSPACE_PATH,
-                ((f"{system_bus.WORKER_WORKSPACE_PATH}/src", observed.st_dev, 4, "directory"),),
-                tmp_path, (observed.st_dev, observed.st_ino), source_fd=descriptor,
+                (
+                    (
+                        f"{system_bus.WORKER_WORKSPACE_PATH}/src",
+                        observed.st_dev,
+                        4,
+                        "directory",
+                    ),
+                ),
+                tmp_path,
+                (observed.st_dev, observed.st_ino),
+                source_fd=descriptor,
             ),
         )
     release_sha = sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest()
     relay = system_bus.OpenAICanaryRelayBinding(
-        "a" * 32, boot, release_sha, 17, relay_deadline, managed=True,
+        "a" * 32,
+        boot,
+        release_sha,
+        17,
+        relay_deadline,
+        managed=True,
     )
     if gemini:
         relay = replace(
-            relay, worker_principal_id=principal,
+            relay,
+            worker_principal_id=principal,
             worker_mcs_pair="c1,c9" if drift == "worker_gemini_wrong_mcs" else MCS,
             upstream=(
-                system_bus.RelayUpstream.OPENAI if drift == "worker_gemini_openai_relay"
+                system_bus.RelayUpstream.OPENAI
+                if drift == "worker_gemini_openai_relay"
                 else system_bus.RelayUpstream.GEMINI
             ),
         )
@@ -1777,11 +2050,23 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
     checked = []
     attempt._managed_check = lambda: checked.append(True)
     attempt._source = object.__new__(system_bus._RootRegistryAgentStartSource)
-    attempt._source._profile = None if gemini else profile_binding(
-        profile_id="GPT1_API" if drift == "profile" else "GPT2" if worker else "GPT1",
+    attempt._source._profile = (
+        None
+        if gemini
+        else profile_binding(
+            profile_id="GPT1_API"
+            if drift == "profile"
+            else "GPT2"
+            if worker
+            else "GPT1",
+        )
     )
     attempt._source._teamlead_slot = None
-    permissions = system_bus.WorkerPermissionReceipt("a" * 64, 413) if worker_project is not None else None
+    permissions = (
+        system_bus.WorkerPermissionReceipt("a" * 64, 413)
+        if worker_project is not None
+        else None
+    )
     if worker and permissions is not None:
         from test_dynamic_worker_coordinator import _build_harness
 
@@ -1789,9 +2074,14 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
         harness.port.coordinate(harness.ticket, harness.carrier)
         (row,) = harness.registry.snapshot.runtime_principals
         attempt._source._selection = system_bus._PreparedRootWorkerSelection(
-            row, GENERATION,
-            system_bus.WorkerPermissionReceipt("b" * 64, 413) if drift == "worker_receipt_drift" else permissions,
-            profile_binding(profile_id="GPT3") if drift == "worker_profile_drift" else attempt._source._profile,
+            row,
+            GENERATION,
+            system_bus.WorkerPermissionReceipt("b" * 64, 413)
+            if drift == "worker_receipt_drift"
+            else permissions,
+            profile_binding(profile_id="GPT3")
+            if drift == "worker_profile_drift"
+            else attempt._source._profile,
             row.lease_binding_reference,
             gemini_selection,
         )
@@ -1800,29 +2090,42 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
     attempt._enforcement = object()
     attempt._stdio_cancelled = Event()
     attempt._stdio = system_bus._RootV1StdioHandoff(
-        DirectoryIdentity(1, 2, 0o40750), 17, principal,
-        None if drift == "worker_without_relay" else relay, 0o755,
+        DirectoryIdentity(1, 2, 0o40750),
+        17,
+        principal,
+        None if drift == "worker_without_relay" else relay,
+        0o755,
         None if gemini and drift != "worker_gemini_staged_auth" else "e" * 64,
         worker_project=worker_project,
         worker_permissions=permissions,
-        worker_relay_deadline_ns=expected_relay_deadline if separate_deadlines else None,
+        worker_relay_deadline_ns=expected_relay_deadline
+        if separate_deadlines
+        else None,
     )
     if drift == "worker_gemini_wrong_credential":
-        gemini_selection = replace(gemini_selection, credential_binding_id="hmac-sha256:" + "b" * 64)
+        gemini_selection = replace(
+            gemini_selection, credential_binding_id="hmac-sha256:" + "b" * 64
+        )
     pending = SimpleNamespace(
-        logical_principal_id=principal, release=SPEC,
-        identity=SimpleNamespace(mcs_pair=MCS), gemini_selection=gemini_selection,
+        logical_principal_id=principal,
+        release=SPEC,
+        identity=SimpleNamespace(mcs_pair=MCS),
+        gemini_selection=gemini_selection,
         codex_selection=None,
     )
     sentinel = object()
-    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: "" if drift == "boot" else boot)
+    monkeypatch.setattr(
+        system_bus, "_control2_boot_id", lambda: "" if drift == "boot" else boot
+    )
+
     def open_stdio(*_args, deadline_ns, **_kwargs):
         assert deadline_ns == start_deadline
         return sentinel
 
     monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", open_stdio)
     monkeypatch.setattr(
-        system_bus._RootAgentStartAttempt, "_lease_launcher_stdio",
+        system_bus._RootAgentStartAttempt,
+        "_lease_launcher_stdio",
         lambda _self, _binding, _stdio, _relay, listener: listener,
     )
     if drift in {None, "worker", "worker_shorter_start", "worker_gemini"}:
@@ -1831,32 +2134,63 @@ def test_managed_stdio_requires_the_profile_bound_to_the_start(monkeypatch, drif
     else:
         expected = (
             "root_agent_stdio_binding_invalid"
-            if drift in {"worker_without_view", "worker_without_relay", "teamlead_with_worker_view"}
-            else "root_agent_gemini_scope_invalid" if gemini else "root_agent_openai_scope_invalid"
+            if drift
+            in {
+                "worker_without_view",
+                "worker_without_relay",
+                "teamlead_with_worker_view",
+            }
+            else "root_agent_gemini_scope_invalid"
+            if gemini
+            else "root_agent_openai_scope_invalid"
         )
         with pytest.raises(system_bus.RootSystemBusError, match=expected):
             attempt._lease_stdio(pending)
         assert not checked
 
 
-def test_gemini_collector_receives_cancellation_and_retains_result(monkeypatch, tmp_path):
+def test_gemini_collector_receives_cancellation_and_retains_result(
+    monkeypatch, tmp_path
+):
     from functools import partial
     from the_hive import fleet_gemini_worker_evidence, fleet_gemini_worker_stream
-    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+    from the_hive.worktree_lifecycle import (
+        UseLease,
+        WorktreeBinding,
+        _current_process_identity,
+    )
 
     principal_id = "dw-" + "7" * 32
     worker = SimpleNamespace(principal_id=principal_id, ticket_id="ticket-gemini")
     selection = system_bus.AgentStartGeminiSelection(
-        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+        "gemini-project",
+        "hmac-sha256:" + "a" * 64,
+        "gemini-3.1-flash-lite",
+        "low",
     )
     use = UseLease(
-        "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 9, 10, 1),
-        principal_id, "worker-request", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+        "worker-use",
+        WorktreeBinding("repo:1:2", tmp_path, tmp_path, 9, 10, 1),
+        principal_id,
+        "worker-request",
+        "workpackage-one",
+        1,
+        2,
+        _current_process_identity(),
+        None,
+        None,
+        1,
     )
     session = SimpleNamespace(
-        thread=system_bus._RootManagedGeminiWorker(selection), worker_use=use, stream=object(), pidfd=9,
+        thread=system_bus._RootManagedGeminiWorker(selection),
+        worker_use=use,
+        stream=object(),
+        pidfd=9,
         process=SimpleNamespace(
-            main_process=SimpleNamespace(pid=17), agent_uid=1000, agent_gid=1000, invocation_id="a" * 32,
+            main_process=SimpleNamespace(pid=17),
+            agent_uid=1000,
+            agent_gid=1000,
+            invocation_id="a" * 32,
         ),
     )
     order = object()
@@ -1864,7 +2198,11 @@ def test_gemini_collector_receives_cancellation_and_retains_result(monkeypatch, 
     retained = []
 
     def client(channel, credentials, actual, **kwargs):
-        assert (channel, credentials, actual) == (session.stream, (17, 1000, 1000), selection)
+        assert (channel, credentials, actual) == (
+            session.stream,
+            (17, 1000, 1000),
+            selection,
+        )
         assert kwargs["cancelled"] is cancelled
         return SimpleNamespace(finish=lambda: retained.append("finished"))
 
@@ -1874,7 +2212,10 @@ def test_gemini_collector_receives_cancellation_and_retains_result(monkeypatch, 
         return "Title"
 
     def quota(_registry, actual, *, read_legacy_key, running_worker):
-        assert actual == selection and running_worker == (principal_id, worker.ticket_id)
+        assert actual == selection and running_worker == (
+            principal_id,
+            worker.ticket_id,
+        )
         return SimpleNamespace(run_gemini_pool_turn=run_turn)
 
     def retain(actual, lease, answer, **kwargs):
@@ -1882,74 +2223,133 @@ def test_gemini_collector_receives_cancellation_and_retains_result(monkeypatch, 
         retained.append(answer.text)
 
     monkeypatch.setattr(fleet_gemini_worker_stream, "GeminiWorkerStreamClient", client)
-    monkeypatch.setattr(fleet_gemini_worker_evidence, "root_gemini_quota_service", quota)
+    monkeypatch.setattr(
+        fleet_gemini_worker_evidence, "root_gemini_quota_service", quota
+    )
     collect = partial(
-        system_bus._collect_managed_gemini_worker, session, worker, order, "Read the title",
-        registry=SimpleNamespace(retain_worker_answer=retain), release=SPEC,
-        deadline_ns=monotonic_ns() + 5_000_000_000, authorize=nullcontext,
+        system_bus._collect_managed_gemini_worker,
+        session,
+        worker,
+        order,
+        "Read the title",
+        registry=SimpleNamespace(retain_worker_answer=retain),
+        release=SPEC,
+        deadline_ns=monotonic_ns() + 5_000_000_000,
+        authorize=nullcontext,
     )
     collect(cancelled)
     assert retained == ["Title", "finished"]
 
 
-@pytest.mark.parametrize("drift", (None, "credential", "account", "model", "profile", "generation"))
-def test_root_gemini_selection_uses_the_current_worker_grant_and_enrollment(monkeypatch, drift):
+@pytest.mark.parametrize(
+    "drift", (None, "credential", "account", "model", "profile", "generation")
+)
+def test_root_gemini_selection_uses_the_current_worker_grant_and_enrollment(
+    monkeypatch, drift
+):
     from the_hive import fleet_worker_credential_enrollment as enrollment
-    from the_hive.fleet_registry import AuthKind, FleetAccountV2, LimitState, Provider, SecretState
+    from the_hive.fleet_registry import (
+        AuthKind,
+        FleetAccountV2,
+        LimitState,
+        Provider,
+        SecretState,
+    )
     from test_dynamic_worker_coordinator import _build_harness
 
     principal = "dw-" + "7" * 32
     selected = AgentStartGeminiSelection(
-        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
+        "gemini-project",
+        "hmac-sha256:" + "a" * 64,
+        "gemini-3.1-flash-lite",
+        "low",
     )
     harness = _build_harness(principal_id=principal)
     harness.port.coordinate(harness.ticket, harness.carrier)
     original = harness.registry.snapshot
     (row,) = original.runtime_principals
     worker = replace(
-        row, model="gemini-3.5-flash-lite" if drift == "model" else selected.model,
+        row,
+        model="gemini-3.5-flash-lite" if drift == "model" else selected.model,
         reasoning=selected.reasoning,
     )
     account = FleetAccountV2(
-        selected.account_id, "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
-        SecretState.CONFIGURED, LimitState.READY, drift != "account", None, None, None,
+        selected.account_id,
+        "Fixture",
+        Provider.GEMINI_API,
+        AuthKind.API_KEY,
+        SecretState.CONFIGURED,
+        LimitState.READY,
+        drift != "account",
+        None,
+        None,
+        None,
     )
     snapshot = replace(original, accounts=(account,), runtime_principals=(worker,))
     permission = system_bus.WorkerPermissionReceipt("d" * 64, 413)
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
-    source._registry = SimpleNamespace(_state=SimpleNamespace(_read_private_bytes_locked=lambda *_a, **_kw: b"ledger"))
+    source._registry = SimpleNamespace(
+        _state=SimpleNamespace(_read_private_bytes_locked=lambda *_a, **_kw: b"ledger")
+    )
     source._profile = profile_binding() if drift == "profile" else None
     source._binding = PendingStartBinding(
-        SPEC, snapshot.generation, principal,
+        SPEC,
+        snapshot.generation,
+        principal,
         BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4),
-        DirectoryIdentity(1, 2, 0o40700), "e" * 64, 65534, 65534, _EXECUTABLE,
-        None, gemini_selection=selected,
+        DirectoryIdentity(1, 2, 0o40700),
+        "e" * 64,
+        65534,
+        65534,
+        _EXECUTABLE,
+        None,
+        gemini_selection=selected,
     )
     source._selection = system_bus._PreparedRootWorkerSelection(
-        worker, snapshot.generation + (drift == "generation"), permission,
-        source._profile, worker.lease_binding_reference, selected,
+        worker,
+        snapshot.generation + (drift == "generation"),
+        permission,
+        source._profile,
+        worker.lease_binding_reference,
+        selected,
     )
 
     def grant(current, ledger, principal_id, receipt):
-        assert (current, ledger, principal_id, receipt) == (snapshot, b"ledger", principal, permission)
+        assert (current, ledger, principal_id, receipt) == (
+            snapshot,
+            b"ledger",
+            principal,
+            permission,
+        )
         return worker
 
     monkeypatch.setattr(system_bus, "require_worker_project_start", grant)
     monkeypatch.setattr(
-        enrollment, "_read_gemini_enrollments_locked",
+        enrollment,
+        "_read_gemini_enrollments_locked",
         lambda registry: (
-            b"fixture", {account.account_id: selected.credential_binding_id} if drift != "credential" else {},
+            b"fixture",
+            {account.account_id: selected.credential_binding_id}
+            if drift != "credential"
+            else {},
         ),
     )
     if drift is None:
         assert source.require_worker_selection(snapshot) == selected
     else:
-        with pytest.raises(system_bus.RootSystemBusError, match="root_worker_project_start_unverified"):
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="root_worker_project_start_unverified"
+        ):
             source.require_worker_selection(snapshot)
 
 
-@pytest.mark.parametrize("drift", [None, "symlink", "not_mounted", "wrong_parent", "writable", "inode", "label"])
-def test_root_leases_only_the_prepared_worker_source_mount(monkeypatch, tmp_path, drift):
+@pytest.mark.parametrize(
+    "drift",
+    [None, "symlink", "not_mounted", "wrong_parent", "writable", "inode", "label"],
+)
+def test_root_leases_only_the_prepared_worker_source_mount(
+    monkeypatch, tmp_path, drift
+):
     from the_hive import fleet_v1_admission_mount as mounts
 
     view = tmp_path / "worker-source-c1,c9"
@@ -1958,27 +2358,44 @@ def test_root_leases_only_the_prepared_worker_source_mount(monkeypatch, tmp_path
     else:
         view.mkdir()
     observed = view.stat()
-    identity = DirectoryIdentity(observed.st_dev, observed.st_ino + (drift == "inode"), observed.st_mode)
+    identity = DirectoryIdentity(
+        observed.st_dev, observed.st_ino + (drift == "inode"), observed.st_mode
+    )
     runtime = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         monkeypatch.setattr(mounts, "DIRECTORY_PATH", str(tmp_path))
         monkeypatch.setattr(
-            mounts.LocalFleetHomeV2Filesystem, "mount_id",
+            mounts.LocalFleetHomeV2Filesystem,
+            "mount_id",
             lambda fd: 41 if fd == runtime or drift == "not_mounted" else 42,
         )
         options = ("rw" if drift == "writable" else "ro", "nosuid", "nodev", "noexec")
         monkeypatch.setattr(
-            mounts, "_mount_table",
-            lambda: {42: ("42", "43" if drift == "wrong_parent" else "41", "", "/", str(view), options)},
+            mounts,
+            "_mount_table",
+            lambda: {
+                42: (
+                    "42",
+                    "43" if drift == "wrong_parent" else "41",
+                    "",
+                    "/",
+                    str(view),
+                    options,
+                )
+            },
         )
         categories = "c1,c5" if drift == "label" else "c1,c9"
         monkeypatch.setattr(
-            mounts.os, "getxattr",
+            mounts.os,
+            "getxattr",
             lambda *_: f"system_u:object_r:the_hive_review_project_t:s0:{categories}".encode(),
         )
         lease = mounts.lease_worker_project_mount(runtime, "c1,c9", identity)
         if drift:
-            with pytest.raises(ValueError, match="root_worker_project_mount_unverified"), lease:
+            with (
+                pytest.raises(ValueError, match="root_worker_project_mount_unverified"),
+                lease,
+            ):
                 pytest.fail("unverified mount reached the Worker start")
         else:
             with lease as descriptor:
@@ -1990,7 +2407,9 @@ def test_root_leases_only_the_prepared_worker_source_mount(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize("writable", [True, False])
-def test_worker_mount_publish_rolls_back_its_exact_mount_when_fsync_fails(monkeypatch, tmp_path, writable):
+def test_worker_mount_publish_rolls_back_its_exact_mount_when_fsync_fails(
+    monkeypatch, tmp_path, writable
+):
     from the_hive import fleet_v1_admission_mount as mounts
 
     source = tmp_path / "source"
@@ -2009,11 +2428,21 @@ def test_worker_mount_publish_rolls_back_its_exact_mount_when_fsync_fails(monkey
 
     @contextmanager
     def observe(opened_runtime, pair, expected, *, writable):
-        assert (opened_runtime, pair, expected, writable) == (runtime, "c1,c9", identity, expected_writable)
+        assert (opened_runtime, pair, expected, writable) == (
+            runtime,
+            "c1,c9",
+            identity,
+            expected_writable,
+        )
         yield verified_fd
 
     def rollback(opened_runtime, pair, expected, *, writable, expected_mount_id):
-        assert (opened_runtime, pair, expected, writable) == (runtime, "c1,c9", identity, expected_writable)
+        assert (opened_runtime, pair, expected, writable) == (
+            runtime,
+            "c1,c9",
+            identity,
+            expected_writable,
+        )
         rolled_back.append(expected_mount_id)
 
     def fail_fsync(descriptor):
@@ -2023,19 +2452,29 @@ def test_worker_mount_publish_rolls_back_its_exact_mount_when_fsync_fails(monkey
     expected_writable = writable
     try:
         monkeypatch.setattr(mounts, "_require_worker_runtime", lambda fd: None)
-        monkeypatch.setattr(mounts, "_worker_placeholder", lambda info: stat.S_IMODE(info.st_mode) == 0o500)
         monkeypatch.setattr(
-            mounts.LocalFleetHomeV2Filesystem, "mount_id", lambda fd: 42 if fd == verified_fd else 41,
+            mounts,
+            "_worker_placeholder",
+            lambda info: stat.S_IMODE(info.st_mode) == 0o500,
         )
         monkeypatch.setattr(
-            mounts.os, "getxattr", lambda *_args: b"system_u:object_r:the_hive_review_project_t:s0:c1,c9",
+            mounts.LocalFleetHomeV2Filesystem,
+            "mount_id",
+            lambda fd: 42 if fd == verified_fd else 41,
+        )
+        monkeypatch.setattr(
+            mounts.os,
+            "getxattr",
+            lambda *_args: b"system_u:object_r:the_hive_review_project_t:s0:c1,c9",
         )
         monkeypatch.setattr(mounts, "_bind_project_view", attach)
         monkeypatch.setattr(mounts, "lease_worker_project_mount", observe)
         monkeypatch.setattr(mounts, "_remove_worker_project_mount", rollback)
         monkeypatch.setattr(mounts.os, "fsync", fail_fsync)
         with pytest.raises(ValueError, match="root_worker_project_mount_unverified"):
-            mounts.publish_worker_project_mount(runtime, "c1,c9", source_fd, identity, writable=writable)
+            mounts.publish_worker_project_mount(
+                runtime, "c1,c9", source_fd, identity, writable=writable
+            )
         assert rolled_back == [42]
     finally:
         os.close(source_fd)
@@ -2044,7 +2483,9 @@ def test_worker_mount_publish_rolls_back_its_exact_mount_when_fsync_fails(monkey
 
 @pytest.mark.parametrize("writable", [True, False])
 @pytest.mark.parametrize("expected_mount_id", [42, None])
-def test_worker_mount_unmount_closes_its_view_descriptors(monkeypatch, tmp_path, writable, expected_mount_id):
+def test_worker_mount_unmount_closes_its_view_descriptors(
+    monkeypatch, tmp_path, writable, expected_mount_id
+):
     from the_hive import fleet_v1_admission_mount as mounts
 
     view = tmp_path / ("worker-view-c1,c9" if writable else "worker-source-c1,c9")
@@ -2073,19 +2514,35 @@ def test_worker_mount_unmount_closes_its_view_descriptors(monkeypatch, tmp_path,
     try:
         monkeypatch.setattr(mounts, "_require_worker_runtime", lambda fd: None)
         monkeypatch.setattr(mounts, "DIRECTORY_PATH", str(tmp_path))
-        monkeypatch.setattr(mounts, "_worker_placeholder", lambda info: stat.S_IMODE(info.st_mode) == 0o500)
+        monkeypatch.setattr(
+            mounts,
+            "_worker_placeholder",
+            lambda info: stat.S_IMODE(info.st_mode) == 0o500,
+        )
         monkeypatch.setattr(mounts.os, "open", open_path)
         monkeypatch.setattr(
-            mounts.LocalFleetHomeV2Filesystem, "mount_id", lambda fd: 41 if fd == runtime else 42,
+            mounts.LocalFleetHomeV2Filesystem,
+            "mount_id",
+            lambda fd: 41 if fd == runtime else 42,
         )
         options = ("rw" if writable else "ro", "nosuid", "nodev", "noexec")
-        monkeypatch.setattr(mounts, "_mount_table", lambda: {42: ("42", "41", "", "/", str(view), options)})
         monkeypatch.setattr(
-            mounts.os, "getxattr", lambda *_: b"system_u:object_r:the_hive_review_project_t:s0:c1,c9",
+            mounts,
+            "_mount_table",
+            lambda: {42: ("42", "41", "", "/", str(view), options)},
+        )
+        monkeypatch.setattr(
+            mounts.os,
+            "getxattr",
+            lambda *_: b"system_u:object_r:the_hive_review_project_t:s0:c1,c9",
         )
         monkeypatch.setattr(mounts, "_unmount_worker_view", unmount)
         mounts.remove_worker_project_mount(
-            runtime, "c1,c9", identity, writable=writable, expected_mount_id=expected_mount_id,
+            runtime,
+            "c1,c9",
+            identity,
+            writable=writable,
+            expected_mount_id=expected_mount_id,
         )
         assert len(unmounted) == 1
         assert not view.exists()
@@ -2093,7 +2550,9 @@ def test_worker_mount_unmount_closes_its_view_descriptors(monkeypatch, tmp_path,
         os.close(runtime)
 
 
-def test_worker_mount_rollback_refuses_a_replacement_with_the_same_worktree(monkeypatch, tmp_path):
+def test_worker_mount_rollback_refuses_a_replacement_with_the_same_worktree(
+    monkeypatch, tmp_path
+):
     from the_hive import fleet_v1_admission_mount as mounts
 
     view = tmp_path / "worker-source-c1,c9"
@@ -2103,18 +2562,36 @@ def test_worker_mount_rollback_refuses_a_replacement_with_the_same_worktree(monk
     runtime = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         monkeypatch.setattr(mounts, "_require_worker_runtime", lambda fd: None)
-        monkeypatch.setattr(mounts.LocalFleetHomeV2Filesystem, "mount_id", lambda fd: 41 if fd == runtime else 43)
-        monkeypatch.setattr(mounts, "lease_worker_project_mount", lambda *_args, **_kwargs: nullcontext(97))
-        monkeypatch.setattr(mounts.ctypes, "CDLL", lambda *_args, **_kwargs: pytest.fail("replacement reached unmount"))
+        monkeypatch.setattr(
+            mounts.LocalFleetHomeV2Filesystem,
+            "mount_id",
+            lambda fd: 41 if fd == runtime else 43,
+        )
+        monkeypatch.setattr(
+            mounts,
+            "lease_worker_project_mount",
+            lambda *_args, **_kwargs: nullcontext(97),
+        )
+        monkeypatch.setattr(
+            mounts.ctypes,
+            "CDLL",
+            lambda *_args, **_kwargs: pytest.fail("replacement reached unmount"),
+        )
         with pytest.raises(ValueError, match="root_worker_project_mount_unverified"):
-            mounts.remove_worker_project_mount(runtime, "c1,c9", identity, expected_mount_id=42)
+            mounts.remove_worker_project_mount(
+                runtime, "c1,c9", identity, expected_mount_id=42
+            )
         assert view.is_dir()
     finally:
         os.close(runtime)
 
 
-@pytest.mark.parametrize("outcome", ("already_host", "joined", "denied", "wrong_namespace"))
-def test_worker_mount_changes_only_the_dedicated_threads_namespace(monkeypatch, outcome):
+@pytest.mark.parametrize(
+    "outcome", ("already_host", "joined", "denied", "wrong_namespace")
+)
+def test_worker_mount_changes_only_the_dedicated_threads_namespace(
+    monkeypatch, outcome
+):
     from the_hive import fleet_v1_admission_mount as mounts
     from threading import get_ident
 
@@ -2128,7 +2605,9 @@ def test_worker_mount_changes_only_the_dedicated_threads_namespace(monkeypatch, 
 
     def stat_namespace(path, *args, **kwargs):
         if path == "/proc/thread-self/ns/mnt":
-            return pid1 if outcome == "already_host" or get_ident() in joined else private
+            return (
+                pid1 if outcome == "already_host" or get_ident() in joined else private
+            )
         return original_stat(path, *args, **kwargs)
 
     def unshare(flag):
@@ -2155,24 +2634,39 @@ def test_worker_mount_changes_only_the_dedicated_threads_namespace(monkeypatch, 
 
     monkeypatch.setattr(mounts.os, "stat", stat_namespace)
     monkeypatch.setattr(
-        mounts.os, "open",
+        mounts.os,
+        "open",
         lambda path, *args, **kwargs: original_open(
-            "/proc/thread-self/ns/mnt" if path == "/proc/1/ns/mnt" else path, *args, **kwargs,
+            "/proc/thread-self/ns/mnt" if path == "/proc/1/ns/mnt" else path,
+            *args,
+            **kwargs,
         ),
     )
-    monkeypatch.setattr(mounts.ctypes, "CDLL", lambda *_args, **_kw: SimpleNamespace(unshare=unshare, setns=setns))
+    monkeypatch.setattr(
+        mounts.ctypes,
+        "CDLL",
+        lambda *_args, **_kw: SimpleNamespace(unshare=unshare, setns=setns),
+    )
     if outcome in ("denied", "wrong_namespace"):
-        with pytest.raises(OSError if outcome == "denied" else mounts.LegacyAdmissionMountError):
+        with pytest.raises(
+            OSError if outcome == "denied" else mounts.LegacyAdmissionMountError
+        ):
             mounts.run_worker_host_mount_operation(publish)
         assert events == ["unshare_fs", "setns"]
     else:
         assert mounts.run_worker_host_mount_operation(publish) == 42
-        assert events == (["mount"] if outcome == "already_host" else ["unshare_fs", "setns", "mount"])
+        assert events == (
+            ["mount"] if outcome == "already_host" else ["unshare_fs", "setns", "mount"]
+        )
     assert get_ident() == caller and caller not in joined
 
 
-@pytest.mark.parametrize("outcome", ("success", "child_failure", "replaced_mount", "wrong_manifest"))
-def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_path, monkeypatch, outcome):
+@pytest.mark.parametrize(
+    "outcome", ("success", "child_failure", "replaced_mount", "wrong_manifest")
+)
+def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(
+    tmp_path, monkeypatch, outcome
+):
     from the_hive import native_worker_project_owner as native
     from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
 
@@ -2198,7 +2692,9 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
 
     def fstat(fd):
         found = original_fstat(fd)
-        if "target" in mount and os.path.samestat(found, original_stat(mount["target"].parent)):
+        if "target" in mount and os.path.samestat(
+            found, original_stat(mount["target"].parent)
+        ):
             fields = list(found)
             fields[4:6] = [0, gid]
             return os.stat_result(fields)
@@ -2209,7 +2705,9 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
         return found
 
     def open_path(path, *args, **kwargs):
-        return original_open(image if path == mount.get("target") else path, *args, **kwargs)
+        return original_open(
+            image if path == mount.get("target") else path, *args, **kwargs
+        )
 
     def clone(fd):
         assert os.path.samestat(original_fstat(fd), owner)
@@ -2230,21 +2728,31 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
         events.append("unmount")
 
     monkeypatch.setattr(native, "_OPERATOR_IMAGE_ROOT", parent)
-    monkeypatch.setattr(native, "run_worker_host_mount_operation", lambda operation: operation())
+    monkeypatch.setattr(
+        native, "run_worker_host_mount_operation", lambda operation: operation()
+    )
     monkeypatch.setattr(native, "_clone_worker_view", clone)
     monkeypatch.setattr(native, "_attach_worker_view", attach)
     monkeypatch.setattr(native, "_unmount_worker_view", unmount)
-    monkeypatch.setattr(native.LocalFleetHomeV2Filesystem, "mount_id", lambda fd: mount["id"])
+    monkeypatch.setattr(
+        native.LocalFleetHomeV2Filesystem, "mount_id", lambda fd: mount["id"]
+    )
     monkeypatch.setattr(native.os, "geteuid", lambda: 0)
     monkeypatch.setattr(native.os, "getegid", lambda: 0)
     monkeypatch.setattr(native.os, "chown", lambda *a, **k: None)
     monkeypatch.setattr(native.os, "open", open_path)
     monkeypatch.setattr(Path, "lstat", lstat)
     monkeypatch.setattr(native.os, "fstat", fstat)
-    monkeypatch.setattr(native.os, "fstatvfs", lambda fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+    monkeypatch.setattr(
+        native.os, "fstatvfs", lambda fd: SimpleNamespace(f_flag=os.ST_RDONLY)
+    )
 
-    digest = "sha256:" + (sha256(raw).hexdigest() if outcome != "wrong_manifest" else "0" * 64)
-    image_view = native.lease_worker_operator_image(image, uid=uid, gid=gid, manifest_digest=digest)
+    digest = "sha256:" + (
+        sha256(raw).hexdigest() if outcome != "wrong_manifest" else "0" * 64
+    )
+    image_view = native.lease_worker_operator_image(
+        image, uid=uid, gid=gid, manifest_digest=digest
+    )
 
     def child():
         with image_view as view:
@@ -2259,7 +2767,9 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
     if outcome == "success":
         child()
     else:
-        expected = RuntimeError if outcome == "child_failure" else WorkerProjectHandoffError
+        expected = (
+            RuntimeError if outcome == "child_failure" else WorkerProjectHandoffError
+        )
         with pytest.raises(expected):
             child()
     if outcome == "wrong_manifest":
@@ -2274,7 +2784,9 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
 
 
 @pytest.mark.parametrize("writable_view", ["current", "missing", "replaced_file"])
-def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_path, writable_view):
+def test_root_worker_start_requires_both_views_before_launch(
+    monkeypatch, tmp_path, writable_view
+):
     observed_mounts = []
     grants = []
     project = tmp_path / "project"
@@ -2287,31 +2799,52 @@ def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_pa
         info = os.fstat(runtime)
         directory = DirectoryIdentity(info.st_dev, info.st_ino, stat.S_IFDIR | 0o750)
         project_info = project.stat()
-        view = DirectoryIdentity(project_info.st_dev, project_info.st_ino, project_info.st_mode)
+        view = DirectoryIdentity(
+            project_info.st_dev, project_info.st_ino, project_info.st_mode
+        )
         task = target.stat()
         workspace = system_bus.NativeWorkerWorkspace(
             "/run/the-hive-worker-project",
-            (("/run/the-hive-worker-project/task.txt", task.st_dev, task.st_ino, "file"),),
-            project, (view.dev, view.ino),
+            (
+                (
+                    "/run/the-hive-worker-project/task.txt",
+                    task.st_dev,
+                    task.st_ino,
+                    "file",
+                ),
+            ),
+            project,
+            (view.dev, view.ino),
         )
         if writable_view == "replaced_file":
             target.rename(project / "retired.txt")
             target.touch()
-        stdio = SimpleNamespace(worker_project=(view, workspace), directory=directory, group_id=123)
+        stdio = SimpleNamespace(
+            worker_project=(view, workspace), directory=directory, group_id=123
+        )
         binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair="c1,c9"))
         attempt = SimpleNamespace(
-            _stdio=stdio, _require_worker_project_grant=lambda *args: grants.append(args),
+            _stdio=stdio,
+            _require_worker_project_grant=lambda *args: grants.append(args),
         )
         monkeypatch.setattr(
-            system_bus._NativePid1ProcessOperations, "_lease",
+            system_bus._NativePid1ProcessOperations,
+            "_lease",
             lambda *_args: nullcontext(runtime),
         )
         real_fstat = os.fstat
         monkeypatch.setattr(
-            system_bus.os, "fstat",
+            system_bus.os,
+            "fstat",
             lambda fd: SimpleNamespace(
-                st_dev=info.st_dev, st_ino=info.st_ino, st_mode=directory.mode, st_uid=0, st_gid=123,
-            ) if fd == runtime else real_fstat(fd),
+                st_dev=info.st_dev,
+                st_ino=info.st_ino,
+                st_mode=directory.mode,
+                st_uid=0,
+                st_gid=123,
+            )
+            if fd == runtime
+            else real_fstat(fd),
         )
 
         @contextmanager
@@ -2328,19 +2861,29 @@ def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_pa
                 observed_mounts.append(("close", writable))
 
         monkeypatch.setattr(system_bus, "lease_worker_project_mount", mount)
-        lease = system_bus._RootAgentStartAttempt._lease_worker_project(attempt, binding)
+        lease = system_bus._RootAgentStartAttempt._lease_worker_project(
+            attempt, binding
+        )
         if writable_view == "current":
             with lease as workspace:
                 assert os.path.samestat(os.fstat(workspace.source_fd), project_info)
-                root_fd, = workspace.write_root_fds
+                (root_fd,) = workspace.write_root_fds
                 assert os.path.samestat(os.fstat(root_fd), task)
                 assert observed_mounts == [("open", False), ("open", True)]
             assert observed_mounts[-2:] == [("close", True), ("close", False)]
             with pytest.raises(OSError):
                 os.fstat(root_fd)
         else:
-            with pytest.raises(system_bus.RootSystemBusError, match="root_worker_project_mount_unverified"), lease:
-                pytest.fail("the launch consumed a Worker with an unverified writable view")
+            with (
+                pytest.raises(
+                    system_bus.RootSystemBusError,
+                    match="root_worker_project_mount_unverified",
+                ),
+                lease,
+            ):
+                pytest.fail(
+                    "the launch consumed a Worker with an unverified writable view"
+                )
             expected_mounts = [("open", False), ("open", True)]
             if writable_view == "replaced_file":
                 expected_mounts.append(("close", True))
@@ -2352,16 +2895,39 @@ def test_worker_pool_uses_enabled_accounts_with_dormant_teamleaders():
     snapshot = registry_snapshot()
     account = snapshot.accounts[0]
     principal = snapshot.runtime_principals[0]
-    worker_account = replace(account, account_id="second-account", credential_binding_id="hmac-sha256:" + "b" * 64)
-    dormant = replace(
-        principal, principal_id="tl-" + "7" * 32, account_id=worker_account.account_id,
-        profile_id="GPT2", credential_binding_id=worker_account.credential_binding_id, enabled=False,
+    worker_account = replace(
+        account,
+        account_id="second-account",
+        credential_binding_id="hmac-sha256:" + "b" * 64,
     )
-    snapshot = replace(snapshot, accounts=(account, worker_account), runtime_principals=(principal, dormant))
-    expected = (account.account_id, principal.profile_id, principal.credential_binding_id)
-    other = (worker_account.account_id, dormant.profile_id, dormant.credential_binding_id)
+    dormant = replace(
+        principal,
+        principal_id="tl-" + "7" * 32,
+        account_id=worker_account.account_id,
+        profile_id="GPT2",
+        credential_binding_id=worker_account.credential_binding_id,
+        enabled=False,
+    )
+    snapshot = replace(
+        snapshot,
+        accounts=(account, worker_account),
+        runtime_principals=(principal, dormant),
+    )
+    expected = (
+        account.account_id,
+        principal.profile_id,
+        principal.credential_binding_id,
+    )
+    other = (
+        worker_account.account_id,
+        dormant.profile_id,
+        dormant.credential_binding_id,
+    )
 
-    assert set(system_bus.registered_worker_account_profiles(snapshot)) == {expected, other}
+    assert set(system_bus.registered_worker_account_profiles(snapshot)) == {
+        expected,
+        other,
+    }
     for ineligible in (
         replace(worker_account, enabled=False),
         replace(worker_account, credential_binding_id="hmac-sha256:" + "e" * 64),
@@ -2370,12 +2936,27 @@ def test_worker_pool_uses_enabled_accounts_with_dormant_teamleaders():
         assert system_bus.registered_worker_account_profiles(changed) == (expected,)
 
 
-@pytest.mark.parametrize("drift", (None, "occupied", "rotated_key", "stale_proof", "new_registry", "not_offered"))
-def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(monkeypatch, drift):
+@pytest.mark.parametrize(
+    "drift",
+    (None, "occupied", "rotated_key", "stale_proof", "new_registry", "not_offered"),
+)
+def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(
+    monkeypatch, drift
+):
     from the_hive.agent_resolver import (
-        AgentClassPolicy, ModelPolicy, ResolutionRequest, build_selection_offer, resolve_agent_selection,
+        AgentClassPolicy,
+        ModelPolicy,
+        ResolutionRequest,
+        build_selection_offer,
+        resolve_agent_selection,
     )
-    from the_hive.fleet_registry import AuthKind, FleetAccountV2, LimitState, Provider, SecretState
+    from the_hive.fleet_registry import (
+        AuthKind,
+        FleetAccountV2,
+        LimitState,
+        Provider,
+        SecretState,
+    )
     from the_hive import fleet_worker_credential_enrollment as enrollment
     from the_hive import runtime_account_allocator as allocation
     from the_hive.worker_model_resolution import QualifiedGeminiWorkerRoute
@@ -2384,36 +2965,81 @@ def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(monkey
 
     principal = "dw-" + "7" * 32
     model = "gemini-3.1-flash-lite"
-    classes = (AgentClassPolicy("worker.research", "ephemeral", ("ephemeral",), ("gemini",), "low", "high", ("read",)),)
+    classes = (
+        AgentClassPolicy(
+            "worker.research",
+            "ephemeral",
+            ("ephemeral",),
+            ("gemini",),
+            "low",
+            "high",
+            ("read",),
+        ),
+    )
     models = (ModelPolicy(model, "gemini", 20, ("low", "high"), ("read",)),)
     options = dict(classes=classes, models=models, available_models={model})
     decision = resolve_agent_selection(ResolutionRequest("read", "simple"), **options)
     offer = build_selection_offer(**options)
     ticket = _central_ticket(
-        allocation, resolution_decision=decision, selection_offer=offer, resolver_offer_generation=offer.generation,
+        allocation,
+        resolution_decision=decision,
+        selection_offer=offer,
+        resolver_offer_generation=offer.generation,
     )
-    accounts = tuple(FleetAccountV2(
-        name, "Fixture", Provider.GEMINI_API, AuthKind.API_KEY,
-        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
-    ) for name in ("gemini-a", "gemini-b"))
+    accounts = tuple(
+        FleetAccountV2(
+            name,
+            "Fixture",
+            Provider.GEMINI_API,
+            AuthKind.API_KEY,
+            SecretState.CONFIGURED,
+            LimitState.READY,
+            True,
+            None,
+            None,
+            None,
+        )
+        for name in ("gemini-a", "gemini-b")
+    )
     snapshot = replace(registry_snapshot(), accounts=accounts, runtime_principals=())
     registry = SimpleNamespace(_lease_current_snapshot=lambda: nullcontext(snapshot))
     now = datetime.now(UTC)
-    enrolled = {row.account_id: "hmac-sha256:" + digit * 64 for row, digit in zip(accounts, ("a", "b"), strict=True)}
-    routes = tuple(QualifiedGeminiWorkerRoute(
-        row.account_id, enrolled[row.account_id], model, "low", snapshot.generation, now - timedelta(minutes=1),
-        now + timedelta(minutes=2),
-    ) for row in accounts)
+    enrolled = {
+        row.account_id: "hmac-sha256:" + digit * 64
+        for row, digit in zip(accounts, ("a", "b"), strict=True)
+    }
+    routes = tuple(
+        QualifiedGeminiWorkerRoute(
+            row.account_id,
+            enrolled[row.account_id],
+            model,
+            "low",
+            snapshot.generation,
+            now - timedelta(minutes=1),
+            now + timedelta(minutes=2),
+        )
+        for row in accounts
+    )
     current_routes = routes
-    monkeypatch.setattr(enrollment, "_read_gemini_enrollments_locked", lambda _: (b"fixture", enrolled))
+    monkeypatch.setattr(
+        enrollment, "_read_gemini_enrollments_locked", lambda _: (b"fixture", enrolled)
+    )
 
     with closing(system_bus._RootManagedPoolSessions(reconciled_host())) as sessions:
         provider = system_bus._RootWorkerUsageProvider(
-            registry, sessions, lambda: pytest.fail("Gemini must not require Codex Usage"),
-            (), principal,
-            read_gemini_routes=lambda value: tuple(replace(row, registry_generation=value.generation) for row in current_routes),
+            registry,
+            sessions,
+            lambda: pytest.fail("Gemini must not require Codex Usage"),
+            (),
+            principal,
+            read_gemini_routes=lambda value: tuple(
+                replace(row, registry_generation=value.generation)
+                for row in current_routes
+            ),
         )
-        provider._offered_gemini_routes = routes[:1] if drift == "not_offered" else routes
+        provider._offered_gemini_routes = (
+            routes[:1] if drift == "not_offered" else routes
+        )
         provider._capacity_deadline_ns = monotonic_ns() + 30_000_000_000
         capacity = provider._issue_worker_capacity(ticket)
         assert capacity.provider_adapter_id == "hive-gemini-worker"
@@ -2433,7 +3059,9 @@ def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(monkey
             snapshot = replace(snapshot, generation=snapshot.generation + 1)
         if drift == "not_offered":
             current_routes = routes[1:]
-        occupied = sessions.claim(accounts[0].account_id) if drift == "occupied" else None
+        occupied = (
+            sessions.claim(accounts[0].account_id) if drift == "occupied" else None
+        )
         provider.bind_allocation_ticket(ticket)
         allocator = allocation.RuntimeAccountAllocator(provider)
         if drift not in (None, "occupied"):
@@ -2443,26 +3071,43 @@ def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(monkey
             return
         lease = allocator.allocate(ticket, capacity)
         receipt = allocator.issue_lease_binding_receipt(lease, ticket, capacity)
-        with provider.lease_account_binding(allocator, lease, receipt) as (binding, reference):
+        with provider.lease_account_binding(allocator, lease, receipt) as (
+            binding,
+            reference,
+        ):
             selected = binding.gemini_selection
             assert selected.account_id == accounts[1 if occupied else 0].account_id
             assert binding.profile is binding.registered_profile is None
-            assert lease.account_binding_digest == enrollment.gemini_worker_account_digest(selected)
+            assert (
+                lease.account_binding_digest
+                == enrollment.gemini_worker_account_digest(selected)
+            )
         harness = _build_harness(principal_id=principal)
         harness.port.coordinate(harness.ticket, harness.carrier)
         (row,) = harness.registry.snapshot.runtime_principals
         worker = replace(
-            row, model=selected.model, reasoning=selected.reasoning,
-            lease_binding_reference=reference, reservation_lease_binding_reference=reference,
+            row,
+            model=selected.model,
+            reasoning=selected.reasoning,
+            lease_binding_reference=reference,
+            reservation_lease_binding_reference=reference,
         )
-        snapshot = replace(snapshot, generation=snapshot.generation + 1, runtime_principals=(worker,))
+        snapshot = replace(
+            snapshot, generation=snapshot.generation + 1, runtime_principals=(worker,)
+        )
         pin = system_bus.WorkerPermissionReceipt("d" * 64, 413)
-        with provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin) as (prepared, bound):
+        with provider.lease_worker_selection(
+            allocator, lease, receipt, worker, snapshot.generation, pin
+        ) as (prepared, bound):
             assert prepared.gemini_selection == selected and prepared.permissions == pin
             assert bound is binding
         enrolled.pop(selected.account_id)
-        with pytest.raises(system_bus.RootSystemBusError, match="root_worker_model_evidence_changed"):
-            with provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin):
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="root_worker_model_evidence_changed"
+        ):
+            with provider.lease_worker_selection(
+                allocator, lease, receipt, worker, snapshot.generation, pin
+            ):
                 pytest.fail("an enrollment was removed before launch")
         allocator.revoke(lease, "confirmed-pre-start-rejection")
         assert allocator.revocation_confirmed(lease)
@@ -2472,62 +3117,137 @@ def test_root_gemini_pool_reserves_only_an_account_from_the_current_offer(monkey
 
 
 @pytest.mark.parametrize(
-    "scenario", ["highest", "occupied", "uncertified", "no_capability", "worker_exit",
-                 "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded",
-                 "guard_release_failed", "gpt1_renewed", "gpt1_unavailable", "credential_rejected_at_expiry",
-                 "worker_profile_renewed", "credential_fallback"],
+    "scenario",
+    [
+        "highest",
+        "occupied",
+        "uncertified",
+        "no_capability",
+        "worker_exit",
+        "worker_cleanup_failed",
+        "worker_cleanup_unconfirmed",
+        "broker_shutdown",
+        "guarded",
+        "guard_release_failed",
+        "gpt1_renewed",
+        "gpt1_unavailable",
+        "credential_rejected_at_expiry",
+        "worker_profile_renewed",
+        "credential_fallback",
+    ],
 )
-def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(scenario, tmp_path, monkeypatch):
-    from test_runtime_account_allocator import _central_ticket, _unselected_capacity_evidence
+def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(
+    scenario, tmp_path, monkeypatch
+):
+    from test_runtime_account_allocator import (
+        _central_ticket,
+        _unselected_capacity_evidence,
+    )
     from the_hive import runtime_account_allocator as allocation
 
     snapshot = registry_snapshot()
     old = snapshot.accounts[0]
-    second = replace(old, account_id="second-account", credential_binding_id="hmac-sha256:" + "b" * 64)
-    third = replace(old, account_id="third-account", credential_binding_id="hmac-sha256:" + "c" * 64)
+    second = replace(
+        old,
+        account_id="second-account",
+        credential_binding_id="hmac-sha256:" + "b" * 64,
+    )
+    third = replace(
+        old, account_id="third-account", credential_binding_id="hmac-sha256:" + "c" * 64
+    )
     snapshot = replace(snapshot, accounts=(old, second, third))
     profiles = tuple(
-        (account.account_id, system_bus.ProfileBinding(profile, account.credential_binding_id))
-        for account, profile in zip(snapshot.accounts, ("GPT1", "GPT2", "GPT3"), strict=True)
+        (
+            account.account_id,
+            system_bus.ProfileBinding(profile, account.credential_binding_id),
+        )
+        for account, profile in zip(
+            snapshot.accounts, ("GPT1", "GPT2", "GPT3"), strict=True
+        )
     )
     registry = SimpleNamespace(_lease_current_snapshot=lambda: nullcontext(snapshot))
     now = datetime.now(UTC)
     ticket = _central_ticket(allocation)
-    capacity = _unselected_capacity_evidence(allocation, provider_adapter_id="codex-usage-openai")
+    capacity = _unselected_capacity_evidence(
+        allocation, provider_adapter_id="codex-usage-openai"
+    )
     approved = {
-        "highest": ("GPT1", "GPT2", "GPT3"), "occupied": ("GPT1", "GPT2", "GPT3"),
-        "uncertified": ("GPT1", "GPT3"), "no_capability": (),
-        "worker_profile_renewed": ("GPT1", "GPT2"), "credential_fallback": ("GPT1", "GPT2"),
+        "highest": ("GPT1", "GPT2", "GPT3"),
+        "occupied": ("GPT1", "GPT2", "GPT3"),
+        "uncertified": ("GPT1", "GPT3"),
+        "no_capability": (),
+        "worker_profile_renewed": ("GPT1", "GPT2"),
+        "credential_fallback": ("GPT1", "GPT2"),
     }.get(scenario, ("GPT1",))
     evidence = UsageEvidenceV2(
         tuple(
             AccountUsageEvidenceV2(
-                name, (), (), (),
-                CurrentQuotaV2(now - timedelta(minutes=3), now + timedelta(minutes=minutes), quota),
+                name,
+                (),
+                (),
+                (),
+                CurrentQuotaV2(
+                    now - timedelta(minutes=3), now + timedelta(minutes=minutes), quota
+                ),
             )
-            for name, quota, minutes in (("GPT1", 40.0, 3), ("GPT2", 80.0, 3), ("GPT3", 99.0, -1))
+            for name, quota, minutes in (
+                ("GPT1", 40.0, 3),
+                ("GPT2", 80.0, 3),
+                ("GPT3", 99.0, -1),
+            )
         ),
-        "partial", now, now,
+        "partial",
+        now,
+        now,
         tuple(
             PoolAuthorityV2(
-                name, name, "openai", ("ephemeral",), ("luna",), True, False, False, "low", "xhigh",
+                name,
+                name,
+                "openai",
+                ("ephemeral",),
+                ("luna",),
+                True,
+                False,
+                False,
+                "low",
+                "xhigh",
             )
             for name in ("GPT1", "GPT2", "GPT3")
         ),
-        ModelInvocabilityProjectionV1("complete", "fixture", tuple(
-            ModelInvocabilityV1(name, ticket.resolution_decision.model, "codex_cli", True, True, True, True)
-            for name in approved
-        )),
+        ModelInvocabilityProjectionV1(
+            "complete",
+            "fixture",
+            tuple(
+                ModelInvocabilityV1(
+                    name,
+                    ticket.resolution_decision.model,
+                    "codex_cli",
+                    True,
+                    True,
+                    True,
+                    True,
+                )
+                for name in approved
+            ),
+        ),
     )
     host = reconciled_host()
     with closing(system_bus._RootManagedPoolSessions(host)) as sessions:
         held = sessions.claim(second.account_id) if scenario == "occupied" else None
         provider = system_bus._RootWorkerUsageProvider(
-            registry, sessions, lambda: evidence, profiles, "dw-" + "7" * 32,
+            registry,
+            sessions,
+            lambda: evidence,
+            profiles,
+            "dw-" + "7" * 32,
         )
         guarded = scenario in {
-            "guarded", "guard_release_failed", "gpt1_renewed", "gpt1_unavailable",
-            "worker_profile_renewed", "credential_fallback",
+            "guarded",
+            "guard_release_failed",
+            "gpt1_renewed",
+            "gpt1_unavailable",
+            "worker_profile_renewed",
+            "credential_fallback",
         }
         renewed = "hmac-sha256:" + "e" * 64
         if guarded:
@@ -2542,22 +3262,37 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                 yield {
                     "gpt1_renewed": {"GPT1": renewed},
                     "gpt1_unavailable": {},
-                    "worker_profile_renewed": {"GPT1": old.credential_binding_id, "GPT2": renewed},
+                    "worker_profile_renewed": {
+                        "GPT1": old.credential_binding_id,
+                        "GPT2": renewed,
+                    },
                     "credential_fallback": {"GPT1": old.credential_binding_id},
                 }.get(scenario)
                 if scenario == "gpt1_unavailable":
                     assert not sessions._reservations
                     return
-                assert (second if scenario == "worker_profile_renewed" else old).account_id in sessions._reservations
+                assert (
+                    second if scenario == "worker_profile_renewed" else old
+                ).account_id in sessions._reservations
                 if scenario == "guard_release_failed":
-                    raise system_bus.RootSystemBusError("root_worker_capacity_release_unconfirmed")
+                    raise system_bus.RootSystemBusError(
+                        "root_worker_capacity_release_unconfirmed"
+                    )
 
             monkeypatch.setattr(provider, "_lease_worker_capacity", guard)
         allocator = allocation.RuntimeAccountAllocator(provider)
         if scenario == "highest":
-            assert provider.reserve_capability_atomically(ticket.capability_binding_digest, capacity) is None
+            assert (
+                provider.reserve_capability_atomically(
+                    ticket.capability_binding_digest, capacity
+                )
+                is None
+            )
             assert sessions._reservations == {}
-            with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
+            with pytest.raises(
+                system_bus.RootSystemBusError,
+                match="root_worker_account_binding_unverified",
+            ):
                 provider.bind_allocation_ticket(replace(ticket, phase="CLAIMED"))
         provider.bind_allocation_ticket(ticket)
         if scenario == "guard_release_failed":
@@ -2567,7 +3302,10 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             assert provider._binding is None
             return
         if scenario == "highest":
-            with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
+            with pytest.raises(
+                system_bus.RootSystemBusError,
+                match="root_worker_account_binding_unverified",
+            ):
                 provider.bind_allocation_ticket(ticket)
         if scenario in {"no_capability", "gpt1_unavailable"}:
             with pytest.raises(allocation.AllocationDenied):
@@ -2578,18 +3316,29 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
         receipt = allocator.issue_lease_binding_receipt(lease, ticket, capacity)
         expected = second if scenario in {"highest", "worker_profile_renewed"} else old
         expected_profile = "GPT2" if expected is second else "GPT1"
-        with provider.lease_account_binding(allocator, lease, receipt) as (binding, reference):
+        with provider.lease_account_binding(allocator, lease, receipt) as (
+            binding,
+            reference,
+        ):
             assert binding.account_id == expected.account_id
             assert binding.profile.profile_id == expected_profile
             assert sessions.claim(expected.account_id) is None
             if scenario in {"gpt1_renewed", "worker_profile_renewed"}:
-                assert binding.registered_profile.credential_binding_id == expected.credential_binding_id
+                assert (
+                    binding.registered_profile.credential_binding_id
+                    == expected.credential_binding_id
+                )
                 assert binding.profile.credential_binding_id == renewed
-                assert lease.profile_binding_digest == provider._digest("profile", expected_profile, renewed)
+                assert lease.profile_binding_digest == provider._digest(
+                    "profile", expected_profile, renewed
+                )
         if scenario == "credential_rejected_at_expiry":
             expired_time = lease.expires_at_utc + timedelta(seconds=1)
             verification = allocator.verify_lease_binding_receipt(
-                receipt, expected_lease=lease, expected_ticket=ticket, expected_capacity_evidence=capacity,
+                receipt,
+                expected_lease=lease,
+                expected_ticket=ticket,
+                expected_capacity_evidence=capacity,
             )
             with monkeypatch.context() as expired:
                 expired.setattr(allocation, "_utc_now", lambda: expired_time)
@@ -2603,7 +3352,9 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                 with pytest.raises(system_bus._WorkerHomeNotPublished):
                     with provider.lease_account_binding(allocator, lease, receipt):
                         expired.setattr(allocation, "_utc_now", lambda: expired_time)
-                        raise system_bus._WorkerHomeNotPublished("Worker credential changed")
+                        raise system_bus._WorkerHomeNotPublished(
+                            "Worker credential changed"
+                        )
             assert not allocator._active_lease_binding_verifications
             allocator.revoke(lease, "confirmed-pre-start-rejection")
             assert allocator.revocation_confirmed(lease)
@@ -2613,72 +3364,132 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             from test_dynamic_worker_coordinator import _build_harness
 
             authority = object.__new__(system_bus.CodexUsageCredentialAuthority)
-            qualification = system_bus._OpenAIProfileQualificationInput(expected.account_id, "GPT2", "backend-fixture", False)
+            qualification = system_bus._OpenAIProfileQualificationInput(
+                expected.account_id, "GPT2", "backend-fixture", False
+            )
             home = DirectoryIdentity(2, 3, 0o40700)
             calls = []
             staged = object()
 
             def materialize(owner, entry, profile, home_fd, identity, *, mcs_pair):
                 assert owner is authority and entry == qualification
-                assert profile == system_bus.ProfileCredentialBinding("GPT2", binding.profile.credential_binding_id)
+                assert profile == system_bus.ProfileCredentialBinding(
+                    "GPT2", binding.profile.credential_binding_id
+                )
                 assert (home_fd, identity, mcs_pair) == (7, home, MCS)
                 calls.append(True)
                 return staged
 
-            monkeypatch.setattr(system_bus.CodexUsageCredentialAuthority, "_materialize_worker_auth", materialize)
-            with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
+            monkeypatch.setattr(
+                system_bus.CodexUsageCredentialAuthority,
+                "_materialize_worker_auth",
+                materialize,
+            )
+            with pytest.raises(
+                system_bus.RootSystemBusError,
+                match="root_worker_account_binding_unverified",
+            ):
                 provider.stage_worker_auth(
-                    allocator, lease, receipt, authority, (replace(qualification, fleet_account_ref=old.account_id),),
-                    7, home, mcs_pair=MCS,
+                    allocator,
+                    lease,
+                    receipt,
+                    authority,
+                    (replace(qualification, fleet_account_ref=old.account_id),),
+                    7,
+                    home,
+                    mcs_pair=MCS,
                 )
             assert not calls
-            assert provider.stage_worker_auth(
-                allocator, lease, receipt, authority,
-                (replace(
-                    qualification, fleet_account_ref=old.account_id, profile_id="GPT1",
-                    expected_backend_account_id="backend-alt",
-                ), qualification),
-                7, home, mcs_pair=MCS,
-            ) is staged
+            assert (
+                provider.stage_worker_auth(
+                    allocator,
+                    lease,
+                    receipt,
+                    authority,
+                    (
+                        replace(
+                            qualification,
+                            fleet_account_ref=old.account_id,
+                            profile_id="GPT1",
+                            expected_backend_account_id="backend-alt",
+                        ),
+                        qualification,
+                    ),
+                    7,
+                    home,
+                    mcs_pair=MCS,
+                )
+                is staged
+            )
             assert calls == [True]
 
             harness = _build_harness()
             harness.port.coordinate(harness.ticket, harness.carrier)
             (older_binding,) = harness.registry.snapshot.runtime_principals
             worker = replace(
-                older_binding, lease_binding_reference=reference, reservation_lease_binding_reference=reference,
+                older_binding,
+                lease_binding_reference=reference,
+                reservation_lease_binding_reference=reference,
             )
             pin = system_bus.WorkerPermissionReceipt("d" * 64, 413)
-            with provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin) as selected:
+            with provider.lease_worker_selection(
+                allocator, lease, receipt, worker, snapshot.generation, pin
+            ) as selected:
                 root_selection, owner = selected
                 assert root_selection.permissions == pin
                 assert root_selection.profile == owner.profile
                 assert root_selection.profile.profile_id == "GPT2"
             with monkeypatch.context() as scoped:
-                scoped.setattr(provider, "_read_usage", lambda: replace(
-                    evidence, model_invocability=replace(evidence.model_invocability, status="stale"),
-                ))
+                scoped.setattr(
+                    provider,
+                    "_read_usage",
+                    lambda: replace(
+                        evidence,
+                        model_invocability=replace(
+                            evidence.model_invocability, status="stale"
+                        ),
+                    ),
+                )
                 with (
-                    pytest.raises(system_bus.RootSystemBusError, match="root_worker_model_evidence_changed"),
-                    provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin),
+                    pytest.raises(
+                        system_bus.RootSystemBusError,
+                        match="root_worker_model_evidence_changed",
+                    ),
+                    provider.lease_worker_selection(
+                        allocator, lease, receipt, worker, snapshot.generation, pin
+                    ),
                 ):
                     pytest.fail("stale model evidence reached Root launch")
             with (
-                pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"),
-                provider.lease_worker_selection(allocator, lease, receipt, older_binding, snapshot.generation, pin),
+                pytest.raises(
+                    system_bus.RootSystemBusError,
+                    match="root_worker_account_binding_unverified",
+                ),
+                provider.lease_worker_selection(
+                    allocator, lease, receipt, older_binding, snapshot.generation, pin
+                ),
             ):
                 pytest.fail("unrelated credential lease reached Root")
         forged = replace(lease, lease_id="unissued")
-        with pytest.raises(allocation.AllocationDenied), provider.lease_account_binding(allocator, forged, receipt):
+        with (
+            pytest.raises(allocation.AllocationDenied),
+            provider.lease_account_binding(allocator, forged, receipt),
+        ):
             pytest.fail("unissued Worker lease reached the account")
-        if scenario in {"worker_exit", "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown"}:
+        if scenario in {
+            "worker_exit",
+            "worker_cleanup_failed",
+            "worker_cleanup_unconfirmed",
+            "broker_shutdown",
+        }:
             from the_hive import worktree_lifecycle as lifecycle
 
             activity = host.begin_principal_or_agent()
             finished = []
             with subprocess.Popen(
                 [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
-                stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
             ) as process:
                 stream, peer = socket.socketpair()
                 with peer, ExitStack() as channel:
@@ -2690,34 +3501,71 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                     channel.callback(os.close, group)
                     identity = os.fstat(group)
                     post = system_bus.Pid1PostStart(
-                        UNIT, INVOCATION.hex(), identity.st_dev, identity.st_ino, GENERATION, monotonic_ns(),
-                        _UID, _GID, PidfdIdentity(process.pid, _START_TICKS),
+                        UNIT,
+                        INVOCATION.hex(),
+                        identity.st_dev,
+                        identity.st_ino,
+                        GENERATION,
+                        monotonic_ns(),
+                        _UID,
+                        _GID,
+                        PidfdIdentity(process.pid, _START_TICKS),
                     )
                     thread = system_bus.NativeCodexManagedThread(
-                        "worker-fixture", AgentStartCodexSelection("gpt-5.6-luna", "low"), (), b"",
+                        "worker-fixture",
+                        AgentStartCodexSelection("gpt-5.6-luna", "low"),
+                        (),
+                        b"",
                     )
                     session = system_bus._RootManagedAgentSession(
-                        thread, post, stream, pidfd, channel.pop_all(), worker_cgroup_fd=group,
+                        thread,
+                        post,
+                        stream,
+                        pidfd,
+                        channel.pop_all(),
+                        worker_cgroup_fd=group,
                         observe_worker_family_end=lambda _deadline: process.poll() == 0,
                         worker_project_identity=(identity.st_dev, identity.st_ino),
-                        worker_permissions=system_bus.WorkerPermissionReceipt("a" * 64, 413),
+                        worker_permissions=system_bus.WorkerPermissionReceipt(
+                            "a" * 64, 413
+                        ),
                     )
                     boot_id = system_bus._control2_boot_id()
                     use = lifecycle.UseLease(
-                        "worker-use", lifecycle.WorktreeBinding(
-                            "repo:1:2", tmp_path, tmp_path, identity.st_dev, identity.st_ino, 1,
+                        "worker-use",
+                        lifecycle.WorktreeBinding(
+                            "repo:1:2",
+                            tmp_path,
+                            tmp_path,
+                            identity.st_dev,
+                            identity.st_ino,
+                            1,
                         ),
-                        "dw-" + "7" * 32, "worker-session", "worker-assignment", 2, 2,
+                        "dw-" + "7" * 32,
+                        "worker-session",
+                        "worker-assignment",
+                        2,
+                        2,
                         lifecycle.ProcessIdentity(os.getpid(), 1, boot_id),
-                        lifecycle.RuntimeProcessIdentity(process.pid, _START_TICKS, boot_id, process.pid, "a" * 64),
+                        lifecycle.RuntimeProcessIdentity(
+                            process.pid, _START_TICKS, boot_id, process.pid, "a" * 64
+                        ),
                         system_bus.WorkerServiceScopeIdentity(
-                            UNIT, f"/system.slice/{UNIT}", post.invocation_id, identity.st_dev, identity.st_ino, boot_id,
+                            UNIT,
+                            f"/system.slice/{UNIT}",
+                            post.invocation_id,
+                            identity.st_dev,
+                            identity.st_ino,
+                            boot_id,
                         ),
                         1,
                     )
 
                     def finish():
-                        assert process.poll() == 0 and not allocator.revocation_confirmed(lease)
+                        assert (
+                            process.poll() == 0
+                            and not allocator.revocation_confirmed(lease)
+                        )
                         assert sessions.claim(expected.account_id) is None
                         finished.append(True)
                         if scenario == "worker_cleanup_failed":
@@ -2726,23 +3574,53 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                             return None
                         completion = object.__new__(lifecycle.WorkerUseCompletion)
                         object.__setattr__(completion, "lease", use)
-                        object.__setattr__(completion, "_seal", lifecycle._WORKER_USE_COMPLETION_SEAL)
+                        object.__setattr__(
+                            completion, "_seal", lifecycle._WORKER_USE_COMPLETION_SEAL
+                        )
                         return completion
 
                     try:
-                        wrong_use = replace(use, runtime_process=replace(use.runtime_process, pid=process.pid + 1))
-                        with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
-                            provider.adopt_worker_session(allocator, lease, receipt, session, activity, use=wrong_use, finish=finish)
-                        confirmation = provider.adopt_worker_session(
-                            allocator, lease, receipt, session, activity, use=use, finish=finish,
+                        wrong_use = replace(
+                            use,
+                            runtime_process=replace(
+                                use.runtime_process, pid=process.pid + 1
+                            ),
                         )
-                        assert type(confirmation) is system_bus.WorkerProjectStartConfirmation
+                        with pytest.raises(
+                            system_bus.RootSystemBusError,
+                            match="root_worker_account_binding_unverified",
+                        ):
+                            provider.adopt_worker_session(
+                                allocator,
+                                lease,
+                                receipt,
+                                session,
+                                activity,
+                                use=wrong_use,
+                                finish=finish,
+                            )
+                        confirmation = provider.adopt_worker_session(
+                            allocator,
+                            lease,
+                            receipt,
+                            session,
+                            activity,
+                            use=use,
+                            finish=finish,
+                        )
+                        assert (
+                            type(confirmation)
+                            is system_bus.WorkerProjectStartConfirmation
+                        )
                         assert confirmation.principal_id == use.principal_id
                         assert confirmation.permissions == session.worker_permissions
                         assert confirmation.lease_reference == reference
                         assert sessions.claim(expected.account_id) is None
                         if scenario == "broker_shutdown":
-                            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_managed_cleanup_unconfirmed"):
+                            with pytest.raises(
+                                system_bus.RootSystemBusError,
+                                match="root_agent_managed_cleanup_unconfirmed",
+                            ):
                                 sessions.close()
                             assert process.poll() is None and not finished
                         else:
@@ -2751,14 +3629,22 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                             assert process.wait(timeout=3) == 0
                             watcher.join(timeout=3)
                             assert not watcher.is_alive() and finished == [True]
-                        assert allocator.revocation_confirmed(lease) is (scenario == "worker_exit")
+                        assert allocator.revocation_confirmed(lease) is (
+                            scenario == "worker_exit"
+                        )
                         if scenario == "worker_exit":
                             available = sessions.claim(expected.account_id)
                             assert available is not None
                             assert sessions.release(expected.account_id, available)
-                        elif scenario in {"worker_cleanup_failed", "worker_cleanup_unconfirmed"}:
+                        elif scenario in {
+                            "worker_cleanup_failed",
+                            "worker_cleanup_unconfirmed",
+                        }:
                             assert sessions.claim(expected.account_id) is None
-                            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_managed_cleanup_unconfirmed"):
+                            with pytest.raises(
+                                system_bus.RootSystemBusError,
+                                match="root_agent_managed_cleanup_unconfirmed",
+                            ):
                                 sessions.close()
                     finally:
                         session.close()
@@ -2774,23 +3660,41 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
 
 
 @pytest.mark.parametrize(
-    "outcome", (
-        "adopted", "binding_failed", "allocation_expired", "return_denied", "running_unconfirmed", "foreign_origin",
-        "exited_after_claim", "exited_after_reserve", "scope_changed",
+    "outcome",
+    (
+        "adopted",
+        "binding_failed",
+        "allocation_expired",
+        "return_denied",
+        "running_unconfirmed",
+        "foreign_origin",
+        "exited_after_claim",
+        "exited_after_reserve",
+        "scope_changed",
     ),
 )
-def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_path, monkeypatch, outcome):
+def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(
+    tmp_path, monkeypatch, outcome
+):
     from test_dynamic_worker_coordinator import _build_harness
     from the_hive import worktree_lifecycle as lifecycle
 
     root = system_bus
     harness = _build_harness()
     permission_bytes = b"granted worker permissions"
-    permissions = root.WorkerPermissionReceipt(sha256(permission_bytes).hexdigest(), len(permission_bytes))
+    permissions = root.WorkerPermissionReceipt(
+        sha256(permission_bytes).hexdigest(), len(permission_bytes)
+    )
     original = harness.projection_port.project
-    object.__setattr__(harness.projection_port, "project", lambda ticket, resolution, credentials: (
-        harness.module.WorkerStartProjection(ticket, original(ticket, resolution, credentials), permissions)
-    ))
+    object.__setattr__(
+        harness.projection_port,
+        "project",
+        lambda ticket, resolution, credentials: (
+            harness.module.WorkerStartProjection(
+                ticket, original(ticket, resolution, credentials), permissions
+            )
+        ),
+    )
     coordinate = type(harness.port).coordinate
     reserved = None
     provider = object.__new__(root._RootWorkerUsageProvider)
@@ -2804,29 +3708,43 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     request_socket = object()
     dispatcher, authority, package = object(), object(), object()
     claimed = False
-    order = root.TeamleadWorkerOrder("b5-3-request", "codex-master", harness.ticket.work_package_id, 7)
+    order = root.TeamleadWorkerOrder(
+        "b5-3-request", "codex-master", harness.ticket.work_package_id, 7
+    )
 
     def claim_order(ledger, seen_order, *, dispatcher, authority, teamlead, resolve):
         nonlocal claimed
-        assert ledger is harness.ledger and seen_order == order and teamlead == harness.teamlead
+        assert (
+            ledger is harness.ledger
+            and seen_order == order
+            and teamlead == harness.teamlead
+        )
         assert (dispatcher, authority) == (options["dispatcher"], options["authority"])
         assert resolve(package) == (harness.carrier, False)
-        assert ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.CLAIMED
+        assert (
+            ledger.read(harness.ticket.request_id).phase
+            is harness.module.SpawnPhase.CLAIMED
+        )
         claimed = True
         return harness.ticket, harness.carrier
 
     def require_scope(ledger, ticket, **binding):
         assert ledger is harness.ledger and ticket is reserved._attempt.ticket
         assert binding == dict(
-            dispatcher=dispatcher, authority=authority, repo_id=order.repo_id,
-            expected_version=order.expected_version, teamlead=harness.teamlead,
+            dispatcher=dispatcher,
+            authority=authority,
+            repo_id=order.repo_id,
+            expected_version=order.expected_version,
+            teamlead=harness.teamlead,
             running=ticket.phase is harness.module.SpawnPhase.RUNNING,
         )
         if outcome == "scope_changed":
             raise root.SpawnDenied("teamlead assignment scope changed")
 
     monkeypatch.setattr(type(harness.ledger), "claim_teamlead_order", claim_order)
-    monkeypatch.setattr(type(harness.ledger), "require_current_teamlead_assignment", require_scope)
+    monkeypatch.setattr(
+        type(harness.ledger), "require_current_teamlead_assignment", require_scope
+    )
 
     def reserve(port, ticket, resolution):
         nonlocal reserved
@@ -2839,7 +3757,11 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     monkeypatch.setattr(type(harness.port), "coordinate", reserve)
 
     def require_origin(teamlead_id, seen_origin, origin_fd):
-        assert (teamlead_id, seen_origin, origin_fd) == (harness.teamlead.principal_id, origin, 12)
+        assert (teamlead_id, seen_origin, origin_fd) == (
+            harness.teamlead.principal_id,
+            origin,
+            12,
+        )
         if (
             outcome == "foreign_origin"
             or (outcome == "exited_after_claim" and claimed)
@@ -2851,27 +3773,48 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     def lease_order(channel, teamlead_id, *, deadline_ns):
         assert channel is request_socket and deadline_ns == 500
         require_origin(teamlead_id, origin, 12)
-        yield root._AcceptedWorkerOrder(order, teamlead_id, origin, 12, provider._sessions)
+        yield root._AcceptedWorkerOrder(
+            order, teamlead_id, origin, 12, provider._sessions
+        )
 
     provider._sessions = SimpleNamespace(
-        _host=host, require_teamlead_origin=require_origin, lease_worker_order=lease_order,
+        _host=host,
+        require_teamlead_origin=require_origin,
+        lease_worker_order=lease_order,
     )
     bound_use = lifecycle.UseLease(
-        "worker-use", lifecycle.WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 8, 1),
-        provider._principal_id, "worker-session", harness.ticket.work_package_id, 2, 2,
-        lifecycle._current_process_identity(), None, None, 1,
+        "worker-use",
+        lifecycle.WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 8, 1),
+        provider._principal_id,
+        "worker-session",
+        harness.ticket.work_package_id,
+        2,
+        2,
+        lifecycle._current_process_identity(),
+        None,
+        None,
+        1,
     )
 
     @contextmanager
     def selection(self, allocator, lease, receipt, worker, generation, pin):
-        assert self is provider and allocator is harness.allocator and pin == permissions
+        assert (
+            self is provider and allocator is harness.allocator and pin == permissions
+        )
         account = reserved._attempt.lease_binding
         assert (lease, receipt) == (account.lease, account.receipt)
         assert generation == harness.registry.snapshot.generation
         profile = root.ProfileBinding("GPT1", "hmac-sha256:" + "a" * 64)
-        yield root._PreparedRootWorkerSelection(
-            worker, generation, pin, profile, worker.lease_binding_reference,
-        ), None
+        yield (
+            root._PreparedRootWorkerSelection(
+                worker,
+                generation,
+                pin,
+                profile,
+                worker.lease_binding_reference,
+            ),
+            None,
+        )
         if outcome in {"allocation_expired", "return_denied"}:
             raise root.AllocationDenied("runtime account allocation denied")
 
@@ -2883,15 +3826,42 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         receiver = object()
         forwarded = []
         binding = PendingStartBinding(
-            None, selected.registry_generation, bound_use.principal_id, SimpleNamespace(mcs_pair="c1,c9"),
-            None, "prepared", 0, 0, None, None,
+            None,
+            selected.registry_generation,
+            bound_use.principal_id,
+            SimpleNamespace(mcs_pair="c1,c9"),
+            None,
+            "prepared",
+            0,
+            0,
+            None,
+            None,
         )
         runner_units = object()
-        prepared, project, workspace, plan_entries = object(), object(), object(), object()
+        prepared, project, workspace, plan_entries = (
+            object(),
+            object(),
+            object(),
+            object(),
+        )
 
         def send(channel, lease, owner_fd, receiver_fd, home_pin, plan, *, deadline_ns):
-            assert (channel, lease, owner_fd, receiver_fd, home_pin, plan, deadline_ns) == (
-                receiver, bound_use, 41, 42, b"owner home pin", permission_bytes, 500,
+            assert (
+                channel,
+                lease,
+                owner_fd,
+                receiver_fd,
+                home_pin,
+                plan,
+                deadline_ns,
+            ) == (
+                receiver,
+                bound_use,
+                41,
+                42,
+                b"owner home pin",
+                permission_bytes,
+                500,
             )
             forwarded.append(lease)
 
@@ -2901,7 +3871,11 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
 
         def bind_prepared(raw, lease, pending, selected_host, selected_runner):
             assert (raw, lease, pending, selected_host, selected_runner) == (
-                b"prepared for this lease", bound_use, binding, host, runner_units,
+                b"prepared for this lease",
+                bound_use,
+                binding,
+                host,
+                runner_units,
             )
             return prepared, project
 
@@ -2914,12 +3888,17 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
                 yield receiver, 42
 
             scoped.setattr(root, "_lease_worker_project_receiver", project_receiver)
-            scoped.setattr(boot_owner, "_encode_worker_project_home", lambda _binding, _home: b"owner home pin")
+            scoped.setattr(
+                boot_owner,
+                "_encode_worker_project_home",
+                lambda _binding, _home: b"owner home pin",
+            )
             scoped.setattr(root, "send_worker_project_handoff", send)
             scoped.setattr(root, "receive_worker_project_prepared", receive)
             scoped.setattr(root, "_bind_worker_project_prepared", bind_prepared)
             scoped.setattr(
-                fleet_worker_project_permissions, "_decode_worker_permission_plan",
+                fleet_worker_project_permissions,
+                "_decode_worker_permission_plan",
                 lambda raw, lease, pair: plan_entries,
             )
 
@@ -2932,40 +3911,77 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
                 return workspace
 
             scoped.setattr(root, "lease_worker_project_mount", mount_view)
-            scoped.setattr(root.NativeWorkerWorkspace, "from_project_view", workspace_for_view)
-            options = dict(binding=binding, host=host, runner_units=runner_units, runtime_fd=43, deadline_ns=500)
-            with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
-                proof.handoff_project(replace(bound_use, assignment_id="other"), 41, permission_bytes, **options)
-            with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
+            scoped.setattr(
+                root.NativeWorkerWorkspace, "from_project_view", workspace_for_view
+            )
+            options = dict(
+                binding=binding,
+                host=host,
+                runner_units=runner_units,
+                runtime_fd=43,
+                deadline_ns=500,
+            )
+            with pytest.raises(
+                root.RootSystemBusError, match="root_worker_project_start_unverified"
+            ):
+                proof.handoff_project(
+                    replace(bound_use, assignment_id="other"),
+                    41,
+                    permission_bytes,
+                    **options,
+                )
+            with pytest.raises(
+                root.RootSystemBusError, match="root_worker_project_start_unverified"
+            ):
                 proof.handoff_project(bound_use, 41, b"wrong plan", **options)
             assert not forwarded
-            assert proof.handoff_project(bound_use, 41, permission_bytes, **options) == (prepared, (project, workspace))
+            assert proof.handoff_project(
+                bound_use, 41, permission_bytes, **options
+            ) == (prepared, (project, workspace))
             assert forwarded == [bound_use]
         calls.append("launch")
         handoff["activity"] = activity
         worker = selected.principal
         thread = root.NativeCodexManagedThread(
-            "worker-fixture", AgentStartCodexSelection(worker.model, worker.reasoning), (), b"",
+            "worker-fixture",
+            AgentStartCodexSelection(worker.model, worker.reasoning),
+            (),
+            b"",
         )
         resources = ExitStack()
         resources.callback(calls.append, "closed")
 
         def submit_task():
-            assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.RUNNING
+            assert (
+                harness.ledger.read(harness.ticket.request_id).phase
+                is harness.module.SpawnPhase.RUNNING
+            )
             proof.require_current(running=True)
             calls.append("submit")
 
         session = root._RootManagedAgentSession(
-            thread, object(), object(), 10, resources,
-            worker_cgroup_fd=11, worker_permissions=permissions, submit_worker_task=submit_task,
+            thread,
+            object(),
+            object(),
+            10,
+            resources,
+            worker_cgroup_fd=11,
+            worker_permissions=permissions,
+            submit_worker_task=submit_task,
         )
         if outcome in {"allocation_expired", "return_denied"}:
+
             def return_project(*, recover_quarantined):
                 assert recover_quarantined is True
-                assert harness.ledger.read(harness.ticket.request_id).phase is root.SpawnPhase.QUARANTINED
+                assert (
+                    harness.ledger.read(harness.ticket.request_id).phase
+                    is root.SpawnPhase.QUARANTINED
+                )
                 calls.append("returned")
                 if outcome == "return_denied":
-                    raise root.RootSystemBusError("root_worker_project_return_unverified")
+                    raise root.RootSystemBusError(
+                        "root_worker_project_return_unverified"
+                    )
                 return lifecycle.WorkerUseCompletion._issue(bound_use)
 
             session.stream = SimpleNamespace(shutdown=lambda _: None)
@@ -2989,22 +4005,35 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         handoff["finish"] = finish
         worker = harness.port.granted_worker(reserved)
         return root.WorkerProjectStartConfirmation._issue(
-            worker.principal_id, worker.lease_binding_reference, permissions,
+            worker.principal_id,
+            worker.lease_binding_reference,
+            permissions,
         )
 
-    monkeypatch.setattr(root._RootWorkerUsageProvider, "lease_worker_selection", selection)
+    monkeypatch.setattr(
+        root._RootWorkerUsageProvider, "lease_worker_selection", selection
+    )
     monkeypatch.setattr(root._RootWorkerUsageProvider, "adopt_worker_session", adopt)
     if outcome == "running_unconfirmed":
         advance = harness.module.DynamicWorkerPreStartPortV1.advance_start
 
         def decline_running(self, receipt, phase, **options):
-            return False if phase is harness.module.SpawnPhase.RUNNING else advance(self, receipt, phase, **options)
+            return (
+                False
+                if phase is harness.module.SpawnPhase.RUNNING
+                else advance(self, receipt, phase, **options)
+            )
 
-        monkeypatch.setattr(harness.module.DynamicWorkerPreStartPortV1, "advance_start", decline_running)
+        monkeypatch.setattr(
+            harness.module.DynamicWorkerPreStartPortV1, "advance_start", decline_running
+        )
 
     def finish(use):
         assert use is bound_use
-        assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.RUNNING
+        assert (
+            harness.ledger.read(harness.ticket.request_id).phase
+            is harness.module.SpawnPhase.RUNNING
+        )
         calls.append("finish")
         proof = object.__new__(lifecycle.WorkerUseCompletion)
         object.__setattr__(proof, "_seal", lifecycle._WORKER_USE_COMPLETION_SEAL)
@@ -3012,13 +4041,20 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         return proof
 
     def retire(worker, proof, *, recover_quarantined=False):
-        assert worker.principal_id == provider._principal_id and proof.confirms(bound_use)
-        phase = root.SpawnPhase.QUARANTINED if recover_quarantined else root.SpawnPhase.STOPPED
+        assert worker.principal_id == provider._principal_id and proof.confirms(
+            bound_use
+        )
+        phase = (
+            root.SpawnPhase.QUARANTINED
+            if recover_quarantined
+            else root.SpawnPhase.STOPPED
+        )
         assert harness.ledger.read(harness.ticket.request_id).phase is phase
         calls.append("retired")
 
     provider._registry = SimpleNamespace(retire_completed_worker=retire)
     if outcome in {"allocation_expired", "return_denied"}:
+
         def revoke(allocator, lease, reason):
             assert allocator is harness.allocator
             assert lease is reserved._attempt.lease_binding.lease
@@ -3026,7 +4062,11 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             calls.append("revoked")
 
         monkeypatch.setattr(type(harness.allocator), "revoke", revoke)
-        monkeypatch.setattr(type(harness.allocator), "revocation_confirmed", lambda *_: calls[-1] == "revoked")
+        monkeypatch.setattr(
+            type(harness.allocator),
+            "revocation_confirmed",
+            lambda *_: calls[-1] == "revoked",
+        )
 
     def prepare(_receipt):
         assert outcome not in {"exited_after_reserve", "scope_changed"}
@@ -3042,22 +4082,40 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
 
     monkeypatch.setattr(provider, "coordinator", coordinator)
     options = dict(
-        request_socket=request_socket, deadline_ns=500, dispatcher=dispatcher, authority=authority, resolve=resolve,
-        delegable_classes=frozenset({"worker.research"}), issue_capacity=lambda _offer: None,
-        projection=harness.projection_port, home=harness.home_port,
-        prepare=prepare, launch=launch, bind_use=bind, finish_use=finish,
+        request_socket=request_socket,
+        deadline_ns=500,
+        dispatcher=dispatcher,
+        authority=authority,
+        resolve=resolve,
+        delegable_classes=frozenset({"worker.research"}),
+        issue_capacity=lambda _offer: None,
+        projection=harness.projection_port,
+        home=harness.home_port,
+        prepare=prepare,
+        launch=launch,
+        bind_use=bind,
+        finish_use=finish,
     )
     if outcome in {"foreign_origin", "exited_after_claim"}:
-        with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
+        with pytest.raises(
+            root.RootSystemBusError, match="root_worker_requester_unverified"
+        ):
             provider.start_worker(harness.teamlead, **options)
-        expected = harness.module.SpawnPhase.DENIED if claimed else harness.module.SpawnPhase.CLAIMED
+        expected = (
+            harness.module.SpawnPhase.DENIED
+            if claimed
+            else harness.module.SpawnPhase.CLAIMED
+        )
         assert harness.ledger.read(harness.ticket.request_id).phase is expected
         assert reserved is None
         assert not calls
         return
     result = provider.start_worker(harness.teamlead, **options)
     if outcome in {"exited_after_reserve", "scope_changed"}:
-        assert result == {"status": "not_started", "reason": "dynamic_worker_prepare_failed"}
+        assert result == {
+            "status": "not_started",
+            "reason": "dynamic_worker_prepare_failed",
+        }
         assert not calls
         return
     if outcome == "binding_failed":
@@ -3065,7 +4123,14 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         assert calls == ["launch", "bind", "closed"]
     elif outcome == "allocation_expired":
         assert result["status"] == "quarantined"
-        assert calls == ["launch", "stopped", "closed", "returned", "retired", "revoked"]
+        assert calls == [
+            "launch",
+            "stopped",
+            "closed",
+            "returned",
+            "retired",
+            "revoked",
+        ]
     elif outcome == "return_denied":
         assert result["status"] == "quarantined"
         assert calls == ["launch", "stopped", "closed", "returned"]
@@ -3074,22 +4139,41 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             if outcome == "adopted":
                 assert result["status"] == "started"
                 handoff["finish"]()
-                assert calls == ["launch", "bind", "adopt", "submit", "finish", "retired"]
+                assert calls == [
+                    "launch",
+                    "bind",
+                    "adopt",
+                    "submit",
+                    "finish",
+                    "retired",
+                ]
             else:
                 assert result["status"] == "quarantined"
-                with pytest.raises(root.RootSystemBusError, match="root_agent_managed_cleanup_unconfirmed"):
+                with pytest.raises(
+                    root.RootSystemBusError,
+                    match="root_agent_managed_cleanup_unconfirmed",
+                ):
                     handoff["finish"]()
                 assert calls == ["launch", "bind", "adopt"]
         finally:
             host.end_principal_or_agent(handoff["activity"])
 
 
-@pytest.mark.parametrize("mode", ("verified", "foreign_peer", "wrong_unit", "restarted", "restarted_after_reply"))
-def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monkeypatch, mode):
+@pytest.mark.parametrize(
+    "mode",
+    ("verified", "foreign_peer", "wrong_unit", "restarted", "restarted_after_reply"),
+)
+def test_worker_project_receiver_matches_the_current_pid1_service(
+    tmp_path, monkeypatch, mode
+):
     root = system_bus
     pid = os.getpid()
     initial = root._Pid1ServiceObservation(
-        "/org/freedesktop/systemd1/unit/native", "a" * 32, pid, f"/system.slice/{root._NATIVE_MCP_UNIT}", 100,
+        "/org/freedesktop/systemd1/unit/native",
+        "a" * 32,
+        pid,
+        f"/system.slice/{root._NATIVE_MCP_UNIT}",
+        100,
     )
     observations = []
     checked = []
@@ -3114,15 +4198,27 @@ def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monk
 
     bus = SimpleNamespace(call_blocking=lambda *_args, **_kw: ":1.3")
     observer = SimpleNamespace(
-        _process=process, _check_owner=lambda _: None, _service=observe, _check_pidfd_unit=check_unit,
+        _process=process,
+        _check_owner=lambda _: None,
+        _service=observe,
+        _check_pidfd_unit=check_unit,
     )
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(root, "ROOT_WORKER_PROJECT_SOCKET", "project.sock")
-    monkeypatch.setattr(root._RootAgentStartAttempt, "_lease_native_system_bus", lambda: nullcontext(bus))
-    monkeypatch.setattr(root, "_Pid1StartObserver", lambda *_args: observer)
-    monkeypatch.setattr(root._ConnectedSeqpacketSocketOptions, "selinux_enforcing", lambda _options: True)
     monkeypatch.setattr(
-        root._ConnectedSeqpacketSocketOptions, "peer_credentials",
+        root._RootAgentStartAttempt,
+        "_lease_native_system_bus",
+        lambda: nullcontext(bus),
+    )
+    monkeypatch.setattr(root, "_Pid1StartObserver", lambda *_args: observer)
+    monkeypatch.setattr(
+        root._ConnectedSeqpacketSocketOptions,
+        "selinux_enforcing",
+        lambda _options: True,
+    )
+    monkeypatch.setattr(
+        root._ConnectedSeqpacketSocketOptions,
+        "peer_credentials",
         lambda _options: (pid + (mode == "foreign_peer"), 0, 0),
     )
     monkeypatch.setattr(root, "_require_project_owner_peer", lambda _connection: None)
@@ -3133,7 +4229,9 @@ def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monk
             listener.listen(1)
 
             def invoke():
-                with root._lease_worker_project_receiver(deadline_ns=monotonic_ns() + 2_000_000_000) as (channel, fd):
+                with root._lease_worker_project_receiver(
+                    deadline_ns=monotonic_ns() + 2_000_000_000
+                ) as (channel, fd):
                     assert channel.getpeername() == "project.sock"
                     assert root.pidfs_identity(fd) == root.pidfs_identity(known_pidfd)
                     receipts.append((channel, fd))
@@ -3142,7 +4240,10 @@ def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monk
                 invoke()
                 assert len(checked) == 2
             else:
-                with pytest.raises(root.RootSystemBusError, match="root_worker_project_receiver_unverified"):
+                with pytest.raises(
+                    root.RootSystemBusError,
+                    match="root_worker_project_receiver_unverified",
+                ):
                     invoke()
                 assert len(checked) == (1 if mode == "restarted_after_reply" else 0)
             for channel, fd in receipts:
@@ -3153,8 +4254,12 @@ def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monk
         os.close(known_pidfd)
 
 
-@pytest.mark.parametrize("process_end,family_end", [(True, True), (False, False), (True, False)])
-def test_worker_watch_requires_runtime_end_after_readback_disconnect(monkeypatch, process_end, family_end):
+@pytest.mark.parametrize(
+    "process_end,family_end", [(True, True), (False, False), (True, False)]
+)
+def test_worker_watch_requires_runtime_end_after_readback_disconnect(
+    monkeypatch, process_end, family_end
+):
     root = system_bus
     activity = object()
     events = []
@@ -3194,7 +4299,10 @@ def test_worker_watch_requires_runtime_end_after_readback_disconnect(monkeypatch
             expected.extend(("return", activity))
         assert events == expected
         assert ("account" in sessions._watchers) is not family_end
-        assert [type(error) for error in errors[:2]] == [root.NativeCodexReadbackError, BrokenPipeError]
+        assert [type(error) for error in errors[:2]] == [
+            root.NativeCodexReadbackError,
+            BrokenPipeError,
+        ]
         assert len(errors) == (2 if family_end else 3)
     finally:
         sessions._watchers.clear()
@@ -3202,10 +4310,22 @@ def test_worker_watch_requires_runtime_end_after_readback_disconnect(monkeypatch
 
 
 @pytest.mark.parametrize(
-    "mode", ("authorized", "deadline", "future_deadline", "expired", "request_id",
-             "foreign_sender", "oversize", "permissive", "no_passcred"),
+    "mode",
+    (
+        "authorized",
+        "deadline",
+        "future_deadline",
+        "expired",
+        "request_id",
+        "foreign_sender",
+        "oversize",
+        "permissive",
+        "no_passcred",
+    ),
 )
-def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypatch, mode):
+def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(
+    monkeypatch, mode
+):
     from the_hive import fleet_worker_order_ingress as ingress
 
     root = system_bus
@@ -3223,11 +4343,16 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
 
     monkeypatch.setattr(sessions, "require_teamlead_origin", require)
     monkeypatch.setattr(
-        root._NativePid1ProcessOperations, "selinux_enforcing", lambda self: mode != "permissive",
+        root._NativePid1ProcessOperations,
+        "selinux_enforcing",
+        lambda self: mode != "permissive",
     )
     tx, rx = socket.socketpair(type=socket.SOCK_SEQPACKET)
     order = root.TeamleadWorkerOrder(
-        "worker-request" if mode == "request_id" else "1" * 32, "codex-master", "workpackage-one", 7,
+        "worker-request" if mode == "request_id" else "1" * 32,
+        "codex-master",
+        "workpackage-one",
+        7,
     )
     now = monotonic_ns()
     maximum_deadline = now + 5_000_000_000
@@ -3242,29 +4367,50 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
                 rx.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             if mode == "foreign_sender":
                 subprocess.run(
-                    [sys.executable, "-c", "import os,sys; os.write(int(sys.argv[1]), b'foreign order')", str(tx.fileno())],
-                    pass_fds=(tx.fileno(),), check=True,
+                    [
+                        sys.executable,
+                        "-c",
+                        "import os,sys; os.write(int(sys.argv[1]), b'foreign order')",
+                        str(tx.fileno()),
+                    ],
+                    pass_fds=(tx.fileno(),),
+                    check=True,
                 )
             else:
                 packet = order.encode()
                 if requested_deadline is not None:
-                    packet = ingress._DEADLINE_HEADER.pack(ingress._DEADLINE_MARKER, requested_deadline) + packet
+                    packet = (
+                        ingress._DEADLINE_HEADER.pack(
+                            ingress._DEADLINE_MARKER, requested_deadline
+                        )
+                        + packet
+                    )
                 if mode == "oversize":
                     packet = b"x" * (ingress.WORKER_ORDER_PACKET_MAX_BYTES + 1)
                 tx.send(packet)
-            lease = sessions.lease_worker_order(rx, principal, deadline_ns=maximum_deadline)
+            lease = sessions.lease_worker_order(
+                rx, principal, deadline_ns=maximum_deadline
+            )
             if mode in {"authorized", "deadline", "future_deadline"}:
                 with lease as request:
                     assert request.order == order and request.peer.pid == os.getpid()
                     assert checked == [request.pidfd, request.pidfd]
                     assert not os.get_inheritable(request.pidfd)
-                    assert request.deadline_ns == min(requested_deadline or maximum_deadline, maximum_deadline)
+                    assert request.deadline_ns == min(
+                        requested_deadline or maximum_deadline, maximum_deadline
+                    )
             else:
-                with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
+                with pytest.raises(
+                    root.RootSystemBusError, match="root_worker_requester_unverified"
+                ):
                     with lease:
                         pytest.fail("unverified Worker order admitted")
                 assert len(checked) == (
-                    0 if mode in {"permissive", "no_passcred"} else 2 if mode in {"request_id", "expired"} else 1
+                    0
+                    if mode in {"permissive", "no_passcred"}
+                    else 2
+                    if mode in {"request_id", "expired"}
+                    else 1
                 )
             for fd in set(checked):
                 with pytest.raises(OSError, match="Bad file descriptor"):
@@ -3273,25 +4419,44 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
         sessions.close()
 
 
-@pytest.mark.parametrize("drift", (None, "principal", "pidfd", "cgroup", "inode", "label", "peer_exited"))
-def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch, drift):
+@pytest.mark.parametrize(
+    "drift", (None, "principal", "pidfd", "cgroup", "inode", "label", "peer_exited")
+)
+def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(
+    monkeypatch, drift
+):
     root = system_bus
     sessions = root._RootManagedPoolSessions(reconciled_host())
     principal = "tl-" + "7" * 32
     identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
     peer = root.GatewaySocketPeer(18, 65534, 65534, 1, 3)
     post = root.Pid1PostStart(
-        UNIT, INVOCATION.hex(), 5, 6, GENERATION, monotonic_ns(),
-        peer.uid, peer.gid, PidfdIdentity(17, _START_TICKS),
+        UNIT,
+        INVOCATION.hex(),
+        5,
+        6,
+        GENERATION,
+        monotonic_ns(),
+        peer.uid,
+        peer.gid,
+        PidfdIdentity(17, _START_TICKS),
     )
     session = root._RootManagedAgentSession(
-        object(), post, object(), 12, ExitStack(), teamlead_identity=identity,
+        object(),
+        post,
+        object(),
+        12,
+        ExitStack(),
+        teamlead_identity=identity,
         teamlead_scope=("codex-master", "queen-codex-master"),
     )
     sessions._watchers["account"] = (object(), session)
     group = f"/system.slice/{UNIT}"
     observed = root._Pid1StartProcObservation(
-        19, peer.uid, peer.gid, "/system.slice/foreign.service" if drift == "cgroup" else group,
+        19,
+        peer.uid,
+        peer.gid,
+        "/system.slice/foreign.service" if drift == "cgroup" else group,
     )
     pidfd_reads = []
 
@@ -3309,11 +4474,14 @@ def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch
         cgroup_identity=lambda fd: (5, 7 if drift == "inode" else 6),
         read_proc_label=lambda fd: (
             b"system_u:system_r:the_hive_agent_t:s0:c0,c1023"
-            if drift == "label" else f"system_u:system_r:the_hive_agent_t:s0:{MCS}".encode()
+            if drift == "label"
+            else f"system_u:system_r:the_hive_agent_t:s0:{MCS}".encode()
         ),
     )
     monkeypatch.setattr(root, "_require_control2_pidfd", require_pidfd)
-    monkeypatch.setattr(root, "pidfs_identity", lambda fd: (1, 4 if drift == "pidfd" else 3))
+    monkeypatch.setattr(
+        root, "pidfs_identity", lambda fd: (1, 4 if drift == "pidfd" else 3)
+    )
     monkeypatch.setattr(root, "_NativePid1ProcessOperations", lambda: process)
     try:
         requester = "tl-" + "8" * 32 if drift == "principal" else principal
@@ -3321,7 +4489,10 @@ def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch
             with pytest.raises(root.RootSystemBusError):
                 sessions.require_teamlead_origin(requester, peer, 11)
         else:
-            assert sessions.require_teamlead_origin(requester, peer, 11) == session.teamlead_scope
+            assert (
+                sessions.require_teamlead_origin(requester, peer, 11)
+                == session.teamlead_scope
+            )
             assert pidfd_reads == [(11, peer.pid), (12, post.main_process.pid)] * 2
             assert sessions._identify_worker_order_teamlead(peer, 11) == requester
     finally:
@@ -3330,7 +4501,9 @@ def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch
 
 
 @pytest.mark.parametrize("existing_ticket", (False, True))
-def test_native_worker_order_requires_a_fresh_claim_to_report_not_started(monkeypatch, capsys, existing_ticket):
+def test_native_worker_order_requires_a_fresh_claim_to_report_not_started(
+    monkeypatch, capsys, existing_ticket
+):
     from the_hive.worker_model_resolution import WorkerPoolUnavailable
 
     root = system_bus
@@ -3342,7 +4515,10 @@ def test_native_worker_order_requires_a_fresh_claim_to_report_not_started(monkey
     origin = root.GatewaySocketPeer(18, 65534, 65534, 1, 3)
     package = object()
     approval = SimpleNamespace(
-        worker_id=provider._principal_id, profile_usage_accounts=(), teamlead=object(), package=package,
+        worker_id=provider._principal_id,
+        profile_usage_accounts=(),
+        teamlead=object(),
+        package=package,
     )
     requester_checks = []
 
@@ -3355,43 +4531,69 @@ def test_native_worker_order_requires_a_fresh_claim_to_report_not_started(monkey
         return approval
 
     provider._sessions = SimpleNamespace(
-        require_teamlead_origin=require_origin, read_worker_assignment=read_assignment,
+        require_teamlead_origin=require_origin,
+        read_worker_assignment=read_assignment,
     )
-    accepted = root._AcceptedWorkerOrder(order, principal, origin, 12, provider._sessions)
+    accepted = root._AcceptedWorkerOrder(
+        order, principal, origin, 12, provider._sessions
+    )
 
     def read_ticket(request_id):
         assert request_id == root.teamlead_assignment_request_id(order.request_id)
         return object() if existing_ticket else None
 
     def unexpected(*_args, **_kwargs):
-        pytest.fail("No assignment, capacity request or launch is allowed without a pool offer")
+        pytest.fail(
+            "No assignment, capacity request or launch is allowed without a pool offer"
+        )
 
     ledger = SimpleNamespace(read=read_ticket, _insert_teamlead_assignment=unexpected)
-    monkeypatch.setattr(provider, "coordinator", lambda *_args, **_kwargs: SimpleNamespace(ledger=ledger))
-    monkeypatch.setattr(provider, "_require_worker_teamlead_enabled", lambda source: None)
+    monkeypatch.setattr(
+        provider,
+        "coordinator",
+        lambda *_args, **_kwargs: SimpleNamespace(ledger=ledger),
+    )
+    monkeypatch.setattr(
+        provider, "_require_worker_teamlead_enabled", lambda source: None
+    )
 
     def resolve(seen_package):
         assert seen_package is package
         raise WorkerPoolUnavailable("worker_pool_selection_unavailable")
 
     args = dict(
-        accepted_order=accepted, deadline_ns=500, resolve=resolve, delegable_classes=frozenset({"arbeitsbiene"}),
-        issue_capacity=unexpected, projection=object(), home=object(), prepare=unexpected, launch=unexpected,
+        accepted_order=accepted,
+        deadline_ns=500,
+        resolve=resolve,
+        delegable_classes=frozenset({"arbeitsbiene"}),
+        issue_capacity=unexpected,
+        projection=object(),
+        home=object(),
+        prepare=unexpected,
+        launch=unexpected,
     )
     if existing_ticket:
-        with pytest.raises(WorkerPoolUnavailable, match="worker_pool_selection_unavailable"):
+        with pytest.raises(
+            WorkerPoolUnavailable, match="worker_pool_selection_unavailable"
+        ):
             provider.start_worker(**args)
         assert capsys.readouterr().err == ""
     else:
         assert provider.start_worker(**args) == {
-            "status": "not_started", "reason": "worker_pool_selection_unavailable",
+            "status": "not_started",
+            "reason": "worker_pool_selection_unavailable",
         }
-        assert capsys.readouterr().err == "HIVE_CONTROL2_FAILURE worker_pool_selection_unavailable\n"
+        assert (
+            capsys.readouterr().err
+            == "HIVE_CONTROL2_FAILURE worker_pool_selection_unavailable\n"
+        )
     assert requester_checks == [principal, principal]
 
 
 @pytest.mark.parametrize("rolled_back", (False, True))
-def test_native_worker_disk_denial_requires_confirmed_rollback(monkeypatch, rolled_back):
+def test_native_worker_disk_denial_requires_confirmed_rollback(
+    monkeypatch, rolled_back
+):
     root = system_bus
     provider = object.__new__(root._RootWorkerUsageProvider)
     provider._principal_id = "dw-" + "7" * 32
@@ -3401,15 +4603,20 @@ def test_native_worker_disk_denial_requires_confirmed_rollback(monkeypatch, roll
     origin = root.GatewaySocketPeer(18, 65534, 65534, 1, 3)
     teamlead, package, resolution = object(), object(), object()
     approval = SimpleNamespace(
-        worker_id=provider._principal_id, profile_usage_accounts=(), teamlead=teamlead,
-        package=package, topic_digest="sha256:" + "2" * 64,
+        worker_id=provider._principal_id,
+        profile_usage_accounts=(),
+        teamlead=teamlead,
+        package=package,
+        topic_digest="sha256:" + "2" * 64,
     )
     requester_checks = []
     provider._sessions = SimpleNamespace(
         require_teamlead_origin=lambda *_: requester_checks.append(True),
         read_worker_assignment=lambda *_, **_options: approval,
     )
-    accepted = root._AcceptedWorkerOrder(order, principal, origin, 12, provider._sessions)
+    accepted = root._AcceptedWorkerOrder(
+        order, principal, origin, 12, provider._sessions
+    )
     request_id = root.teamlead_assignment_request_id(order.request_id)
     ticket = SimpleNamespace(request_id=request_id, ticket_id="ticket", fence_epoch=1)
 
@@ -3421,29 +4628,44 @@ def test_native_worker_disk_denial_requires_confirmed_rollback(monkeypatch, roll
             raise root.DynamicWorkerCoordinatorDenied("not coordinated") from error
 
     def unexpected(*_args, **_kwargs):
-        pytest.fail("A Worker must not start after the project owner refuses its worktree")
+        pytest.fail(
+            "A Worker must not start after the project owner refuses its worktree"
+        )
 
     def read_ticket(seen_request_id):
         assert seen_request_id == request_id
         return SimpleNamespace(
-            ticket_id=ticket.ticket_id, fence_epoch=ticket.fence_epoch,
-            phase=root.SpawnPhase.ROLLED_BACK if rolled_back else root.SpawnPhase.QUARANTINED,
+            ticket_id=ticket.ticket_id,
+            fence_epoch=ticket.fence_epoch,
+            phase=root.SpawnPhase.ROLLED_BACK
+            if rolled_back
+            else root.SpawnPhase.QUARANTINED,
         )
 
     ledger = SimpleNamespace(
-        read=read_ticket, _insert_teamlead_assignment=lambda *_: (ticket, resolution),
+        read=read_ticket,
+        _insert_teamlead_assignment=lambda *_: (ticket, resolution),
     )
-    coordinator = SimpleNamespace(teamlead=teamlead, ledger=ledger, coordinate=coordinate)
+    coordinator = SimpleNamespace(
+        teamlead=teamlead, ledger=ledger, coordinate=coordinate
+    )
     monkeypatch.setattr(provider, "coordinator", lambda *_, **_options: coordinator)
     monkeypatch.setattr(provider, "_require_worker_teamlead_enabled", lambda _: None)
     args = dict(
-        accepted_order=accepted, deadline_ns=500, resolve=lambda _: (resolution, False),
-        delegable_classes=frozenset({"arbeitsbiene"}), issue_capacity=unexpected,
-        projection=object(), home=object(), prepare=unexpected, launch=unexpected,
+        accepted_order=accepted,
+        deadline_ns=500,
+        resolve=lambda _: (resolution, False),
+        delegable_classes=frozenset({"arbeitsbiene"}),
+        issue_capacity=unexpected,
+        projection=object(),
+        home=object(),
+        prepare=unexpected,
+        launch=unexpected,
     )
     if rolled_back:
         assert provider.start_worker(**args) == {
-            "status": "not_started", "reason": "worktree_disk_reserve_unavailable",
+            "status": "not_started",
+            "reason": "worktree_disk_reserve_unavailable",
         }
         assert len(requester_checks) == 4
     else:
@@ -3459,17 +4681,27 @@ def test_worker_origin_pidfd_survives_order_acknowledgement():
             ingress_pidfd = os.pidfd_open(os.getpid())
             ingress_lifetime.callback(os.close, ingress_pidfd)
             peer = root.GatewaySocketPeer(
-                os.getpid(), os.getuid(), os.getgid(), *root.pidfs_identity(ingress_pidfd),
+                os.getpid(),
+                os.getuid(),
+                os.getgid(),
+                *root.pidfs_identity(ingress_pidfd),
             )
-            order = root.TeamleadWorkerOrder("1" * 32, "codex-master", "workpackage-one", 7)
-            request = root._AcceptedWorkerOrder(order, "tl-" + "7" * 32, peer, ingress_pidfd, None)
+            order = root.TeamleadWorkerOrder(
+                "1" * 32, "codex-master", "workpackage-one", 7
+            )
+            request = root._AcceptedWorkerOrder(
+                order, "tl-" + "7" * 32, peer, ingress_pidfd, None
+            )
             retained = request.retain_origin(dispatch_lifetime)
             session_lifetime.callback(dispatch_lifetime.pop_all().close)
 
         assert retained.peer is peer
         assert retained.order is order
         assert retained.pidfd != request.pidfd
-        assert root.pidfs_identity(retained.pidfd) == (peer.pidfs_device, peer.pidfs_inode)
+        assert root.pidfs_identity(retained.pidfd) == (
+            peer.pidfs_device,
+            peer.pidfs_inode,
+        )
         root._require_control2_pidfd(retained.pidfd, peer.pid)
         with pytest.raises(OSError) as closed:
             os.fstat(request.pidfd)
@@ -3481,7 +4713,9 @@ def test_worker_origin_pidfd_survives_order_acknowledgement():
 
 
 @pytest.mark.parametrize("answer_query", [False, True])
-def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_path, monkeypatch, answer_query):
+def test_regular_worker_order_ingress_delivers_the_authenticated_connection(
+    tmp_path, monkeypatch, answer_query
+):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
@@ -3514,7 +4748,12 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
 
     @contextmanager
     def endpoint(seen_path, *, gid, witness, socket_type):
-        assert (seen_path, gid, witness, socket_type) == (path, group, True, socket.SOCK_SEQPACKET)
+        assert (seen_path, gid, witness, socket_type) == (
+            path,
+            group,
+            True,
+            socket.SOCK_SEQPACKET,
+        )
         with socket.socket(socket.AF_UNIX, socket_type) as listener:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             listener.bind(str(path))
@@ -3557,27 +4796,45 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
     monkeypatch.setattr(root, "WORKER_ORDER_SOCKET", path)
     monkeypatch.setattr(ingress, "WORKER_ORDER_SOCKET", path)
     monkeypatch.setattr(native_mcp_service, "_root_service_listener", endpoint)
-    monkeypatch.setattr(os, "getxattr", lambda *_args, **_kw: ingress.WORKER_ORDER_SOCKET_CONTEXT)
-    monkeypatch.setattr(os, "fstat", lambda fd: pinned if fd == parent else real_fstat(fd))
+    monkeypatch.setattr(
+        os, "getxattr", lambda *_args, **_kw: ingress.WORKER_ORDER_SOCKET_CONTEXT
+    )
+    monkeypatch.setattr(
+        os, "fstat", lambda fd: pinned if fd == parent else real_fstat(fd)
+    )
     monkeypatch.setattr(ingress, "_require_worker_order_broker", lambda _: None)
-    monkeypatch.setattr(root._NativePid1ProcessOperations, "selinux_enforcing", lambda _: True)
+    monkeypatch.setattr(
+        root._NativePid1ProcessOperations, "selinux_enforcing", lambda _: True
+    )
     monkeypatch.setattr(root, "monotonic_ns", lambda: accepted_at)
     monkeypatch.setattr(root, "send_worker_order_result", reply)
-    monkeypatch.setattr(sessions, "_identify_worker_order_teamlead", lambda *_args: principal)
+    monkeypatch.setattr(
+        sessions, "_identify_worker_order_teamlead", lambda *_args: principal
+    )
     monkeypatch.setattr(sessions, "require_teamlead_origin", verify_origin)
     context = root.GLib.MainContext.default()
     try:
         with root.HomeBrokerControlService.lease_worker_order_ingress(
-            broker, parent, group, sessions, dispatch, read_answer=read_answer,
+            broker,
+            parent,
+            group,
+            sessions,
+            dispatch,
+            read_answer=read_answer,
         ):
             with ThreadPoolExecutor(max_workers=1) as client:
                 if answer_query:
-                    pending = client.submit(ingress._call_worker_order, {
-                        "name": ingress.WORKER_ANSWER_MCP_TOOL,
-                        "arguments": json.loads(order.encode()),
-                    })
+                    pending = client.submit(
+                        ingress._call_worker_order,
+                        {
+                            "name": ingress.WORKER_ANSWER_MCP_TOOL,
+                            "arguments": json.loads(order.encode()),
+                        },
+                    )
                 else:
-                    pending = client.submit(ingress.submit_worker_order, order, deadline_ns=client_deadline)
+                    pending = client.submit(
+                        ingress.submit_worker_order, order, deadline_ns=client_deadline
+                    )
                 pending.add_done_callback(lambda _: done.set())
                 wait_deadline = monotonic_ns() + 2_000_000_000
                 try:
@@ -3587,7 +4844,10 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
                     assert done.is_set()
                     response = pending.result(timeout=1)
                     if answer_query:
-                        assert response["structuredContent"] == {"status": "completed", "answer": "Worker answer"}
+                        assert response["structuredContent"] == {
+                            "status": "completed",
+                            "answer": "Worker answer",
+                        }
                         assert response["isError"] is False
                     else:
                         assert response == "not_started"
@@ -3604,7 +4864,9 @@ def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_
 
 
 @pytest.mark.parametrize("outcome", ("confirmed", "shutdown", "wrong_cgroup"))
-def test_worker_family_requires_pid1_confirmation_and_the_bound_cgroup(tmp_path, outcome):
+def test_worker_family_requires_pid1_confirmation_and_the_bound_cgroup(
+    tmp_path, outcome
+):
     with ExitStack() as resources:
         group = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
         resources.callback(os.close, group)
@@ -3621,7 +4883,8 @@ def test_worker_family_requires_pid1_confirmation_and_the_bound_cgroup(tmp_path,
             worker_cgroup_fd=group,
             observe_worker_family_end=verify_family,
             process=SimpleNamespace(
-                unit_name="the-hive-agent@c1000\\x2cc1001.service", cgroup_dev=identity.st_dev,
+                unit_name="the-hive-agent@c1000\\x2cc1001.service",
+                cgroup_dev=identity.st_dev,
                 cgroup_ino=identity.st_ino + int(outcome == "wrong_cgroup"),
             ),
         )
@@ -3629,19 +4892,36 @@ def test_worker_family_requires_pid1_confirmation_and_the_bound_cgroup(tmp_path,
             system_bus._require_worker_family_exit(session, stop)
             assert observed == [True]
         else:
-            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_managed_cleanup_unconfirmed"):
+            with pytest.raises(
+                system_bus.RootSystemBusError,
+                match="root_agent_managed_cleanup_unconfirmed",
+            ):
                 system_bus._require_worker_family_exit(session, stop)
             assert not observed
 
 
-@pytest.mark.parametrize("outcome", ("empty", "remaining_child", "active", "new_invocation", "cleared_invocation", "new_job"))
-def test_pid1_worker_family_end_requires_a_stable_inactive_unit_without_processes(monkeypatch, outcome):
+@pytest.mark.parametrize(
+    "outcome",
+    (
+        "empty",
+        "remaining_child",
+        "active",
+        "new_invocation",
+        "cleared_invocation",
+        "new_job",
+    ),
+)
+def test_pid1_worker_family_end_requires_a_stable_inactive_unit_without_processes(
+    monkeypatch, outcome
+):
     observer = object.__new__(system_bus._Pid1StartObserver)
     observer._owner = ":1.19"
     monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
     monkeypatch.setattr(observer, "_runner_binding", lambda: (1, GENERATION))
     monkeypatch.setattr(observer, "_check_owner", lambda _deadline: None)
-    monkeypatch.setattr(observer, "_get_unit", lambda unit, _deadline: MANAGER_PATH + "/unit/fixture")
+    monkeypatch.setattr(
+        observer, "_get_unit", lambda unit, _deadline: MANAGER_PATH + "/unit/fixture"
+    )
     last_invocation = {
         "new_invocation": b"b" * 16,
         "cleared_invocation": b"",
@@ -3651,64 +4931,119 @@ def test_pid1_worker_family_end_requires_a_stable_inactive_unit_without_processe
         "ActiveState": dbus.String("active" if outcome == "active" else "inactive"),
         "SubState": dbus.String("dead"),
         "MainPID": dbus.UInt32(0),
-        "Job": dbus.Struct((
-            dbus.UInt32(int(outcome == "new_job")),
-            dbus.ObjectPath("/job/1" if outcome == "new_job" else "/"),
-        )),
+        "Job": dbus.Struct(
+            (
+                dbus.UInt32(int(outcome == "new_job")),
+                dbus.ObjectPath("/job/1" if outcome == "new_job" else "/"),
+            )
+        ),
         "Result": dbus.String("exit-code"),
     }
-    monkeypatch.setattr(observer, "_property", lambda _path, _interface, name, _deadline: values[name])
+    monkeypatch.setattr(
+        observer, "_property", lambda _path, _interface, name, _deadline: values[name]
+    )
     rows = []
     if outcome == "remaining_child":
-        rows.append(dbus.Struct((dbus.String(f"/system.slice/{UNIT}"), dbus.UInt32(99), dbus.String("fixture"))))
+        rows.append(
+            dbus.Struct(
+                (
+                    dbus.String(f"/system.slice/{UNIT}"),
+                    dbus.UInt32(99),
+                    dbus.String("fixture"),
+                )
+            )
+        )
     enumerations = []
 
-    def enumerate_processes(_owner, _path, _interface, method, signature, reply, args, _deadline):
-        assert (method, signature, reply, args) == ("GetUnitProcesses", "s", "a(sus)", (UNIT,))
+    def enumerate_processes(
+        _owner, _path, _interface, method, signature, reply, args, _deadline
+    ):
+        assert (method, signature, reply, args) == (
+            "GetUnitProcesses",
+            "s",
+            "a(sus)",
+            (UNIT,),
+        )
         enumerations.append(True)
         return dbus.Array(rows, signature="(sus)")
 
     monkeypatch.setattr(observer, "_read", enumerate_processes)
     post = system_bus.Pid1PostStart(
-        UNIT, INVOCATION.hex(), *_CGROUP, GENERATION, monotonic_ns(),
-        _UID, _GID, PidfdIdentity(_PID, _START_TICKS),
+        UNIT,
+        INVOCATION.hex(),
+        *_CGROUP,
+        GENERATION,
+        monotonic_ns(),
+        _UID,
+        _GID,
+        PidfdIdentity(_PID, _START_TICKS),
     )
     deadline = monotonic_ns() + 2_000_000_000
     if outcome in {"new_invocation", "new_job"}:
         with pytest.raises(system_bus.RootSystemBusError):
             observer.worker_family_ended(post, deadline)
     else:
-        assert observer.worker_family_ended(post, deadline) is (outcome in {"empty", "cleared_invocation"})
-    assert enumerations == ([True] if outcome in {"empty", "remaining_child", "cleared_invocation"} else [])
+        assert observer.worker_family_ended(post, deadline) is (
+            outcome in {"empty", "cleared_invocation"}
+        )
+    assert enumerations == (
+        [True] if outcome in {"empty", "remaining_child", "cleared_invocation"} else []
+    )
 
 
 def test_worker_start_deadline_uses_the_earlier_account_lease(monkeypatch):
     observed = datetime(2026, 12, 28, tzinfo=UTC)
-    monkeypatch.setattr(system_bus, "datetime", SimpleNamespace(now=lambda _zone: observed))
+    monkeypatch.setattr(
+        system_bus, "datetime", SimpleNamespace(now=lambda _zone: observed)
+    )
     monkeypatch.setattr(system_bus, "monotonic_ns", lambda: 10_000_000_000)
     order_deadline = 40_000_000_000
-    assert system_bus._worker_account_start_deadline(
-        order_deadline, observed + timedelta(seconds=5),
-    ) == 15_000_000_000
-    assert system_bus._worker_account_start_deadline(
-        order_deadline, observed + timedelta(seconds=60),
-    ) == order_deadline
-    with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_lease_expired"):
+    assert (
+        system_bus._worker_account_start_deadline(
+            order_deadline,
+            observed + timedelta(seconds=5),
+        )
+        == 15_000_000_000
+    )
+    assert (
+        system_bus._worker_account_start_deadline(
+            order_deadline,
+            observed + timedelta(seconds=60),
+        )
+        == order_deadline
+    )
+    with pytest.raises(
+        system_bus.RootSystemBusError, match="root_worker_account_lease_expired"
+    ):
         system_bus._worker_account_start_deadline(order_deadline, observed)
 
 
 @pytest.mark.parametrize(
     "role",
     (
-        "teamlead", "scoped_teamlead", "scoped_teamlead_without_overlay",
-        "worker", "worker_stale_auth", "worker_queen_proof",
-        "worker_wrong_peer", "worker_without_overlay", "worker_grant_changed",
-        "worker_lease_expired", "worker_lease_elapsed_during_relay",
-        "worker_gemini", "worker_gemini_codex_home",
+        "teamlead",
+        "scoped_teamlead",
+        "scoped_teamlead_without_overlay",
+        "worker",
+        "worker_stale_auth",
+        "worker_queen_proof",
+        "worker_wrong_peer",
+        "worker_without_overlay",
+        "worker_grant_changed",
+        "worker_lease_expired",
+        "worker_lease_elapsed_during_relay",
+        "worker_gemini",
+        "worker_gemini_codex_home",
     ),
 )
-def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeypatch, tmp_path, role):
-    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(
+    monkeypatch, tmp_path, role
+):
+    from the_hive.worktree_lifecycle import (
+        UseLease,
+        WorktreeBinding,
+        _current_process_identity,
+    )
 
     host = reconciled_host()
     boot = "00000000-0000-0000-0000-000000000001"
@@ -3718,44 +5053,86 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     scoped_teamlead = role.startswith("scoped_teamlead")
     is_worker = role.startswith("worker")
     gemini = role.startswith("worker_gemini")
-    drop_ins = () if role in {"teamlead", "worker_without_overlay", "scoped_teamlead_without_overlay"} else (SimpleNamespace(path=overlay),)
+    drop_ins = (
+        ()
+        if role
+        in {"teamlead", "worker_without_overlay", "scoped_teamlead_without_overlay"}
+        else (SimpleNamespace(path=overlay),)
+    )
     profile_view = SimpleNamespace(
-        unit_name=UNIT, fragment=SimpleNamespace(path="/fixture/worker.service"), drop_ins=drop_ins,
+        unit_name=UNIT,
+        fragment=SimpleNamespace(path="/fixture/worker.service"),
+        drop_ins=drop_ins,
     )
     view = system_bus._Pid1UnitViewAttestation(
-        boot, SPEC, runner, profile_view, (),
+        boot,
+        SPEC,
+        runner,
+        profile_view,
+        (),
     )
     home = DirectoryIdentity(1, 2, 0o40700)
     profile_id = "GPT1" if role == "teamlead" else "GPT2"
     staging = system_bus._StagedV1CanaryAuth(
         system_bus.ProfileCredentialBinding(
-            "GPT3" if role == "worker_stale_auth" else profile_id, "hmac-sha256:" + "a" * 64,
+            "GPT3" if role == "worker_stale_auth" else profile_id,
+            "hmac-sha256:" + "a" * 64,
         ),
-        home, MCS, "b" * 64, "c" * 64,
+        home,
+        MCS,
+        "b" * 64,
+        "c" * 64,
     )
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
     principal = ("dw-" if is_worker else "tl-") + "1" * 32
-    gemini_selection = AgentStartGeminiSelection(
-        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
-    ) if gemini else None
+    gemini_selection = (
+        AgentStartGeminiSelection(
+            "gemini-project",
+            "hmac-sha256:" + "a" * 64,
+            "gemini-3.1-flash-lite",
+            "low",
+        )
+        if gemini
+        else None
+    )
     identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
     source._binding = PendingStartBinding(
-        SPEC, GENERATION, principal, identity, home, "e" * 64, 65534, 65534, _EXECUTABLE,
+        SPEC,
+        GENERATION,
+        principal,
+        identity,
+        home,
+        "e" * 64,
+        65534,
+        65534,
+        _EXECUTABLE,
         None if gemini else AgentStartCodexSelection("gpt-6.2-sol", "low"),
         gemini_selection=gemini_selection,
     )
     source._runner_view = view
-    source._profile = None if gemini else system_bus.ProfileBinding(profile_id, staging.profile.binding_id)
+    source._profile = (
+        None
+        if gemini
+        else system_bus.ProfileBinding(profile_id, staging.profile.binding_id)
+    )
     source._teamlead_slot = None
     if scoped_teamlead:
         source = system_bus._RootRegistryAgentStartSource(
             object.__new__(system_bus.RootFleetV2RegistryStore),
-            system_bus.DynamicTeamleadRequest(principal, "native-b", GENERATION, "gpt-6.2-sol", "low"),
-            source._profile, source._binding, 7, home, runner_view=view,
+            system_bus.DynamicTeamleadRequest(
+                principal, "native-b", GENERATION, "gpt-6.2-sol", "low"
+            ),
+            source._profile,
+            source._binding,
+            7,
+            home,
+            runner_view=view,
             teamlead_slot=system_bus.ManagedTeamleadSlot(principal, profile_id, MCS),
         )
     descriptor = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 2)
-    proof = QueenStartAuthorization("d" * 32, "queen", "repository", descriptor, monotonic_ns())
+    proof = QueenStartAuthorization(
+        "d" * 32, "queen", "repository", descriptor, monotonic_ns()
+    )
     worker_permissions = None
     worker_project = None
     if is_worker:
@@ -3767,29 +5144,50 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
 
         def project_worker(ticket, resolution, credentials):
             return harness.module.WorkerStartProjection(
-                ticket, project(ticket, resolution, credentials), worker_permissions,
+                ticket,
+                project(ticket, resolution, credentials),
+                worker_permissions,
             )
 
         object.__setattr__(harness.projection_port, "project", project_worker)
         start = harness.port.coordinate(harness.ticket, harness.carrier)
         (row,) = harness.registry.snapshot.runtime_principals
         source._selection = system_bus._PreparedRootWorkerSelection(
-            row, GENERATION, worker_permissions, source._profile, row.lease_binding_reference,
+            row,
+            GENERATION,
+            worker_permissions,
+            source._profile,
+            row.lease_binding_reference,
             gemini_selection,
         )
         if role != "worker_queen_proof":
             authorize = system_bus._ManagedWorkerStartAuthorization.from_grant
             with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
-                authorize(harness.port, start, source._selection, descriptor, require_requester=lambda: None)
+                authorize(
+                    harness.port,
+                    start,
+                    source._selection,
+                    descriptor,
+                    require_requester=lambda: None,
+                )
             assert harness.port.claim_start(start) is None
-            assert harness.port.advance_start(start, harness.module.SpawnPhase.START_GRANTED)
-            proof = authorize(harness.port, start, source._selection, descriptor, require_requester=lambda: None)
+            assert harness.port.advance_start(
+                start, harness.module.SpawnPhase.START_GRANTED
+            )
+            proof = authorize(
+                harness.port,
+                start,
+                source._selection,
+                descriptor,
+                require_requester=lambda: None,
+            )
         worker_project = (
             DirectoryIdentity(9, 10, 0o40750),
             system_bus.NativeWorkerWorkspace(
                 system_bus.WORKER_WORKSPACE_PATH,
                 ((f"{system_bus.WORKER_WORKSPACE_PATH}/src", 9, 11, "directory"),),
-                tmp_path, (9, 10),
+                tmp_path,
+                (9, 10),
             ),
         )
     deadline = monotonic_ns() + 2_000_000_000
@@ -3798,12 +5196,18 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         worker_start_deadline = monotonic_ns() - 1
     events = []
     relay_binding = system_bus.OpenAICanaryRelayBinding(
-        proof.request_id, boot, sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest(),
-        19, deadline, managed=True,
+        proof.request_id,
+        boot,
+        sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest(),
+        19,
+        deadline,
+        managed=True,
         worker_principal_id=principal if worker_project is not None else None,
         worker_mcs_pair=MCS if worker_project is not None else None,
         teamlead_slot=source._teamlead_slot,
-        upstream=system_bus.RelayUpstream.GEMINI if gemini else system_bus.RelayUpstream.OPENAI,
+        upstream=system_bus.RelayUpstream.GEMINI
+        if gemini
+        else system_bus.RelayUpstream.OPENAI,
     )
     legacy_asset = "/usr/lib/systemd/system/the-hive-v1-openai-relay.service"
     worker_assets = system_bus._WORKER_OPENAI_RELAY_PATHS
@@ -3836,7 +5240,11 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
 
     monkeypatch.setattr(system_bus, "_lease_installed_v1_runtime", lease_runtime)
     session = system_bus._RootManagedAgentSession(
-        object(), object(), object(), 31, ExitStack(),
+        object(),
+        object(),
+        object(),
+        31,
+        ExitStack(),
     )
     expected_executor_listener = object()
 
@@ -3849,7 +5257,9 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         finally:
             events.append("executor socket closed")
 
-    monkeypatch.setattr(system_bus, "lease_worker_executor_listener", lease_executor_listener)
+    monkeypatch.setattr(
+        system_bus, "lease_worker_executor_listener", lease_executor_listener
+    )
     buses = iter(("observe", "jobs", "relay"))
 
     @contextmanager
@@ -3871,9 +5281,13 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             assert kwargs["managed"] and kwargs["managed_request"] == proof.request_id
             assert kwargs["deadline_ns"] == (worker_start_deadline or deadline)
             assert kwargs["stdio"].openai_relay == relay_binding
-            assert kwargs["stdio"].staged_auth_sha256 == (None if gemini else staging.auth_sha256)
+            assert kwargs["stdio"].staged_auth_sha256 == (
+                None if gemini else staging.auth_sha256
+            )
             assert kwargs["stdio"].worker_project == worker_project
-            assert kwargs["stdio"].worker_relay_deadline_ns == (deadline if is_worker else None)
+            assert kwargs["stdio"].worker_relay_deadline_ns == (
+                deadline if is_worker else None
+            )
 
         def run(self):
             assert events[-1] == "relay open"
@@ -3890,69 +5304,119 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     @contextmanager
     def lease_relay(request_id, boot_id, manifest, units, runtime, gid, **options):
         assert (request_id, boot_id, manifest, units, runtime, gid) == (
-            proof.request_id, boot, relay_binding.release_manifest_sha256, (), directory, 36,
+            proof.request_id,
+            boot,
+            relay_binding.release_manifest_sha256,
+            (),
+            directory,
+            36,
         )
         assert options["managed"] and options["deadline_ns"] == deadline
         assert options.get("worker_mcs_pair") == relay_binding.worker_mcs_pair
         assert options.get("worker_principal_id") == relay_binding.worker_principal_id
         assert options.get("teamlead_slot") == relay_binding.teamlead_slot
-        assert options.get("upstream", system_bus.RelayUpstream.OPENAI) is relay_binding.upstream
+        assert (
+            options.get("upstream", system_bus.RelayUpstream.OPENAI)
+            is relay_binding.upstream
+        )
         events.append("relay open")
         if role == "worker_grant_changed":
             # Simulate the reserved Worker row disappearing after the first
             # check, while the actual start is still pending.
-            harness.registry.snapshot = replace(harness.registry.snapshot, runtime_principals=())
+            harness.registry.snapshot = replace(
+                harness.registry.snapshot, runtime_principals=()
+            )
         if role == "worker_lease_elapsed_during_relay":
-            monkeypatch.setattr(system_bus, "monotonic_ns", lambda: worker_start_deadline)
+            monkeypatch.setattr(
+                system_bus, "monotonic_ns", lambda: worker_start_deadline
+            )
         try:
             yield relay_binding
         finally:
             events.append("relay stopped")
 
     monkeypatch.setattr(system_bus, "_RootAgentStartAttempt", Attempt)
-    monkeypatch.setattr(system_bus, "_RootAgentStartResources", lambda *_: nullcontext())
     monkeypatch.setattr(
-        system_bus, "_NativePid1ProcessOperations",
+        system_bus, "_RootAgentStartResources", lambda *_: nullcontext()
+    )
+    monkeypatch.setattr(
+        system_bus,
+        "_NativePid1ProcessOperations",
         lambda: SimpleNamespace(lease_system_root=lambda: nullcontext(7)),
     )
     monkeypatch.setattr(
-        system_bus, "_Pid1StartObserver",
+        system_bus,
+        "_Pid1StartObserver",
         lambda *_a, **_kw: SimpleNamespace(
-            _check_owner=lambda _: None, _process=object(),
+            _check_owner=lambda _: None,
+            _process=object(),
             qualify_unit_release_pin=lambda *_a, **_kw: object(),
             worker_family_ended=lambda _post, _deadline: True,
         ),
     )
     monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: boot)
     monkeypatch.setattr(system_bus, "_require_control2_pidfd", lambda *_: None)
-    monkeypatch.setattr(system_bus, "pidfs_identity", lambda _fd: (1, 3 if role == "worker_wrong_peer" else 2))
     monkeypatch.setattr(
-        system_bus._RootRegistryAgentStartSource, "require_prepared_home", lambda *_a, **_kw: None,
+        system_bus,
+        "pidfs_identity",
+        lambda _fd: (1, 3 if role == "worker_wrong_peer" else 2),
     )
-    monkeypatch.setattr(system_bus, "qualify_openai_canary_boot_units", lambda *_a, **_kw: ())
+    monkeypatch.setattr(
+        system_bus._RootRegistryAgentStartSource,
+        "require_prepared_home",
+        lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(
+        system_bus, "qualify_openai_canary_boot_units", lambda *_a, **_kw: ()
+    )
     monkeypatch.setattr(system_bus, "_lease_openai_v1_relay", lease_relay)
-    monkeypatch.setattr(system_bus, "qualify_worker_openai_boot_units", lambda *_a, **_kw: ())
+    monkeypatch.setattr(
+        system_bus, "qualify_worker_openai_boot_units", lambda *_a, **_kw: ()
+    )
     monkeypatch.setattr(system_bus, "_lease_openai_relay", lease_relay)
     monkeypatch.setattr(system_bus._Pid1BootManager, "unit_state", lambda *_a: None)
-    monkeypatch.setattr(system_bus._Pid1BootManager, "lease_unit", lambda *_a: nullcontext())
+    monkeypatch.setattr(
+        system_bus._Pid1BootManager, "lease_unit", lambda *_a: nullcontext()
+    )
     activity = host.begin_principal_or_agent()
 
     def run_start():
         return system_bus._start_managed_v1_pool_attempt(
-            broker, source, proof, 9, deadline, lambda: None, activity,
-            listener=object(), staged=None if role == "worker_gemini" else staging,
-            relay_assets=assets, runtime_directory=directory,
-            broker_group=36, native_executable_mode=0o755, worker_project=worker_project,
-            worker_permissions=worker_permissions, prepared_worker_use=prepared_use,
+            broker,
+            source,
+            proof,
+            9,
+            deadline,
+            lambda: None,
+            activity,
+            listener=object(),
+            staged=None if role == "worker_gemini" else staging,
+            relay_assets=assets,
+            runtime_directory=directory,
+            broker_group=36,
+            native_executable_mode=0o755,
+            worker_project=worker_project,
+            worker_permissions=worker_permissions,
+            prepared_worker_use=prepared_use,
             worker_start_deadline_ns=worker_start_deadline,
         )
 
     prepared_use = (
         UseLease(
-            "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 9, 10, 1),
-            principal, "worker-request", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+            "worker-use",
+            WorktreeBinding("repo:1:2", tmp_path, tmp_path, 9, 10, 1),
+            principal,
+            "worker-request",
+            "workpackage-one",
+            1,
+            2,
+            _current_process_identity(),
+            None,
+            None,
+            1,
         )
-        if worker_project is not None else None
+        if worker_project is not None
+        else None
     )
     bound_use = object()
 
@@ -3963,7 +5427,9 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         events.append("worktree bound")
         return bound_use
 
-    monkeypatch.setattr(system_bus._ManagedWorkerStartAuthorization, "bind_project_runtime", bind_worker)
+    monkeypatch.setattr(
+        system_bus._ManagedWorkerStartAuthorization, "bind_project_runtime", bind_worker
+    )
     denial_reasons = {
         "worker_stale_auth": "root_agent_openai_scope_invalid",
         "worker_gemini_codex_home": "root_agent_gemini_scope_invalid",
@@ -3983,10 +5449,17 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         "worker_lease_elapsed_during_relay": "root_worker_start_deadline_expired",
     }
     if role in interrupted_start:
-        with pytest.raises(system_bus.RootSystemBusError, match=interrupted_start[role]):
+        with pytest.raises(
+            system_bus.RootSystemBusError, match=interrupted_start[role]
+        ):
             run_start()
         assert "runner started" not in events
-        assert events[-4:] == ["jobs closed", "observe closed", "relay stopped", "relay closed"]
+        assert events[-4:] == [
+            "jobs closed",
+            "observe closed",
+            "relay stopped",
+            "relay closed",
+        ]
         return
     result = run_start()
     assert result is session
@@ -3997,9 +5470,15 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     else:
         assert session.observe_worker_family_end is None
     assert events == [
-        "observe opened", "jobs opened", "relay opened", "relay open", "runner started",
+        "observe opened",
+        "jobs opened",
+        "relay opened",
+        "relay open",
+        "runner started",
         *(["executor socket open", "worktree bound"] if is_worker else []),
-        "attempt released", "jobs closed", "observe closed",
+        "attempt released",
+        "jobs closed",
+        "observe closed",
     ]
     assert len(runtime_fds) == 1
     assert os.path.samestat(os.fstat(runtime_fds[0]), tmp_path.stat())
@@ -4009,24 +5488,42 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     ended = ["relay stopped", "relay closed"]
     if is_worker:
         ended.insert(0, "executor socket closed")
-    assert events[-len(ended):] == ended
+    assert events[-len(ended) :] == ended
 
 
 @pytest.mark.parametrize(
     ("regular", "worker_assets", "accepted"),
-    [(True, "absent", True), (True, "complete", True), (True, "partial", False), (False, "complete", False)],
+    [
+        (True, "absent", True),
+        (True, "complete", True),
+        (True, "partial", False),
+        (False, "complete", False),
+    ],
 )
 def test_installed_regular_view_accepts_only_the_complete_worker_relay_template_set(
-    monkeypatch, regular, worker_assets, accepted,
+    monkeypatch,
+    regular,
+    worker_assets,
+    accepted,
 ):
     root = system_bus
     relay_path = "/usr/lib/systemd/system/the-hive-v1-openai-relay.service"
     gateway_path = "/usr/lib/systemd/system/the-hive-control-gateway.service"
     agent_path = root._PRODUCT_UNIT_DIRECTORY + SPEC.agent_unit_template
     drop_in = f"/etc/systemd/system/{UNIT}.d/50-the-hive-v1-openai.conf"
-    legacy_paths = {relay_path, gateway_path, agent_path, drop_in, root._CONTROL2_GATEWAY_HELPER}
+    legacy_paths = {
+        relay_path,
+        gateway_path,
+        agent_path,
+        drop_in,
+        root._CONTROL2_GATEWAY_HELPER,
+    }
     extra_paths = sorted(root._WORKER_OPENAI_RELAY_PATHS)
-    paths = legacy_paths | set({"absent": (), "complete": extra_paths, "partial": extra_paths[:-1]}[worker_assets])
+    paths = legacy_paths | set(
+        {"absent": (), "complete": extra_paths, "partial": extra_paths[:-1]}[
+            worker_assets
+        ]
+    )
     pins = {
         path: root._ControlReleaseHostAssetPin(path, (3, index), 0o644, "e" * 64)
         for index, path in enumerate(sorted(paths), 1)
@@ -4037,25 +5534,47 @@ def test_installed_regular_view_accepts_only_the_complete_worker_relay_template_
         return pins[spec.path].identity
 
     monkeypatch.setattr(root, "_read_pid1_unit_file", confirm_file)
-    monkeypatch.setattr(root, "qualify_openai_canary_boot_units", lambda *_a, **_kw: (
-        root.OpenAICanaryInstalledUnit("relay", relay_path, ()),
-    ))
-    monkeypatch.setattr(root, "qualify_v1_gateway_boot_units", lambda *_a, **_kw: (
-        root.OpenAICanaryInstalledUnit("gateway", gateway_path, ()),
-    ))
+    monkeypatch.setattr(
+        root,
+        "qualify_openai_canary_boot_units",
+        lambda *_a, **_kw: (root.OpenAICanaryInstalledUnit("relay", relay_path, ()),),
+    )
+    monkeypatch.setattr(
+        root,
+        "qualify_v1_gateway_boot_units",
+        lambda *_a, **_kw: (
+            root.OpenAICanaryInstalledUnit("gateway", gateway_path, ()),
+        ),
+    )
     runner = RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
-    args = (7, SPEC, runner, pins, UNIT, "01234567-89ab-cdef-0123-456789abcdef", object(), monotonic_ns() + 10**9)
+    args = (
+        7,
+        SPEC,
+        runner,
+        pins,
+        UNIT,
+        "01234567-89ab-cdef-0123-456789abcdef",
+        object(),
+        monotonic_ns() + 10**9,
+    )
     if not accepted:
-        with pytest.raises(root.RootSystemBusError, match="control2_boot_activation_invalid"):
+        with pytest.raises(
+            root.RootSystemBusError, match="control2_boot_activation_invalid"
+        ):
             root._installed_v1_unit_views(*args, gateway_regular=regular)
     else:
         view, _, _, _ = root._installed_v1_unit_views(*args, gateway_regular=regular)
-        assert view.file_identities == (pins[agent_path].identity, pins[drop_in].identity)
+        assert view.file_identities == (
+            pins[agent_path].identity,
+            pins[drop_in].identity,
+        )
 
 
 @pytest.mark.parametrize("model_id", ("gpt-6-sol", "gpt-6.2-sol", "gpt-6.12-sol"))
 @pytest.mark.parametrize("drift", (None, "bytes", "generation", "principal", "profile"))
-def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, drift, model_id):
+def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(
+    tmp_path, drift, model_id
+):
     snapshot = registry_snapshot()
     (principal,) = snapshot.runtime_principals
     principal = replace(principal, profile_id="GPT1", model=model_id, reasoning="low")
@@ -4092,7 +5611,9 @@ def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, dr
         assert caught.value.code == "control2_activation_selection_mismatch"
 
 
-@pytest.mark.parametrize("drift", (None, "command", "label", "helper", "pid", "uid", "gid"))
+@pytest.mark.parametrize(
+    "drift", (None, "command", "label", "helper", "pid", "uid", "gid")
+)
 def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
     monkeypatch, drift
 ):
@@ -4153,8 +5674,10 @@ def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
         assert (unit, service, pidfd) == (service_name, manager, 41)
         check_proc(43)
         return system_bus._Pid1StartProcObservation(
-            73, 1001 if drift == "uid" else 1000,
-            1001 if drift == "gid" else 1000, manager.control_group,
+            73,
+            1001 if drift == "uid" else 1000,
+            1001 if drift == "gid" else 1000,
+            manager.control_group,
         ), (1, 8)
 
     observer = SimpleNamespace(
@@ -4208,7 +5731,8 @@ def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
 
 
 @pytest.mark.parametrize(
-    "completion", ("clean", "no-proof", "cleanup-failed", "same-invocation", "gateway-failed")
+    "completion",
+    ("clean", "no-proof", "cleanup-failed", "same-invocation", "gateway-failed"),
 )
 def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_reply(
     monkeypatch,
@@ -4259,7 +5783,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     )
     object.__setattr__(receipt, "binding", activation)
     permit = SimpleNamespace(
-        service=SimpleNamespace(main_pid=38, object_path="/gateway", invocation_id="6" * 32),
+        service=SimpleNamespace(
+            main_pid=38, object_path="/gateway", invocation_id="6" * 32
+        ),
         process=SimpleNamespace(effective_uid=1000, effective_gid=1000),
     )
     queen = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21)
@@ -4321,7 +5847,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             assert worker_connection.closed and not boot_connection.closed
             calls.append("gateway completion checked")
             if completion == "gateway-failed":
-                raise system_bus.RootSystemBusError("pid1_invocation_completion_invalid")
+                raise system_bus.RootSystemBusError(
+                    "pid1_invocation_completion_invalid"
+                )
 
         boot_observer._wait_for_invocation_completion = verify_gateway_completion
 
@@ -4337,7 +5865,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             assert binding.probe_request_id == activation.activation_id
             assert binding.probe_model_id == source._selection.model
             assert binding.probe_backend_account_sha256 == "a" * 64
-            with pytest.raises(boot_scope.CanaryProxyError, match="gateway_boot_client_binding_invalid"):
+            with pytest.raises(
+                boot_scope.CanaryProxyError, match="gateway_boot_client_binding_invalid"
+            ):
                 boot_scope.lease_v1_gateway_client_binding(
                     replace(binding, probe_request_id="c" * 32), approved, *_args
                 )
@@ -4377,7 +5907,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         if completion == "clean":
             assert (
                 system_bus._run_approved_v1_control2_gateway(
-                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager,
+                    *args,
+                    mcp_pidfd=live_mcp_pidfd,
+                    manager=boot_manager,
                     backend_account_sha256="a" * 64,
                 )
                 is proof
@@ -4392,7 +5924,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
                 ),
             ):
                 system_bus._run_approved_v1_control2_gateway(
-                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager,
+                    *args,
+                    mcp_pidfd=live_mcp_pidfd,
+                    manager=boot_manager,
                     backend_account_sha256="a" * 64,
                 )
     finally:
@@ -4402,7 +5936,11 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         "gateway ready",
         "root armed",
         "client connected",
-        *(["gateway completion checked"] if completion in ("clean", "gateway-failed") else []),
+        *(
+            ["gateway completion checked"]
+            if completion in ("clean", "gateway-failed")
+            else []
+        ),
         "client lease returned",
         "gateway lease returned",
     ]
@@ -4434,7 +5972,12 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         minutes=16 if drift == "stale-catalog" else 0
     )
     native = system_bus.NativeCodexCanaryProof(
-        "gpt-6-sol" if drift == "model" else "gpt-6.2-sol", "low", True, drift != "meter", "private-thread", observed
+        "gpt-6-sol" if drift == "model" else "gpt-6.2-sol",
+        "low",
+        True,
+        drift != "meter",
+        "private-thread",
+        observed,
     )
     proof = system_bus._RootNativeCanaryProof(
         native,
@@ -4443,7 +5986,9 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         if drift == "no-resume"
         else ("4" if drift == "same-invocation" else "5") * 32,
     )
-    completion = system_bus._RootNativeCompletion(proof, receipt, profile, "f" * 64, "gpt-6.2-sol")
+    completion = system_bus._RootNativeCompletion(
+        proof, receipt, profile, "f" * 64, "gpt-6.2-sol"
+    )
     if drift is not None:
         with pytest.raises(
             system_bus.RootSystemBusError, match="control2_native_completion_invalid"
@@ -4539,7 +6084,10 @@ def test_root_records_completion_only_for_the_queued_successful_reply(failure):
     )
     if ingress.cleanup_confirmed:
         successor = system_bus._Control2Ingress(
-            permit, ingress.attempt, ingress.deadline_ns, ingress.mcp_poller,
+            permit,
+            ingress.attempt,
+            ingress.deadline_ns,
+            ingress.mcp_poller,
         )
         broker._control2 = successor
         broker._revoke_control2(ingress)
@@ -4564,7 +6112,10 @@ def test_control2_close_revokes_a_snapshot_if_completion_reaps_the_ingress(monke
     )
     broker._loop = SimpleNamespace(quit=lambda: calls.append("loop"))
     ingress = system_bus._Control2Ingress(
-        None, None, monotonic_ns() + 2_000_000_000, SimpleNamespace(),
+        None,
+        None,
+        monotonic_ns() + 2_000_000_000,
+        SimpleNamespace(),
     )
     broker._control2 = ingress
     revoke = system_bus.HomeBrokerControlService._revoke_control2
@@ -4575,7 +6126,9 @@ def test_control2_close_revokes_a_snapshot_if_completion_reaps_the_ingress(monke
         revoke(service, observed)
 
     monkeypatch.setattr(
-        system_bus.HomeBrokerControlService, "_revoke_control2", finish_before_revoke,
+        system_bus.HomeBrokerControlService,
+        "_revoke_control2",
+        finish_before_revoke,
     )
     broker.close()
     assert broker._control2 is None and ingress.cleanup_confirmed
@@ -4663,7 +6216,15 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
         finally:
             calls.append("relay released")
 
-    def gateway(service, attempt, actual_receipt, *args, manager, mcp_pidfd, backend_account_sha256):
+    def gateway(
+        service,
+        attempt,
+        actual_receipt,
+        *args,
+        manager,
+        mcp_pidfd,
+        backend_account_sha256,
+    ):
         assert service is broker and actual_receipt is receipt
         assert mcp_pidfd == live_mcp_pidfd
         assert backend_account_sha256 == "a" * 64
@@ -4738,23 +6299,39 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
     ]
 
 
-@pytest.mark.parametrize("role", ("v1", "scoped_teamlead", "wrong_profile", "gemini_worker"))
+@pytest.mark.parametrize(
+    "role", ("v1", "scoped_teamlead", "wrong_profile", "gemini_worker")
+)
 def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, role):
     unit = "the-hive-home-broker.service"
     invocation = "a" * 32
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
     gemini = role == "gemini_worker"
     slot = (
-        None if role == "v1" or gemini
+        None
+        if role == "v1" or gemini
         else system_bus.ManagedTeamleadSlot("tl-" + "7" * 32, "BW_Work", "c1,c9")
     )
-    principal = "dw-" + "7" * 32 if gemini else "v1" if slot is None else slot.principal_id
-    gemini_selection = AgentStartGeminiSelection(
-        "gemini-project", "hmac-sha256:" + "a" * 64, "gemini-3.1-flash-lite", "low",
-    ) if gemini else None
+    principal = (
+        "dw-" + "7" * 32 if gemini else "v1" if slot is None else slot.principal_id
+    )
+    gemini_selection = (
+        AgentStartGeminiSelection(
+            "gemini-project",
+            "hmac-sha256:" + "a" * 64,
+            "gemini-3.1-flash-lite",
+            "low",
+        )
+        if gemini
+        else None
+    )
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
     source._teamlead_slot = slot
-    source._profile = profile_binding(profile_id="GPT1" if role == "wrong_profile" or slot is None else slot.profile_id)
+    source._profile = profile_binding(
+        profile_id="GPT1"
+        if role == "wrong_profile" or slot is None
+        else slot.profile_id
+    )
     attempt._source = source
     relay = system_bus.OpenAICanaryRelayBinding(
         "b" * 32,
@@ -4762,10 +6339,13 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, r
         "c" * 64,
         17,
         monotonic_ns() + 10**9,
-        managed=slot is not None or gemini, teamlead_slot=slot,
+        managed=slot is not None or gemini,
+        teamlead_slot=slot,
         worker_principal_id=principal if gemini else None,
         worker_mcs_pair="c1,c9" if gemini else None,
-        upstream=system_bus.RelayUpstream.GEMINI if gemini else system_bus.RelayUpstream.OPENAI,
+        upstream=system_bus.RelayUpstream.GEMINI
+        if gemini
+        else system_bus.RelayUpstream.OPENAI,
     )
     attempt._deadline_ns = relay.deadline_ns
     own = SimpleNamespace(
@@ -4825,20 +6405,30 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch, r
 
     executable = AgentStartExecutablePin("/usr/local/bin/codex-native", "f" * 64)
     binding = SimpleNamespace(
-        identity=SimpleNamespace(mcs_pair="c1,c9"), executable=executable,
+        identity=SimpleNamespace(mcs_pair="c1,c9"),
+        executable=executable,
         gemini_selection=gemini_selection,
     )
     stdio = system_bus._RootV1StdioHandoff(
-        DirectoryIdentity(1, 2, 0o40750), 17,
-        principal, relay, 0o755,
-        worker_project=(DirectoryIdentity(8, 41, 0o40750), SimpleNamespace(write_roots=()))
-        if gemini else None,
+        DirectoryIdentity(1, 2, 0o40750),
+        17,
+        principal,
+        relay,
+        0o755,
+        worker_project=(
+            DirectoryIdentity(8, 41, 0o40750),
+            SimpleNamespace(write_roots=()),
+        )
+        if gemini
+        else None,
     )
     monkeypatch.setenv("INVOCATION_ID", invocation)
     monkeypatch.setattr(system_bus, "pidfs_identity", lambda fd: (11, 19))
     monkeypatch.setattr(system_bus, "lease_v1_agent_launcher_credential", credential)
     if role == "wrong_profile":
-        with pytest.raises(system_bus.RootSystemBusError, match="root_agent_openai_scope_invalid"):
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="root_agent_openai_scope_invalid"
+        ):
             with attempt._lease_launcher_stdio(binding, stdio, relay, listener()):
                 pytest.fail("the mismatched profile must not publish credentials")
         assert observed == []
@@ -4872,7 +6462,8 @@ def test_worker_attempt_stops_the_verified_invocation_on_abort(monkeypatch, fail
 
     if failure == "claim":
         connection = SimpleNamespace(
-            setblocking=lambda _: None, fileno=lambda: 10,
+            setblocking=lambda _: None,
+            fileno=lambda: 10,
             close=lambda: events.append(("close claim", None)),
         )
         attempt._listener = SimpleNamespace(accept=lambda: (connection, None))
@@ -4881,24 +6472,43 @@ def test_worker_attempt_stops_the_verified_invocation_on_abort(monkeypatch, fail
         reference = SimpleNamespace(read_post_start=lambda: observed)
         monkeypatch.setattr(attempt_type, "_wait_for_input", lambda *_: None)
         monkeypatch.setattr(attempt_type, "_require_submission", lambda *_: None)
-        monkeypatch.setattr(attempt_type, "_run", lambda self: self._serve_claim(reference, pending, None))
+        monkeypatch.setattr(
+            attempt_type,
+            "_run",
+            lambda self: self._serve_claim(reference, pending, None),
+        )
         expected = [("close claim", None), ("stop", observed)]
     else:
+
         def finish_native(self):
             self._verified_worker_start = observed
             resources = ExitStack()
             resources.callback(events.append, ("close session", None))
-            stream = SimpleNamespace(shutdown=lambda how: events.append(("shutdown stream", how)))
+            stream = SimpleNamespace(
+                shutdown=lambda how: events.append(("shutdown stream", how))
+            )
             self._managed_session = system_bus._RootManagedAgentSession(
-                object(), observed, stream, 10, resources, stop_failed_worker=self._stop_failed_worker,
+                object(),
+                observed,
+                stream,
+                10,
+                resources,
+                stop_failed_worker=self._stop_failed_worker,
             )
 
         monkeypatch.setattr(attempt_type, "_run", finish_native)
         monkeypatch.setattr(attempt_type, "_effect_guard", reject)
-        expected = [("shutdown stream", socket.SHUT_RDWR), ("stop", observed), ("close session", None)]
+        expected = [
+            ("shutdown stream", socket.SHUT_RDWR),
+            ("stop", observed),
+            ("close session", None),
+        ]
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        assert executor.submit(attempt.run).result(timeout=3) == system_bus._unavailable_dynamic_teamlead_control2_result()
+        assert (
+            executor.submit(attempt.run).result(timeout=3)
+            == system_bus._unavailable_dynamic_teamlead_control2_result()
+        )
     attempt._discard_managed_session()
     assert events == expected
 
@@ -4920,9 +6530,13 @@ def test_aborted_worker_exit_wait_never_acts_on_a_replacement(monkeypatch, repla
     observer = SimpleNamespace(worker_family_ended=read)
     if replacement:
         with pytest.raises(system_bus.RootSystemBusError, match="pid1_unit_drift"):
-            system_bus._Pid1StartObserver.wait_for_aborted_worker_exit(observer, observed, deadline)
+            system_bus._Pid1StartObserver.wait_for_aborted_worker_exit(
+                observer, observed, deadline
+            )
     else:
-        system_bus._Pid1StartObserver.wait_for_aborted_worker_exit(observer, observed, deadline)
+        system_bus._Pid1StartObserver.wait_for_aborted_worker_exit(
+            observer, observed, deadline
+        )
     assert reads == [observed, observed]
 
 
@@ -5249,7 +6863,11 @@ def _call_control2(gateway, root_owner):
 @pytest.mark.parametrize("include_thread_id", [False, True])
 @pytest.mark.parametrize("challenge_mode", [None, "ready", "denied"])
 def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
-    private_bus, monkeypatch, live_mcp_pidfd, challenge_mode, include_thread_id,
+    private_bus,
+    monkeypatch,
+    live_mcp_pidfd,
+    challenge_mode,
+    include_thread_id,
 ):
     from the_hive.dynamic_teamlead_root_ipc import request_regular_teamlead_start
     from the_hive.queen_start_authorization import QueenWorkerDelivery
@@ -5258,14 +6876,24 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         pytest.skip("Gateway fixture uses an unprivileged peer")
     host = reconciled_host()
     broker = system_bus.HomeBrokerControlService(
-        host, 7, SPEC, private_bus_address=private_bus.address, _control2_only=True,
+        host,
+        7,
+        SPEC,
+        private_bus_address=private_bus.address,
+        _control2_only=True,
     )
     helper = system_bus._Pid1UnitFileSpec(
-        system_bus._CONTROL2_GATEWAY_HELPER, 0o755, "a" * 64, "release",
+        system_bus._CONTROL2_GATEWAY_HELPER,
+        0o755,
+        "a" * 64,
+        "release",
     )
     pid = os.getpid()
     worker = system_bus.GatewaySocketPeer(
-        pid, os.getuid(), os.getgid(), *system_bus.pidfs_identity(live_mcp_pidfd),
+        pid,
+        os.getuid(),
+        os.getgid(),
+        *system_bus.pidfs_identity(live_mcp_pidfd),
     )
     gateway_pid = pid + 1
     gateway_fd = 321
@@ -5290,7 +6918,10 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         if sender != gw.get_unique_name():
             raise system_bus.RootSystemBusError("control2_gateway_boot_invalid")
         observed = system_bus._Control2CallerIdentity(
-            gateway_pid, worker.uid, (worker.gid,), system_bus._CONTROL2_GATEWAY_LABEL,
+            gateway_pid,
+            worker.uid,
+            (worker.gid,),
+            system_bus._CONTROL2_GATEWAY_LABEL,
         )
         gateway_live.set()
         try:
@@ -5308,7 +6939,9 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         require_current()
         assert gateway_live.is_set()
         assert deadline > monotonic_ns()
-        assert system_bus.pidfs_identity(worker_fd) == system_bus.pidfs_identity(live_mcp_pidfd)
+        assert system_bus.pidfs_identity(worker_fd) == system_bus.pidfs_identity(
+            live_mcp_pidfd
+        )
         received.append(proof)
         if proof.repository_id == "revoked":
             host.mark_participant_lost(
@@ -5317,9 +6950,13 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             return True
         elif challenge_mode is not None:
             assert request_model is not None
-            ready = request_model(system_bus.RegularModelChallenge(
-                proof.request_id, "gpt-6.2-sol", "a" * 64,
-            ))
+            ready = request_model(
+                system_bus.RegularModelChallenge(
+                    proof.request_id,
+                    "gpt-6.2-sol",
+                    "a" * 64,
+                )
+            )
             assert ready is (challenge_mode == "ready")
             if not ready:
                 return False
@@ -5340,33 +6977,51 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         return tuple(reply.get_args_list())
 
     monkeypatch.setattr(
-        system_bus._RootAgentStartAttempt, "_lease_native_system_bus",
+        system_bus._RootAgentStartAttempt,
+        "_lease_native_system_bus",
         staticmethod(private_reader),
     )
     monkeypatch.setattr(system_bus, "_lease_control2_gateway_process", lease_gateway)
     monkeypatch.setattr(system_bus, "_require_control2_pidfd", check_pidfd)
-    with private_reader() as gw, private_reader() as other, ThreadPoolExecutor(1) as pool:
+    with (
+        private_reader() as gw,
+        private_reader() as other,
+        ThreadPoolExecutor(1) as pool,
+    ):
         other.request_name(system_bus._SYSTEMD_NAME, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
         GLib.idle_add(ready.set)
         future = pool.submit(
-            broker.run_regular_starts, helper, consume, model_challenges=challenge_mode is not None,
+            broker.run_regular_starts,
+            helper,
+            consume,
+            model_challenges=challenge_mode is not None,
             deliver=deliver,
         )
         try:
             assert ready.wait(2)
             proof = QueenStartAuthorization(
-                "b" * 32, "queen", "repository", worker, monotonic_ns(),
+                "b" * 32,
+                "queen",
+                "repository",
+                worker,
+                monotonic_ns(),
                 include_thread_id=include_thread_id,
             )
             encode = encode_queen_start_authorization
             unavailable = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
-            assert request(gw, encode(proof), destination=system_bus.BUS_NAME) == unavailable
+            assert (
+                request(gw, encode(proof), destination=system_bus.BUS_NAME)
+                == unavailable
+            )
             assert request(other, encode(proof)) == unavailable
             assert request(gw, encode(proof) + b"\n") == unavailable
             expired = replace(proof, issued_ns=monotonic_ns() - 11 * 10**9)
             assert request(gw, encode(expired)) == unavailable
             replaced_worker = replace(worker, pidfs_inode=worker.pidfs_inode + 1)
-            assert request(gw, encode(replace(proof, worker=replaced_worker))) == unavailable
+            assert (
+                request(gw, encode(replace(proof, worker=replaced_worker)))
+                == unavailable
+            )
             assert received == []
             visited = []
 
@@ -5380,9 +7035,14 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
                 return challenge_mode == "ready"
 
             result = request_regular_teamlead_start(
-                gw, proof, deadline_ns=monotonic_ns() + 5_000_000_000, on_challenge=prepare_model,
+                gw,
+                proof,
+                deadline_ns=monotonic_ns() + 5_000_000_000,
+                on_challenge=prepare_model,
             )
-            assert result["status"] == ("unavailable" if challenge_mode == "denied" else "started")
+            assert result["status"] == (
+                "unavailable" if challenge_mode == "denied" else "started"
+            )
             assert result.get("thread_id") == (
                 thread_id if include_thread_id and challenge_mode != "denied" else None
             )
@@ -5390,7 +7050,9 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             assert request(gw, encode(proof)) == unavailable
             assert received == [proof]
             delivery = replace(
-                proof, request_id="e" * 32, include_thread_id=False,
+                proof,
+                request_id="e" * 32,
+                include_thread_id=False,
                 worker_delivery=QueenWorkerDelivery("a" * 32, "tl-" + "f" * 32),
             )
             assert request(other, encode(delivery)) == unavailable
@@ -5406,16 +7068,26 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             future.result(5)
 
 
-@pytest.mark.parametrize("drift", [None, "principal", "account", "credential", "reasoning", "model"])
+@pytest.mark.parametrize(
+    "drift", [None, "principal", "account", "credential", "reasoning", "model"]
+)
 def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift):
     snapshot = registry_snapshot()
     principal = replace(
-        snapshot.runtime_principals[0], profile_id="GPT1", model="gpt-6.2-sol", reasoning="low",
+        snapshot.runtime_principals[0],
+        profile_id="GPT1",
+        model="gpt-6.2-sol",
+        reasoning="low",
     )
-    profile = system_bus.ProfileBinding(principal.profile_id, principal.credential_binding_id)
+    profile = system_bus.ProfileBinding(
+        principal.profile_id, principal.credential_binding_id
+    )
     request = system_bus.DynamicTeamleadRequest(
-        principal.principal_id, principal.account_id, snapshot.generation + 1,
-        "gpt-6.2-sol", "low",
+        principal.principal_id,
+        principal.account_id,
+        snapshot.generation + 1,
+        "gpt-6.2-sol",
+        "low",
     )
     plan = system_bus.DynamicTeamleadPlan(request, profile, principal)
     if drift == "principal":
@@ -5423,37 +7095,76 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     elif drift == "account":
         plan = replace(plan, profile_binding=replace(profile, profile_id="GPT2"))
     elif drift == "credential":
-        plan = replace(plan, profile_binding=replace(profile, credential_binding_id="hmac-sha256:" + "b" * 64))
+        plan = replace(
+            plan,
+            profile_binding=replace(
+                profile, credential_binding_id="hmac-sha256:" + "b" * 64
+            ),
+        )
     elif drift == "reasoning":
         plan = replace(plan, request=replace(request, reasoning="high"))
     elif drift == "model":
         plan = replace(plan, request=replace(request, model="gpt-6-astra"))
-    eligible = system_bus._matches_prepared_v1_pool_scope(plan, principal.principal_id, profile)
+    eligible = system_bus._matches_prepared_v1_pool_scope(
+        plan, principal.principal_id, profile
+    )
     assert eligible is (drift is None)
 
 
 @pytest.mark.parametrize("profile_id", ("BW_Work", "work-cli"))
-def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidence(profile_id):
+def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidence(
+    profile_id,
+):
     snapshot = registry_snapshot()
-    principal = replace(snapshot.runtime_principals[0], profile_id=profile_id, model="gpt-6.2-sol", reasoning="low")
+    principal = replace(
+        snapshot.runtime_principals[0],
+        profile_id=profile_id,
+        model="gpt-6.2-sol",
+        reasoning="low",
+    )
     meter = "BW_Work"
     aliases = {} if profile_id == meter else {profile_id: meter}
     snapshot = replace(snapshot, runtime_principals=(principal,))
     now = datetime.now(UTC)
     evidence = UsageEvidenceV2(
-        (AccountUsageEvidenceV2(
-            meter, (), (), (),
-            CurrentQuotaV2(now - timedelta(minutes=1), now + timedelta(minutes=5), 80.0),
-        ),),
-        "partial", now, now,
-        (PoolAuthorityV2(
-            meter, meter, "openai", ("persistent",), ("sol",),
-            True, True, True, "low", "xhigh",
-        ),),
+        (
+            AccountUsageEvidenceV2(
+                meter,
+                (),
+                (),
+                (),
+                CurrentQuotaV2(
+                    now - timedelta(minutes=1), now + timedelta(minutes=5), 80.0
+                ),
+            ),
+        ),
+        "partial",
+        now,
+        now,
+        (
+            PoolAuthorityV2(
+                meter,
+                meter,
+                "openai",
+                ("persistent",),
+                ("sol",),
+                True,
+                True,
+                True,
+                "low",
+                "xhigh",
+            ),
+        ),
         ModelInvocabilityProjectionV1(
-            "complete", "fixture", (
-                ModelInvocabilityV1(meter, "gpt-6.3-sol", "codex_cli", True, True, True, True),
-                ModelInvocabilityV1("GPT1", "gpt-6.4-sol", "codex_cli", True, True, True, True),
+            "complete",
+            "fixture",
+            (
+                ModelInvocabilityV1(
+                    meter, "gpt-6.3-sol", "codex_cli", True, True, True, True
+                ),
+                ModelInvocabilityV1(
+                    "GPT1", "gpt-6.4-sol", "codex_cli", True, True, True, True
+                ),
             ),
         ),
     )
@@ -5463,29 +7174,76 @@ def test_enrolled_teamlead_uses_the_latest_sol_and_requires_fresh_resume_evidenc
     assert plan.request.model == "gpt-6.3-sol"
     assert plan.request.reasoning == "low"
     assert plan.profile_binding.metered_account_id == meter
-    assert rank(snapshot, evidence, resume_model=(principal.principal_id, "gpt-6.3-sol"), **options) == (plan,)
-    assert rank(snapshot, evidence, resume_model=(principal.principal_id, "gpt-6.4-sol"), **options) == ()
+    assert rank(
+        snapshot,
+        evidence,
+        resume_model=(principal.principal_id, "gpt-6.3-sol"),
+        **options,
+    ) == (plan,)
+    assert (
+        rank(
+            snapshot,
+            evidence,
+            resume_model=(principal.principal_id, "gpt-6.4-sol"),
+            **options,
+        )
+        == ()
+    )
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6-sol", "gpt-6.12-sol"])
-@pytest.mark.parametrize("failure", [
-    None, "already_attested", "attested_newer_sol", "newer_sol_account_mismatch",
-    "drift", "model_denied", "quota_expired",
-    "probe_rejected_with_alternative", "alternative_expires_during_probe",
-    "alternative_overtakes_during_probe", "alternative_qualifies_during_probe",
-    "alternative_frees_during_probe",
-    "probe_unpublished", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
-    "home_replaced", "home_replaced_during_probe",
-    "runner_busy", "runner_busy_during_probe", "record_conflict", "record_conflict_runner_busy", "revoked_before_adoption",
-    "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding",
-    "resume_missing_evidence", "resume_model_denied", "resume_account_mismatch",
-    "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
-    "review_submitted", "review_accepted_request_lost", "review_submission_uncertain",
-    "review_submission_unsent", "review_result_timeout",
-    "review_demand_proof", "review_invalid_input",
-])
+@pytest.mark.parametrize(
+    "failure",
+    [
+        None,
+        "already_attested",
+        "attested_newer_sol",
+        "newer_sol_account_mismatch",
+        "drift",
+        "model_denied",
+        "quota_expired",
+        "probe_rejected_with_alternative",
+        "alternative_expires_during_probe",
+        "alternative_overtakes_during_probe",
+        "alternative_qualifies_during_probe",
+        "alternative_frees_during_probe",
+        "probe_unpublished",
+        "start_failed",
+        "start_outcome_unknown",
+        "start_none_runner_busy",
+        "home_replaced",
+        "home_replaced_during_probe",
+        "runner_busy",
+        "runner_busy_during_probe",
+        "record_conflict",
+        "record_conflict_runner_busy",
+        "revoked_before_adoption",
+        "resume",
+        "resume_upgraded",
+        "resume_other_project",
+        "resume_missing_binding",
+        "resume_missing_evidence",
+        "resume_model_denied",
+        "resume_account_mismatch",
+        "unknown_review_assignment",
+        "review_view_not_bound",
+        "review_wrong_repository",
+        "review_wrong_boot",
+        "review_submitted",
+        "review_accepted_request_lost",
+        "review_submission_uncertain",
+        "review_submission_unsent",
+        "review_result_timeout",
+        "review_demand_proof",
+        "review_invalid_input",
+    ],
+)
 def test_regular_pool_reserves_the_best_free_bound_principal(
-    tmp_path, monkeypatch, failure, model_id,
+    tmp_path,
+    monkeypatch,
+    capsys,
+    failure,
+    model_id,
 ):
     alternative_expires = failure == "alternative_expires_during_probe"
     alternative_overtakes = failure == "alternative_overtakes_during_probe"
@@ -5497,7 +7255,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     )
     record_conflict = failure in {"record_conflict", "record_conflict_runner_busy"}
     retains_reservation = failure in {
-        "start_outcome_unknown", "start_none_runner_busy", "record_conflict_runner_busy",
+        "start_outcome_unknown",
+        "start_none_runner_busy",
+        "record_conflict_runner_busy",
     }
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
@@ -5505,15 +7265,24 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     broker._release = SPEC
     snapshot = registry_snapshot()
     first = replace(
-        snapshot.runtime_principals[0], profile_id="GPT1", reasoning="low", model=model_id,
+        snapshot.runtime_principals[0],
+        profile_id="GPT1",
+        reasoning="low",
+        model=model_id,
     )
     better = replace(
-        first, account_id="second-account", principal_id="tl-" + "a" * 32,
-        profile_id="GPT2", credential_binding_id="hmac-sha256:" + "b" * 64,
+        first,
+        account_id="second-account",
+        principal_id="tl-" + "a" * 32,
+        profile_id="GPT2",
+        credential_binding_id="hmac-sha256:" + "b" * 64,
     )
     third = replace(
-        first, account_id="unknown-account", principal_id="tl-" + "c" * 32,
-        profile_id="GPT3", credential_binding_id="hmac-sha256:" + "c" * 64,
+        first,
+        account_id="unknown-account",
+        principal_id="tl-" + "c" * 32,
+        profile_id="GPT3",
+        credential_binding_id="hmac-sha256:" + "c" * 64,
     )
     fallback_principal = third if third_wins else better
     expected_principal = fallback_principal if probe_rejected else first
@@ -5522,11 +7291,13 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         accounts=(
             snapshot.accounts[0],
             replace(
-                snapshot.accounts[0], account_id=better.account_id,
+                snapshot.accounts[0],
+                account_id=better.account_id,
                 credential_binding_id=better.credential_binding_id,
             ),
             replace(
-                snapshot.accounts[0], account_id=third.account_id,
+                snapshot.accounts[0],
+                account_id=third.account_id,
                 credential_binding_id=third.credential_binding_id,
             ),
         ),
@@ -5549,12 +7320,17 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     home_path.mkdir(mode=0o700)
     home_info, parent_info = home_path.stat(), home_parent.stat()
     home_pin = DirectoryIdentity(home_info.st_dev, home_info.st_ino, home_info.st_mode)
-    parent_pin = DirectoryIdentity(parent_info.st_dev, parent_info.st_ino, parent_info.st_mode)
+    parent_pin = DirectoryIdentity(
+        parent_info.st_dev, parent_info.st_ino, parent_info.st_mode
+    )
     now = datetime.now(UTC)
     usage = UsageEvidenceV2(
         tuple(
             AccountUsageEvidenceV2(
-                name, (), (), (),
+                name,
+                (),
+                (),
+                (),
                 CurrentQuotaV2(
                     now - timedelta(minutes=3),
                     now + timedelta(minutes=-1 if expired else 2),
@@ -5567,19 +7343,39 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                 ("GPT3", 70.0, not (alternative_expires or alternative_overtakes)),
             )
         ),
-        "partial", now, now,
+        "partial",
+        now,
+        now,
         tuple(
             PoolAuthorityV2(
-                name, name, "openai", ("persistent",), ("sol",),
-                True, True, True, "low", "xhigh",
+                name,
+                name,
+                "openai",
+                ("persistent",),
+                ("sol",),
+                True,
+                True,
+                True,
+                "low",
+                "xhigh",
             )
             for name in ("GPT1", "GPT2", "GPT3")
         ),
         ModelInvocabilityProjectionV1(
-            "complete", "fixture", (
-                ModelInvocabilityV1("GPT2", better.model, "codex_cli", True, True, True, True),
+            "complete",
+            "fixture",
+            (
                 ModelInvocabilityV1(
-                    "GPT3", third.model, "codex_cli", True, True, True, True,
+                    "GPT2", better.model, "codex_cli", True, True, True, True
+                ),
+                ModelInvocabilityV1(
+                    "GPT3",
+                    third.model,
+                    "codex_cli",
+                    True,
+                    True,
+                    True,
+                    True,
                 ),
             ),
         ),
@@ -5593,22 +7389,42 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     retired_views = []
     review_input_checks = []
     deliver_review = failure in {
-        "review_submitted", "review_accepted_request_lost", "review_submission_uncertain",
-        "review_submission_unsent", "review_result_timeout",
-        "review_demand_proof", "review_invalid_input",
+        "review_submitted",
+        "review_accepted_request_lost",
+        "review_submission_uncertain",
+        "review_submission_unsent",
+        "review_result_timeout",
+        "review_demand_proof",
+        "review_invalid_input",
     }
     review_boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
     review = deliver_review or failure in {
-        "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
+        "unknown_review_assignment",
+        "review_view_not_bound",
+        "review_wrong_repository",
+        "review_wrong_boot",
     }
     resuming = failure in {
-        "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding",
-        "resume_missing_evidence", "resume_model_denied", "resume_account_mismatch",
+        "resume",
+        "resume_upgraded",
+        "resume_other_project",
+        "resume_missing_binding",
+        "resume_missing_evidence",
+        "resume_model_denied",
+        "resume_account_mismatch",
     }
-    upgraded = failure in {"attested_newer_sol", "newer_sol_account_mismatch", "resume_upgraded"}
+    upgraded = failure in {
+        "attested_newer_sol",
+        "newer_sol_account_mismatch",
+        "resume_upgraded",
+    }
     selected_model = "gpt-6.20-sol" if upgraded else first.model
     proof = QueenStartAuthorization(
-        "a" * 32, "queen", "repository", object(), monotonic_ns(),
+        "a" * 32,
+        "queen",
+        "repository",
+        object(),
+        monotonic_ns(),
         resume_thread_id=thread_id if resuming else None,
         review_assignment_id=thread_id if review else None,
     )
@@ -5619,74 +7435,136 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         )
 
         prepared_review = PreparedRootReviewAssignment(
-            thread_id, "other-project" if failure == "review_wrong_repository" else proof.repository_id,
-            proof.principal_id, first.principal_id,
+            thread_id,
+            "other-project"
+            if failure == "review_wrong_repository"
+            else proof.repository_id,
+            proof.principal_id,
+            first.principal_id,
             thread_id if failure == "review_wrong_boot" else review_boot_id,
-            "d" * 64, "Review the prepared source.",
+            "d" * 64,
+            "Review the prepared source.",
             DirectoryIdentity(9, 11, 0o40555),
         )
         registry.prepare_review_assignment(prepared_review, before_create=lambda: None)
-        with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_review_assignment_unavailable"):
+        with pytest.raises(
+            RootFleetV2RegistryError, match="fleet_v2_review_assignment_unavailable"
+        ):
             registry.prepare_review_assignment(
                 replace(prepared_review, task="Replacement task"),
-                before_create=lambda: pytest.fail("replacement reached the publication boundary"),
+                before_create=lambda: pytest.fail(
+                    "replacement reached the publication boundary"
+                ),
             )
-        assert registry.require_prepared_review(
-            thread_id, repository_id=prepared_review.repository_id,
-            queen_id=prepared_review.queen_id, boot_id=prepared_review.boot_id,
-        ) == prepared_review
+        assert (
+            registry.require_prepared_review(
+                thread_id,
+                repository_id=prepared_review.repository_id,
+                queen_id=prepared_review.queen_id,
+                boot_id=prepared_review.boot_id,
+            )
+            == prepared_review
+        )
     existing_binding = None
     if resuming and failure != "resume_missing_binding":
-        from the_hive.dynamic_teamlead import DynamicTeamleadRequest, prepare_dynamic_teamlead
+        from the_hive.dynamic_teamlead import (
+            DynamicTeamleadRequest,
+            prepare_dynamic_teamlead,
+        )
 
         plan = prepare_dynamic_teamlead(
             snapshot,
             DynamicTeamleadRequest(
-                first.principal_id, first.account_id, snapshot.generation, selected_model, first.reasoning,
+                first.principal_id,
+                first.account_id,
+                snapshot.generation,
+                selected_model,
+                first.reasoning,
             ),
             system_bus.ProfileBinding(first.profile_id, first.credential_binding_id),
             allow_sol_revision=True,
         )
-        repository_id = "other-project" if failure == "resume_other_project" else proof.repository_id
+        repository_id = (
+            "other-project"
+            if failure == "resume_other_project"
+            else proof.repository_id
+        )
         registry.bind_managed_thread(
-            plan, thread_id=thread_id, repository_id=repository_id,
-            queen_id=proof.principal_id, home=home_pin, before_create=lambda: None,
+            plan,
+            thread_id=thread_id,
+            repository_id=repository_id,
+            queen_id=proof.principal_id,
+            home=home_pin,
+            before_create=lambda: None,
         )
         existing_binding = thread_binding.read_bytes()
 
     def publish_model():
         nonlocal usage
-        usage = replace(usage, model_invocability=replace(
-            usage.model_invocability, capabilities=(
-                *usage.model_invocability.capabilities,
-                ModelInvocabilityV1("GPT1", selected_model, "codex_cli", True, True, True, True),
+        usage = replace(
+            usage,
+            model_invocability=replace(
+                usage.model_invocability,
+                capabilities=(
+                    *usage.model_invocability.capabilities,
+                    ModelInvocabilityV1(
+                        "GPT1", selected_model, "codex_cli", True, True, True, True
+                    ),
+                ),
             ),
-        ))
+        )
 
     if failure == "resume_model_denied":
-        usage = replace(usage, model_invocability=replace(
-            usage.model_invocability, capabilities=(
-                *usage.model_invocability.capabilities,
-                ModelInvocabilityV1("GPT1", selected_model, "codex_cli", True, True, True, False),
+        usage = replace(
+            usage,
+            model_invocability=replace(
+                usage.model_invocability,
+                capabilities=(
+                    *usage.model_invocability.capabilities,
+                    ModelInvocabilityV1(
+                        "GPT1", selected_model, "codex_cli", True, True, True, False
+                    ),
+                ),
             ),
-        ))
+        )
     if (
-        (deliver_review and failure not in {"review_demand_proof", "review_invalid_input"})
+        (
+            deliver_review
+            and failure not in {"review_demand_proof", "review_invalid_input"}
+        )
         or upgraded
-        or failure in {"already_attested", "resume", "resume_other_project", "resume_missing_binding"}
+        or failure
+        in {
+            "already_attested",
+            "resume",
+            "resume_other_project",
+            "resume_missing_binding",
+        }
     ):
         publish_model()
     if upgraded or failure in {"resume", "review_submitted"}:
         challenger = "gpt-6.30-sol" if resuming else "gpt-6.3-sol"
-        usage = replace(usage, model_invocability=replace(
-            usage.model_invocability, capabilities=(
-                *usage.model_invocability.capabilities,
-                ModelInvocabilityV1("GPT1", challenger, "codex_cli", True, True, True, True),
-                ModelInvocabilityV1("GPT1", "gpt-9-sol", "codex_cli", True, True, True, False),
-                ModelInvocabilityV1("GPT1", "gpt-9-terra", "codex_cli", True, True, True, True),
-                ModelInvocabilityV1("GPT1", "gpt-8-sol", "different_runner", True, True, True, True),
+        usage = replace(
+            usage,
+            model_invocability=replace(
+                usage.model_invocability,
+                capabilities=(
+                    *usage.model_invocability.capabilities,
+                    ModelInvocabilityV1(
+                        "GPT1", challenger, "codex_cli", True, True, True, True
+                    ),
+                    ModelInvocabilityV1(
+                        "GPT1", "gpt-9-sol", "codex_cli", True, True, True, False
+                    ),
+                    ModelInvocabilityV1(
+                        "GPT1", "gpt-9-terra", "codex_cli", True, True, True, True
+                    ),
+                    ModelInvocabilityV1(
+                        "GPT1", "gpt-8-sol", "different_runner", True, True, True, True
+                    ),
+                ),
             ),
-        ))
+        )
 
     @contextmanager
     def reserve(plan, repository, _deadline):
@@ -5702,35 +7580,66 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             yield None
             return
         identity = BrokerIdentity(
-            plan.principal.principal_id, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4,
+            plan.principal.principal_id,
+            3,
+            MCS,
+            "slot",
+            7,
+            "a" * 64,
+            "b" * 64,
+            4,
         )
         pending = PendingStartBinding(
-            SPEC, snapshot.generation, plan.principal.principal_id, identity, home_pin,
-            "e" * 64, home_info.st_uid, home_info.st_gid, _EXECUTABLE,
+            SPEC,
+            snapshot.generation,
+            plan.principal.principal_id,
+            identity,
+            home_pin,
+            "e" * 64,
+            home_info.st_uid,
+            home_info.st_gid,
+            _EXECUTABLE,
             AgentStartCodexSelection(plan.request.model, plan.request.reasoning),
         )
         if failure == "drift":
-            _write_private_fixture(registry_path, _fleet_bytes(replace(snapshot, generation=8)))
+            _write_private_fixture(
+                registry_path, _fleet_bytes(replace(snapshot, generation=8))
+            )
         if failure == "model_denied":
-            usage = replace(usage, model_invocability=replace(
-                usage.model_invocability, capabilities=(
-                    *usage.model_invocability.capabilities,
-                    ModelInvocabilityV1("GPT1", first.model, "codex_cli", True, True, True, False),
+            usage = replace(
+                usage,
+                model_invocability=replace(
+                    usage.model_invocability,
+                    capabilities=(
+                        *usage.model_invocability.capabilities,
+                        ModelInvocabilityV1(
+                            "GPT1", first.model, "codex_cli", True, True, True, False
+                        ),
+                    ),
                 ),
-            ))
+            )
         if failure == "quota_expired":
             expired = replace(
                 usage.accounts[0].current_quota, expires_at=now - timedelta(minutes=1)
             )
             usage = replace(
-                usage, accounts=(replace(usage.accounts[0], current_quota=expired), *usage.accounts[1:])
+                usage,
+                accounts=(
+                    replace(usage.accounts[0], current_quota=expired),
+                    *usage.accounts[1:],
+                ),
             )
         if failure == "home_replaced":
             replace_home()
         parent_fd = os.open(home_parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             yield system_bus._RootRegistryAgentStartSource(
-                registry, plan.request, plan.profile_binding, pending, parent_fd, parent_pin,
+                registry,
+                plan.request,
+                plan.profile_binding,
+                pending,
+                parent_fd,
+                parent_pin,
                 allow_sol_revision=True,
             )
         finally:
@@ -5741,7 +7650,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         home_path.rename(home_parent / "former")
         home_path.mkdir(mode=0o700)
 
-    def start(source, accepted, _worker, _deadline, require_current, activity, *, review_assignment=None):
+    def start(
+        source,
+        accepted,
+        _worker,
+        _deadline,
+        require_current,
+        activity,
+        *,
+        review_assignment=None,
+    ):
         require_current()
         assert accepted is proof and host.snapshot().active_leases_or_reservations == 1
         assert activity.host_generation == host.snapshot().host_generation
@@ -5749,13 +7667,19 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert source._selection.agent_id == expected_principal.principal_id
         assert source._selection.model == selected_model
         if upgraded:
+
             def read_bound_selection():
                 with source.lease_current_selection(deadline_ns=_deadline):
-                    return source.read_current_binding(deadline_ns=_deadline).codex_selection
+                    return source.read_current_binding(
+                        deadline_ns=_deadline
+                    ).codex_selection
 
             with ThreadPoolExecutor(max_workers=1) as pool:
-                assert pool.submit(read_bound_selection).result(2) == AgentStartCodexSelection(
-                    selected_model, first.reasoning,
+                assert pool.submit(read_bound_selection).result(
+                    2
+                ) == AgentStartCodexSelection(
+                    selected_model,
+                    first.reasoning,
                 )
         started.append(source._profile.profile_id)
         if failure in {"start_failed", "start_none_runner_busy"}:
@@ -5767,16 +7691,28 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         resources.enter_context(stream)
         resources.enter_context(peer)
         process = system_bus.Pid1PostStart(
-            UNIT, INVOCATION.hex(), *_CGROUP, GENERATION, monotonic_ns(),
-            _UID, _GID, PidfdIdentity(_PID, _START_TICKS),
+            UNIT,
+            INVOCATION.hex(),
+            *_CGROUP,
+            GENERATION,
+            monotonic_ns(),
+            _UID,
+            _GID,
+            PidfdIdentity(_PID, _START_TICKS),
         )
         pidfd = os.pidfd_open(_PID)
         resources.callback(os.close, pidfd)
         thread = system_bus.NativeCodexManagedThread(
-            thread_id, source._binding.codex_selection, (), b"", review_workspace=deliver_review,
+            thread_id,
+            source._binding.codex_selection,
+            (),
+            b"",
+            review_workspace=deliver_review,
         )
         assert (review_assignment is not None) is deliver_review
-        session = system_bus._RootManagedAgentSession(thread, process, stream, pidfd, resources)
+        session = system_bus._RootManagedAgentSession(
+            thread, process, stream, pidfd, resources
+        )
         if deliver_review:
             assert review_assignment == prepared_review
             session.review_input = "attested fixture and review task"
@@ -5786,16 +7722,24 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             )
         return session
 
-    def submit_review(_stream, _credentials, thread, task, *, deadline_ns, cancelled, authorize):
-        assert deliver_review and deadline_ns > monotonic_ns() and not cancelled.is_set()
-        assert thread.thread_id == thread_id and task == "attested fixture and review task"
+    def submit_review(
+        _stream, _credentials, thread, task, *, deadline_ns, cancelled, authorize
+    ):
+        assert (
+            deliver_review and deadline_ns > monotonic_ns() and not cancelled.is_set()
+        )
+        assert (
+            thread.thread_id == thread_id and task == "attested fixture and review task"
+        )
         consumed = root / f"submitted-review-{thread_id}.json"
         assert not consumed.exists()
         with authorize():
             assert consumed.read_text() == thread_id + "\n"
             review_submissions.append(thread.thread_id)
             if failure == "review_submission_uncertain":
-                raise system_bus.NativeCodexReadbackError("native_codex_review_submission_unconfirmed")
+                raise system_bus.NativeCodexReadbackError(
+                    "native_codex_review_submission_unconfirmed"
+                )
             if failure == "review_submission_unsent":
                 raise system_bus.NativeCodexReadbackError(
                     "native_codex_review_submission_unconfirmed",
@@ -5803,15 +7747,21 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                 )
         return SimpleNamespace(turn_id="review-turn")
 
-    def collect_review(_stream, _credentials, checked_thread_id, accepted, *, deadline_ns, cancelled):
+    def collect_review(
+        _stream, _credentials, checked_thread_id, accepted, *, deadline_ns, cancelled
+    ):
         assert deliver_review and failure in {
-            "review_submitted", "review_accepted_request_lost", "review_result_timeout", "review_demand_proof",
+            "review_submitted",
+            "review_accepted_request_lost",
+            "review_result_timeout",
+            "review_demand_proof",
         }
         assert checked_thread_id == thread_id and accepted.turn_id == "review-turn"
         assert deadline_ns > monotonic_ns()
         if failure == "review_result_timeout":
             raise system_bus.NativeCodexReadbackError(
-                "native_codex_review_result_unconfirmed", stage="native_codex_review_result_deadline_reached",
+                "native_codex_review_result_unconfirmed",
+                stage="native_codex_review_result_deadline_reached",
             )
         return "Fixture review result"
 
@@ -5826,18 +7776,24 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     def request_model(challenge):
         nonlocal usage
         assert challenge == system_bus.RegularModelChallenge(
-            proof.request_id, selected_model, "a" * 64, verify_only=upgraded or resuming,
+            proof.request_id,
+            selected_model,
+            "a" * 64,
+            verify_only=upgraded or resuming,
         )
         assert host.snapshot().active_leases_or_reservations == 1
         assert not ended
         if deliver_review:
-            assert failure == "review_demand_proof" and review_input_checks == [thread_id]
+            assert failure == "review_demand_proof" and review_input_checks == [
+                thread_id
+            ]
         probes.append(challenge.request_id)
         if third_wins:
             gpt1, gpt2, gpt3 = usage.accounts
             if alternative_expires or alternative_qualifies:
                 expired = replace(
-                    gpt2.current_quota, expires_at=now - timedelta(minutes=1),
+                    gpt2.current_quota,
+                    expires_at=now - timedelta(minutes=1),
                 )
                 gpt2 = replace(gpt2, current_quota=expired)
             if alternative_overtakes or alternative_qualifies:
@@ -5851,7 +7807,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         if probe_rejected:
             return False
         if challenge.verify_only:
-            return failure not in {"newer_sol_account_mismatch", "resume_account_mismatch"}
+            return failure not in {
+                "newer_sol_account_mismatch",
+                "resume_account_mismatch",
+            }
         if failure == "home_replaced_during_probe":
             replace_home()
         if failure != "probe_unpublished":
@@ -5861,13 +7820,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     def idle_runner(source, checked_host, *, deadline_ns):
         assert checked_host is host
         assert source._selection.agent_id in {
-            first.principal_id, expected_principal.principal_id,
+            first.principal_id,
+            expected_principal.principal_id,
         }
         assert deadline_ns > monotonic_ns()
         runner_checks.append(bool(probes))
         if retains_reservation and started:
             return False
-        return failure != "runner_busy" and not (failure == "runner_busy_during_probe" and probes)
+        return failure != "runner_busy" and not (
+            failure == "runner_busy_during_probe" and probes
+        )
 
     def dispatch(self, _helper, operation, *, model_challenges, deliver):
         assert deliver is None
@@ -5880,7 +7842,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                 system_bus._fail("control2_ingress_unavailable")
 
         def call():
-            result = operation(proof, -1, monotonic_ns() + 10**9, require_current, request_model)
+            result = operation(
+                proof, -1, monotonic_ns() + 10**9, require_current, request_model
+            )
             if result is True:
                 require_current()
             if type(result) is system_bus._RegularPoolStarted:
@@ -5890,76 +7854,144 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
 
         if deliver_review:
             if failure == "review_invalid_input":
-                with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_input_invalid"):
+                with pytest.raises(
+                    system_bus.RootSystemBusError,
+                    match="root_review_project_input_invalid",
+                ):
                     call()
                 return
             if failure == "review_submission_unsent":
-                with pytest.raises(system_bus.NativeCodexReadbackError, match="submission_unconfirmed"):
+                with pytest.raises(
+                    system_bus.NativeCodexReadbackError, match="submission_unconfirmed"
+                ):
                     call()
-                assert registry.require_prepared_review(
-                    thread_id, repository_id=proof.repository_id,
-                    queen_id=proof.principal_id, boot_id=review_boot_id,
-                ) == prepared_review
+                assert (
+                    registry.require_prepared_review(
+                        thread_id,
+                        repository_id=proof.repository_id,
+                        queen_id=proof.principal_id,
+                        boot_id=review_boot_id,
+                    )
+                    == prepared_review
+                )
                 return
             if failure == "review_submission_uncertain":
-                with pytest.raises(system_bus.NativeCodexReadbackError, match="submission_unconfirmed"):
+                with pytest.raises(
+                    system_bus.NativeCodexReadbackError, match="submission_unconfirmed"
+                ):
                     call()
             elif failure == "review_accepted_request_lost":
-                with pytest.raises(system_bus.RootSystemBusError, match="control2_ingress_unavailable"):
+                with pytest.raises(
+                    system_bus.RootSystemBusError, match="control2_ingress_unavailable"
+                ):
                     call()
                 return
             else:
                 assert call() is True
-            with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
+            with pytest.raises(
+                ValueError, match="fleet_v2_review_assignment_unavailable"
+            ):
                 call()
-        elif failure in {"drift", "model_denied", "quota_expired", "probe_unpublished", "newer_sol_account_mismatch"}:
-            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_selection_invalid"):
+        elif failure in {
+            "drift",
+            "model_denied",
+            "quota_expired",
+            "probe_unpublished",
+            "newer_sol_account_mismatch",
+        }:
+            with pytest.raises(
+                system_bus.RootSystemBusError,
+                match="root_agent_start_selection_invalid",
+            ):
                 call()
         elif failure in {"home_replaced", "home_replaced_during_probe"}:
-            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_home_changed"):
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="root_agent_start_home_changed"
+            ):
                 call()
         elif failure == "runner_busy_during_probe":
-            with pytest.raises(system_bus.RootSystemBusError, match="pid1_pre_state_invalid"):
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="pid1_pre_state_invalid"
+            ):
                 call()
         elif failure == "start_outcome_unknown":
             with pytest.raises(RuntimeError, match="native start outcome unknown"):
                 call()
             assert call() is False
         elif failure == "revoked_before_adoption":
-            with pytest.raises(system_bus.RootSystemBusError, match="control2_ingress_unavailable"):
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="control2_ingress_unavailable"
+            ):
                 call()
             assert host.snapshot().active_principals_or_agents == 0
-        elif record_conflict or failure in {"resume_other_project", "resume_missing_binding"}:
-            with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
+        elif record_conflict or failure in {
+            "resume_other_project",
+            "resume_missing_binding",
+        }:
+            with pytest.raises(
+                ValueError, match="fleet_v2_managed_thread_binding_invalid"
+            ):
                 call()
             if retains_reservation:
                 assert call() is False
         elif failure == "review_view_not_bound":
-            with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_view_unbound"):
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="root_review_project_view_unbound"
+            ):
                 call()
         elif review:
-            with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
+            with pytest.raises(
+                ValueError, match="fleet_v2_review_assignment_unavailable"
+            ):
                 call()
         else:
-            assert call() is (probe_rejected or failure in {
-                None, "already_attested", "attested_newer_sol",
-                "resume", "resume_upgraded", "resume_missing_evidence",
-            })
+            assert call() is (
+                probe_rejected
+                or failure
+                in {
+                    None,
+                    "already_attested",
+                    "attested_newer_sol",
+                    "resume",
+                    "resume_upgraded",
+                    "resume_missing_evidence",
+                }
+            )
             if failure in {"already_attested", "start_none_runner_busy"}:
-                assert host.snapshot().active_principals_or_agents == int(failure == "already_attested")
+                assert host.snapshot().active_principals_or_agents == int(
+                    failure == "already_attested"
+                )
                 assert call() is False
 
-    monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
-    monkeypatch.setattr(system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner)
+    monkeypatch.setattr(
+        system_bus.HomeBrokerControlService, "run_regular_starts", dispatch
+    )
+    monkeypatch.setattr(
+        system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner
+    )
     monkeypatch.setattr(system_bus, "submit_managed_review_turn", submit_review)
     monkeypatch.setattr(system_bus, "read_managed_review_result", collect_review)
     broker._regular_cancelled = Event()
     with closing(system_bus._RootManagedPoolSessions(host)) as sessions:
         broker.run_regular_pool_starts(
-            object(), registry, lambda: usage, reserve, start,
-            sessions=sessions, model_account_sha256="a" * 64,
-            review_boot_id=review_boot_id, verify_review_input=verify_review_input if deliver_review else None,
+            object(),
+            registry,
+            lambda: usage,
+            reserve,
+            start,
+            sessions=sessions,
+            model_account_sha256="a" * 64,
+            review_boot_id=review_boot_id,
+            verify_review_input=verify_review_input if deliver_review else None,
         )
+    resume_diagnostics = {
+        "resume_account_mismatch": "root_regular_resume_model_confirmation_unavailable",
+        "resume_model_denied": "root_regular_resume_candidate_unavailable",
+    }
+    if failure in resume_diagnostics:
+        assert capsys.readouterr().err.splitlines() == [
+            f"HIVE_CONTROL2_FAILURE {resume_diagnostics[failure]}",
+        ]
     if probe_rejected:
         assert ended == ["GPT1", fallback_principal.profile_id]
         assert attempts == (["GPT2", *ended] if alternative_frees else ended)
@@ -5972,18 +8004,28 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         return
     if failure == "review_invalid_input":
         assert attempts == ["GPT1"] and review_input_checks == [thread_id]
-        assert ended == ["GPT1"] and not probes and not started and not review_submissions
+        assert (
+            ended == ["GPT1"] and not probes and not started and not review_submissions
+        )
         assert not retired_views and not thread_binding.exists()
         assert host.snapshot().active_leases_or_reservations == 0
         assert host.snapshot().active_principals_or_agents == 0
         return
     if deliver_review:
         assert attempts == started == ended == ["GPT1"]
-        assert probes == ([proof.request_id] if failure == "review_demand_proof" else [])
+        assert probes == (
+            [proof.request_id] if failure == "review_demand_proof" else []
+        )
         assert review_submissions == [thread_id] and not thread_binding.exists()
-        assert retired_views == ([] if failure == "review_submission_unsent" else [(thread_id, -1)])
+        assert retired_views == (
+            [] if failure == "review_submission_unsent" else [(thread_id, -1)]
+        )
         completed = root / f"completed-review-{thread_id}.json"
-        if failure in {"review_submitted", "review_accepted_request_lost", "review_demand_proof"}:
+        if failure in {
+            "review_submitted",
+            "review_accepted_request_lost",
+            "review_demand_proof",
+        }:
             assert json.loads(completed.read_bytes())["text"] == "Fixture review result"
         else:
             assert not completed.exists()
@@ -5991,12 +8033,22 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert host.snapshot().active_principals_or_agents == 0
         return
     if review:
-        assert not attempts and not probes and not started and not ended and not runner_checks
+        assert (
+            not attempts
+            and not probes
+            and not started
+            and not ended
+            and not runner_checks
+        )
         assert not thread_binding.exists()
         assert host.snapshot().active_leases_or_reservations == 0
         assert host.snapshot().active_principals_or_agents == 0
         return
-    if failure in {"resume_other_project", "resume_missing_binding", "resume_model_denied"}:
+    if failure in {
+        "resume_other_project",
+        "resume_missing_binding",
+        "resume_model_denied",
+    }:
         assert not attempts and not ended and not runner_checks
     elif resuming:
         assert attempts == ended == ["GPT1"]
@@ -6009,31 +8061,76 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert ended == ["GPT1"]
     assert probes == (
         [proof.request_id]
-        if upgraded or record_conflict or failure in {
-            None, "probe_unpublished", "start_failed", "start_outcome_unknown", "home_replaced_during_probe",
-            "runner_busy_during_probe", "start_none_runner_busy", "revoked_before_adoption",
-            "resume", "resume_missing_evidence", "resume_account_mismatch",
+        if upgraded
+        or record_conflict
+        or failure
+        in {
+            None,
+            "probe_unpublished",
+            "start_failed",
+            "start_outcome_unknown",
+            "home_replaced_during_probe",
+            "runner_busy_during_probe",
+            "start_none_runner_busy",
+            "revoked_before_adoption",
+            "resume",
+            "resume_missing_evidence",
+            "resume_account_mismatch",
         }
         else []
     )
     assert started == (
-        ["GPT1"] if record_conflict or failure in {
-            None, "already_attested", "attested_newer_sol", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
-            "resume", "resume_upgraded", "resume_missing_evidence", "revoked_before_adoption",
-        } else []
+        ["GPT1"]
+        if record_conflict
+        or failure
+        in {
+            None,
+            "already_attested",
+            "attested_newer_sol",
+            "start_failed",
+            "start_outcome_unknown",
+            "start_none_runner_busy",
+            "resume",
+            "resume_upgraded",
+            "resume_missing_evidence",
+            "revoked_before_adoption",
+        }
+        else []
     )
     assert host.snapshot().active_leases_or_reservations == int(retains_reservation)
     assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
-        [] if failure in {"home_replaced", "resume_other_project", "resume_missing_binding", "resume_model_denied"}
-        else [False, True, True] if retains_reservation or record_conflict or failure in {"start_failed", "revoked_before_adoption"}
-        else [False, bool(probes)] if failure in {
-            None, "already_attested", "attested_newer_sol", "runner_busy_during_probe",
-            "resume", "resume_upgraded", "resume_missing_evidence",
+        []
+        if failure
+        in {
+            "home_replaced",
+            "resume_other_project",
+            "resume_missing_binding",
+            "resume_model_denied",
+        }
+        else [False, True, True]
+        if retains_reservation
+        or record_conflict
+        or failure in {"start_failed", "revoked_before_adoption"}
+        else [False, bool(probes)]
+        if failure
+        in {
+            None,
+            "already_attested",
+            "attested_newer_sol",
+            "runner_busy_during_probe",
+            "resume",
+            "resume_upgraded",
+            "resume_missing_evidence",
         }
         else [False]
     )
-    if failure in {None, "already_attested", "attested_newer_sol", "revoked_before_adoption"}:
+    if failure in {
+        None,
+        "already_attested",
+        "attested_newer_sol",
+        "revoked_before_adoption",
+    }:
         assert thread_binding.stat().st_mode & 0o777 == 0o600
         assert json.loads(thread_binding.read_bytes()) == {
             "schema_version": 1,
@@ -6063,18 +8160,23 @@ def test_root_review_view_refuses_an_unbound_mount_in_an_ordinary_start(tmp_path
         held.callback(os.close, fd)
         system_bus._verify_root_review_view(fd, MCS, None)
         (tmp_path / f"review-view-{MCS}").mkdir()
-        with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_view_unbound"):
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="root_review_project_view_unbound"
+        ):
             system_bus._verify_root_review_view(fd, MCS, None)
 
 
-def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path, monkeypatch):
+def test_root_review_view_publication_resumes_after_interrupted_rename(
+    tmp_path, monkeypatch
+):
     registry_path = tmp_path / "registry"
     registry_path.mkdir(mode=0o700)
     lock = registry_path / ".hive-state.lock"
     lock.touch(mode=0o600)
     info = lock.stat()
     registry = system_bus.RootFleetV2RegistryStore(
-        registry_path, expected_lock_identity=(info.st_dev, info.st_ino),
+        registry_path,
+        expected_lock_identity=(info.st_dev, info.st_ino),
     )
     runtime = tmp_path / "runtime"
     runtime.mkdir()
@@ -6082,8 +8184,12 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path,
     boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
     patch = b"+prepared fixture\n"
     fields = {
-        "assignment_id": review_id, "boot_id": boot_id, "repository_id": "repo",
-        "queen_id": "queen", "agent_id": "agent", "task": "Review fixture",
+        "assignment_id": review_id,
+        "boot_id": boot_id,
+        "repository_id": "repo",
+        "queen_id": "queen",
+        "agent_id": "agent",
+        "task": "Review fixture",
         "diff_sha256": sha256(patch).hexdigest(),
     }
     manifest = json.dumps(fields).encode()
@@ -6097,7 +8203,9 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path,
     def private_root_owner(fd):
         state = fstat(fd)
         if os.readlink(f"/proc/self/fd/{fd}") == str(evidence):
-            return SimpleNamespace(st_uid=0, st_gid=0, st_mode=state.st_mode, st_dev=state.st_dev)
+            return SimpleNamespace(
+                st_uid=0, st_gid=0, st_mode=state.st_mode, st_dev=state.st_dev
+            )
         return state
 
     def install(_fd, assets, owner):
@@ -6111,16 +8219,23 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path,
         attest(_fd, assets)
 
     def attest(fd, assets):
-        assert {asset.member.relative_path for asset in assets} == {"manifest.json", "review.diff"}
+        assert {asset.member.relative_path for asset in assets} == {
+            "manifest.json",
+            "review.diff",
+        }
         for asset in assets:
-            with os.fdopen(os.open(asset.member.relative_path, os.O_RDONLY, dir_fd=fd), "rb") as file:
+            with os.fdopen(
+                os.open(asset.member.relative_path, os.O_RDONLY, dir_fd=fd), "rb"
+            ) as file:
                 assert file.read() == asset.member.data
                 assert os.fstat(file.fileno()).st_mode & 0o777 == 0o444
             assert asset.selinux_context == label
 
     def check_view(fd, mcs_pair, assignment):
         info = os.stat(f"review-view-{mcs_pair}", dir_fd=fd, follow_symlinks=False)
-        assert assignment.view_directory == DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+        assert assignment.view_directory == DirectoryIdentity(
+            info.st_dev, info.st_ino, info.st_mode
+        )
 
     def get_test_label(fd, _name):
         try:
@@ -6150,37 +8265,67 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path,
     monkeypatch.setattr(system_bus, "_verify_root_review_view", check_view)
     monkeypatch.setattr(filesystem, "rename_noreplace_between_at", interrupt)
     monkeypatch.setattr(os, "fstat", private_root_owner)
-    monkeypatch.setattr(os, "setxattr", lambda fd, _, value: setxattr(fd, "user.hive_review_test", value))
+    monkeypatch.setattr(
+        os,
+        "setxattr",
+        lambda fd, _, value: setxattr(fd, "user.hive_review_test", value),
+    )
     monkeypatch.setattr(os, "getxattr", get_test_label)
     with ExitStack() as held:
         fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY)
         held.callback(os.close, fd)
 
-        for field in ("assignment_id", "repository_id", "queen_id", "agent_id", "boot_id", "task"):
+        for field in (
+            "assignment_id",
+            "repository_id",
+            "queen_id",
+            "agent_id",
+            "boot_id",
+            "task",
+        ):
             incomplete = {key: value for key, value in fields.items() if key != field}
-            with pytest.raises(system_bus.RootSystemBusError, match="review_assignment_unavailable"):
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="review_assignment_unavailable"
+            ):
                 boot_owner._publish_review_projection(
-                    fd, registry, MCS, incomplete, json.dumps(incomplete).encode(), patch, lambda: None,
+                    fd,
+                    registry,
+                    MCS,
+                    incomplete,
+                    json.dumps(incomplete).encode(),
+                    patch,
+                    lambda: None,
                 )
-            assert list(runtime.iterdir()) == [] and list(registry_path.iterdir()) == [lock]
+            assert list(runtime.iterdir()) == [] and list(registry_path.iterdir()) == [
+                lock
+            ]
 
         def publish():
             return boot_owner._publish_review_projection(
-                fd, registry, MCS, fields, manifest, patch, lambda: None,
+                fd,
+                registry,
+                MCS,
+                fields,
+                manifest,
+                patch,
+                lambda: None,
             )
 
         with pytest.raises(ValueError, match="review_assignment_unavailable"):
             publish()
         assert record.exists() and staged.exists() and not target.exists()
         evidence.chmod(0o755)
-        with pytest.raises(system_bus.RootSystemBusError, match="review_project_view_unbound"):
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="review_project_view_unbound"
+        ):
             publish()
         evidence.chmod(0o700)
         assignment = publish()
         assert publish() == assignment
         assert not staged.exists() and (target / "review.diff").read_bytes() == patch
         registry.claim_review_submission(
-            assignment, thread_id="019de489-f2de-7e78-9aef-9753d389f712",
+            assignment,
+            thread_id="019de489-f2de-7e78-9aef-9753d389f712",
             before_create=lambda: None,
         )
         with pytest.raises(ValueError, match="review_assignment_unavailable"):
@@ -6209,18 +8354,29 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
     view.chmod(0o555)
     info = view.stat()
     review = PreparedRootReviewAssignment(
-        "019de489-f2de-7e78-9aef-9753d389f710", "repo", "queen", "agent",
-        "019de489-f2de-7e78-9aef-9753d389f711", sha256(manifest).hexdigest(),
-        "Review fixture", DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
+        "019de489-f2de-7e78-9aef-9753d389f710",
+        "repo",
+        "queen",
+        "agent",
+        "019de489-f2de-7e78-9aef-9753d389f711",
+        sha256(manifest).hexdigest(),
+        "Review fixture",
+        DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
     )
     fstat = os.fstat
 
     def root_file(fd):
         state = fstat(fd)
         return SimpleNamespace(
-            st_dev=state.st_dev, st_ino=state.st_ino, st_mode=state.st_mode,
-            st_uid=0, st_gid=0, st_nlink=state.st_nlink, st_size=state.st_size,
-            st_mtime_ns=state.st_mtime_ns, st_ctime_ns=state.st_ctime_ns,
+            st_dev=state.st_dev,
+            st_ino=state.st_ino,
+            st_mode=state.st_mode,
+            st_uid=0,
+            st_gid=0,
+            st_nlink=state.st_nlink,
+            st_size=state.st_size,
+            st_mtime_ns=state.st_mtime_ns,
+            st_ctime_ns=state.st_ctime_ns,
         )
 
     monkeypatch.setattr(system_bus.os, "fstat", root_file)
@@ -6236,10 +8392,14 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
         held.callback(os.close, fd)
         system_bus._verify_root_review_view(fd, MCS, review)
         if drift is None:
-            assert system_bus._read_root_review_input(fd, MCS, review).endswith(patch.decode())
+            assert system_bus._read_root_review_input(fd, MCS, review).endswith(
+                patch.decode()
+            )
             retired = tmp_path / f".retired-review-view-{review.assignment_id}"
             retired.mkdir()
-            with pytest.raises(system_bus.RootSystemBusError, match="project_retirement_unconfirmed"):
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="project_retirement_unconfirmed"
+            ):
                 system_bus._retire_root_review_view(fd, MCS, review)
             assert view.stat().st_ino == info.st_ino
             retired.rmdir()
@@ -6249,19 +8409,28 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
             assert retired.stat().st_mode & 0o777 == 0o500
             assert (retired / "review.diff").read_bytes() == patch
         else:
-            with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_input_invalid"):
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="root_review_project_input_invalid"
+            ):
                 system_bus._read_root_review_input(fd, MCS, review)
 
 
-@pytest.mark.parametrize(("active", "substate", "job_present", "idle"), [
-    ("inactive", "dead", False, True),
-    ("inactive", "dead", True, False),
-    ("failed", "failed", False, True),
-    ("failed", "failed", True, False),
-    ("active", "running", False, False),
-])
+@pytest.mark.parametrize(
+    ("active", "substate", "job_present", "idle"),
+    [
+        ("inactive", "dead", False, True),
+        ("inactive", "dead", True, False),
+        ("failed", "failed", False, True),
+        ("failed", "failed", True, False),
+        ("active", "running", False, False),
+    ],
+)
 def test_regular_pool_runner_requires_verified_unit_without_pending_job(
-    monkeypatch, active, substate, job_present, idle,
+    monkeypatch,
+    active,
+    substate,
+    job_present,
+    idle,
 ):
     host = reconciled_host()
     runner = RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
@@ -6270,10 +8439,16 @@ def test_regular_pool_runner_requires_verified_unit_without_pending_job(
     drop_in = system_bus._Pid1UnitFileSpec(PID1_DROP_INS[0], 0o644, "b" * 64, "host")
     profile = system_bus._Pid1UnitFileProfile(unit, "c" * 64, unit_file, (drop_in,))
     view = system_bus._Pid1UnitViewAttestation(
-        "00000000-0000-0000-0000-000000000001", SPEC, runner, profile, ((1, 2), (1, 3)),
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        runner,
+        profile,
+        ((1, 2), (1, 3)),
     )
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
-    source._binding = SimpleNamespace(release=SPEC, identity=SimpleNamespace(mcs_pair=MCS))
+    source._binding = SimpleNamespace(
+        release=SPEC, identity=SimpleNamespace(mcs_pair=MCS)
+    )
     source._runner_view = view
     deadline = monotonic_ns() + 2_000_000_000
     calls = []
@@ -6291,38 +8466,64 @@ def test_regular_pool_runner_requires_verified_unit_without_pending_job(
 
     def qualify(root, release, target_profile, mcs_pair, *, deadline_ns):
         assert (root, release, target_profile, mcs_pair, deadline_ns) == (
-            None, SPEC, profile, MCS, deadline,
+            None,
+            SPEC,
+            profile,
+            MCS,
+            deadline,
         )
         calls.append("qualify files")
 
     def observer(connection, owner, checked_host, checked_runner, *, pid1_unit_view):
         assert (connection, owner, checked_host, checked_runner, pid1_unit_view) == (
-            reader, ":1.3", host, runner, view,
+            reader,
+            ":1.3",
+            host,
+            runner,
+            view,
         )
-        return SimpleNamespace(_check_owner=check_owner, qualify_unit_release_pin=qualify)
+        return SimpleNamespace(
+            _check_owner=check_owner, qualify_unit_release_pin=qualify
+        )
 
     def unit_state(target, observed_deadline):
         assert (target.name, target.fragment, target.drop_ins, observed_deadline) == (
-            unit, PID1_FRAGMENT, (PID1_DROP_INS[0],), deadline,
+            unit,
+            PID1_FRAGMENT,
+            (PID1_DROP_INS[0],),
+            deadline,
         )
         calls.append("check unit state and jobs")
-        return SimpleNamespace(active=active, substate=substate, job_present=job_present)
+        return SimpleNamespace(
+            active=active, substate=substate, job_present=job_present
+        )
 
     monkeypatch.setattr(
-        system_bus._RootAgentStartAttempt, "_lease_native_system_bus",
+        system_bus._RootAgentStartAttempt,
+        "_lease_native_system_bus",
         staticmethod(lambda: nullcontext(reader)),
     )
     monkeypatch.setattr(system_bus, "_Pid1StartObserver", observer)
-    monkeypatch.setattr(system_bus, "_Pid1BootManager", lambda _: SimpleNamespace(unit_state=unit_state))
+    monkeypatch.setattr(
+        system_bus, "_Pid1BootManager", lambda _: SimpleNamespace(unit_state=unit_state)
+    )
     assert source.idle_runner(host, deadline_ns=deadline) is idle
     assert calls == ["check manager", "qualify files", "check unit state and jobs"]
 
 
-@pytest.mark.parametrize(("rejected_starts", "unconfirmed"), [
-    (0, False), (1, False), (2, False), (3, False), (0, True),
-])
+@pytest.mark.parametrize(
+    ("rejected_starts", "unconfirmed"),
+    [
+        (0, False),
+        (1, False),
+        (2, False),
+        (3, False),
+        (0, True),
+    ],
+)
 def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runner(
-    rejected_starts, unconfirmed,
+    rejected_starts,
+    unconfirmed,
 ):
     host = reconciled_host()
     runner = host.begin_principal_or_agent()
@@ -6338,13 +8539,17 @@ def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runn
         if attempts == 2 and unconfirmed:
             raise OSError("injected unknown outcome after submission")
         if 2 <= attempts <= rejected_starts + 1:
-            raise system_bus._BootStartNotSubmitted("injected manager failure before submission")
+            raise system_bus._BootStartNotSubmitted(
+                "injected manager failure before submission"
+            )
         assert deadline > monotonic_ns()
         assert host.snapshot().active_principals_or_agents == 1
         assert not current_peer
         with subprocess.Popen(
             [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
         ) as process:
             pidfd = os.pidfd_open(process.pid)
             current_peer.add(process.pid)
@@ -6364,7 +8569,9 @@ def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runn
     unavailable = rejected_starts == 3 or unconfirmed
     try:
         with system_bus._lease_regular_gateway_recovery(
-            launch, deadline_ns=monotonic_ns() + 3_000_000_000, on_failure=on_failure,
+            launch,
+            deadline_ns=monotonic_ns() + 3_000_000_000,
+            on_failure=on_failure,
         ):
             event, first = events.get(timeout=3)
             assert event == "published" and current_peer == {first.pid}
@@ -6373,7 +8580,10 @@ def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runn
             event, second = events.get(timeout=3)
             if unavailable:
                 assert event == "unavailable"
-                assert isinstance(second, OSError if unconfirmed else system_bus._BootStartNotSubmitted)
+                assert isinstance(
+                    second,
+                    OSError if unconfirmed else system_bus._BootStartNotSubmitted,
+                )
                 assert not current_peer and attempts == (2 if unconfirmed else 4)
             else:
                 assert event == "published" and second.pid != first.pid
@@ -6395,12 +8605,19 @@ def test_regular_gateway_reports_initial_authority_failure():
         system_bus._fail("control2_gateway_boot_invalid")
         yield 0
 
-    with pytest.raises(system_bus.RootSystemBusError, match="control2_gateway_boot_invalid"):
+    with pytest.raises(
+        system_bus.RootSystemBusError, match="control2_gateway_boot_invalid"
+    ):
         with system_bus._lease_regular_gateway_recovery(
-            launch, deadline_ns=monotonic_ns() + 1_000_000_000,
-            on_failure=lambda _: pytest.fail("initial failures must propagate to the caller"),
+            launch,
+            deadline_ns=monotonic_ns() + 1_000_000_000,
+            on_failure=lambda _: pytest.fail(
+                "initial failures must propagate to the caller"
+            ),
         ):
-            pytest.fail("the server must not publish readiness without the initial Gateway")
+            pytest.fail(
+                "the server must not publish readiness without the initial Gateway"
+            )
 
 
 @pytest.mark.parametrize(
@@ -6413,9 +8630,14 @@ def test_regular_gateway_reports_initial_authority_failure():
     ],
 )
 def test_regular_gateway_retries_only_transport_failures_before_submission(
-    monkeypatch, phase, error_name, retryable,
+    monkeypatch,
+    phase,
+    error_name,
+    retryable,
 ):
-    error = system_bus.dbus.DBusException("fixture", name=f"org.freedesktop.DBus.Error.{error_name}")
+    error = system_bus.dbus.DBusException(
+        "fixture", name=f"org.freedesktop.DBus.Error.{error_name}"
+    )
     closed = []
 
     class Bus:
@@ -6436,21 +8658,31 @@ def test_regular_gateway_retries_only_transport_failures_before_submission(
         finally:
             closed.append(True)
 
-    monkeypatch.setattr(system_bus._RootAgentStartAttempt, "_lease_native_system_bus", connect)
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt, "_lease_native_system_bus", connect
+    )
     expected_error = system_bus._BootStartNotSubmitted if retryable else type(error)
     with pytest.raises(expected_error) as caught:
-        with system_bus._lease_regular_gateway_system_bus(monotonic_ns() + 2_000_000_000) as binding:
+        with system_bus._lease_regular_gateway_system_bus(
+            monotonic_ns() + 2_000_000_000
+        ) as binding:
             assert phase == "start" and binding == (bus, ":1.20")
             raise error
     assert (caught.value.__cause__ if retryable else caught.value) is error
     assert closed == ([] if phase == "connect" else [True])
 
 
-@pytest.mark.parametrize(("exit_first", "network_failure"), [
-    (True, False), (False, False), (True, True),
-])
+@pytest.mark.parametrize(
+    ("exit_first", "network_failure"),
+    [
+        (True, False),
+        (False, False),
+        (True, True),
+    ],
+)
 def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
-    exit_first, network_failure,
+    exit_first,
+    network_failure,
 ):
     host = reconciled_host()
     activity = host.begin_principal_or_agent()
@@ -6464,7 +8696,8 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
     with (
         subprocess.Popen(
             [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
         ) as process,
         ExitStack() as lease,
     ):
@@ -6476,15 +8709,29 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
             pidfd = os.pidfd_open(process.pid)
             channel.callback(os.close, pidfd)
             post = system_bus.Pid1PostStart(
-                UNIT, INVOCATION.hex(), *_CGROUP, GENERATION, monotonic_ns(),
-                _UID, _GID, PidfdIdentity(process.pid, _START_TICKS),
+                UNIT,
+                INVOCATION.hex(),
+                *_CGROUP,
+                GENERATION,
+                monotonic_ns(),
+                _UID,
+                _GID,
+                PidfdIdentity(process.pid, _START_TICKS),
             )
             identified = system_bus.NativeCodexManagedThread(
-                "fixture", AgentStartCodexSelection("gpt-6-sol", "low"), (), b"",
+                "fixture",
+                AgentStartCodexSelection("gpt-6-sol", "low"),
+                (),
+                b"",
             )
             session = system_bus._RootManagedAgentSession(
-                identified, post, stream, pidfd, channel.pop_all(),
+                identified,
+                post,
+                stream,
+                pidfd,
+                channel.pop_all(),
             )
+
         def close_network():
             closed.append(stream.fileno())
             if network_failure:
@@ -6494,7 +8741,10 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
             network.callback(close_network)
             session.retain_launch_resources(network)
         try:
-            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_managed_session_unavailable"):
+            with pytest.raises(
+                system_bus.RootSystemBusError,
+                match="root_agent_managed_session_unavailable",
+            ):
                 sessions.adopt("account", object(), session, activity)
             sessions.adopt("account", reservation, session, activity)
             assert sessions.claim("account") is None and not closed
@@ -6511,7 +8761,10 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
             assert host.snapshot().active_principals_or_agents == int(network_failure)
             assert closed == [-1] and peer.recv(1) == b""
             if network_failure:
-                with pytest.raises(system_bus.RootSystemBusError, match="root_agent_managed_cleanup_unconfirmed"):
+                with pytest.raises(
+                    system_bus.RootSystemBusError,
+                    match="root_agent_managed_cleanup_unconfirmed",
+                ):
                     sessions.close()
         finally:
             sessions.close()
@@ -6520,7 +8773,9 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
 
 
 @pytest.mark.parametrize("outcome", ["ready", "unassigned", "unsent", "readback_error"])
-def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkeypatch, outcome):
+def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(
+    monkeypatch, outcome
+):
     from the_hive.queen_start_authorization import QueenWorkerDelivery
 
     host = reconciled_host()
@@ -6533,7 +8788,8 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
     with (
         subprocess.Popen(
             [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
-            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
         ) as process,
         closing(system_bus._RootManagedPoolSessions(host)) as sessions,
         ExitStack() as lease,
@@ -6546,35 +8802,69 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
             resources.callback(os.close, pidfd)
             resources.enter_context(stream)
             post = system_bus.Pid1PostStart(
-                UNIT, INVOCATION.hex(), *_CGROUP, GENERATION, monotonic_ns(),
-                _UID, _GID, PidfdIdentity(process.pid, _START_TICKS),
+                UNIT,
+                INVOCATION.hex(),
+                *_CGROUP,
+                GENERATION,
+                monotonic_ns(),
+                _UID,
+                _GID,
+                PidfdIdentity(process.pid, _START_TICKS),
             )
             identified = system_bus.NativeCodexManagedThread(
-                "existing-thread", AgentStartCodexSelection("gpt-6-sol", "low"), (), b"",
+                "existing-thread",
+                AgentStartCodexSelection("gpt-6-sol", "low"),
+                (),
+                b"",
                 teamlead_worker_orders=True,
             )
-            session = system_bus._RootManagedAgentSession(identified, post, stream, pidfd, resources.pop_all())
+            session = system_bus._RootManagedAgentSession(
+                identified, post, stream, pidfd, resources.pop_all()
+            )
         session.teamlead_scope = "repository", "queen"
         session.teamlead_identity = SimpleNamespace(agent_id=teamlead)
         sessions.adopt("account", sessions.claim("account"), session, activity)
         proof = QueenStartAuthorization(
-            "c" * 32, "queen", "repository", system_bus.GatewaySocketPeer(_PID, _UID, _GID, 5, 6),
-            monotonic_ns(), worker_delivery=QueenWorkerDelivery(request_id, teamlead),
+            "c" * 32,
+            "queen",
+            "repository",
+            system_bus.GatewaySocketPeer(_PID, _UID, _GID, 5, 6),
+            monotonic_ns(),
+            worker_delivery=QueenWorkerDelivery(request_id, teamlead),
         )
 
         def verify_assignment(scope, *, deadline_ns):
             scope()
             calls.append("assignment checked")
             if outcome == "unassigned":
-                raise system_bus.RootSystemBusError("fixture order belongs to another teamlead")
+                raise system_bus.RootSystemBusError(
+                    "fixture order belongs to another teamlead"
+                )
             return SimpleNamespace(teamlead=SimpleNamespace(principal_id="principal"))
 
         def verify_live_binding(source_id, order, peer, requester_pidfd):
-            assert order == system_bus.TeamleadWorkerOrder(request_id, "repository", f"work-{request_id}", 1)
-            assert source_id == teamlead and peer.pid == process.pid and requester_pidfd == pidfd
+            assert order == system_bus.TeamleadWorkerOrder(
+                request_id, "repository", f"work-{request_id}", 1
+            )
+            assert (
+                source_id == teamlead
+                and peer.pid == process.pid
+                and requester_pidfd == pidfd
+            )
             calls.append("live binding checked")
 
-        def submit(channel, credentials, thread, order, *, deadline_ns, cancelled, authorize, agent_pidfd, answer_only):
+        def submit(
+            channel,
+            credentials,
+            thread,
+            order,
+            *,
+            deadline_ns,
+            cancelled,
+            authorize,
+            agent_pidfd,
+            answer_only,
+        ):
             assert channel is stream and thread.thread_id == "existing-thread"
             assert credentials == (process.pid, _UID, _GID)
             assert agent_pidfd == pidfd
@@ -6582,7 +8872,8 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
                 if outcome == "unsent" and "unsent" not in calls:
                     calls.append("unsent")
                     raise system_bus.NativeCodexReadbackError(
-                        "fixture deadline", stage="native_codex_authorized_send_not_attempted",
+                        "fixture deadline",
+                        stage="native_codex_authorized_send_not_attempted",
                     )
                 calls.append("answer requested" if answer_only else "submitted")
             return object()
@@ -6601,28 +8892,47 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
                 completed.set()
 
         monkeypatch.setattr(sessions, "_read_worker_assignment", verify_assignment)
-        monkeypatch.setattr(sessions, "_verified_worker_assignment_scope", verify_live_binding)
+        monkeypatch.setattr(
+            sessions, "_verified_worker_assignment_scope", verify_live_binding
+        )
         monkeypatch.setattr(sessions, "_run_teamlead_delivery", run_delivery)
         monkeypatch.setattr(system_bus, "submit_managed_teamlead_order", submit)
         monkeypatch.setattr(system_bus, "wait_managed_worker_turn", wait)
         deadline = monotonic_ns() + 2_000_000_000
-        with pytest.raises(system_bus.RootSystemBusError, match="native_teamlead_delivery_unavailable"):
-            sessions.deliver_teamlead_order(replace(proof, repository_id="other"), deadline, lambda: None)
-        assert sessions.deliver_teamlead_order(proof, deadline, lambda: None) is (outcome in {"ready", "readback_error"})
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="native_teamlead_delivery_unavailable"
+        ):
+            sessions.deliver_teamlead_order(
+                replace(proof, repository_id="other"), deadline, lambda: None
+            )
+        assert sessions.deliver_teamlead_order(proof, deadline, lambda: None) is (
+            outcome in {"ready", "readback_error"}
+        )
         assert completed.wait(1)
         if outcome != "unassigned":
             assert session.delivery_available is (outcome != "readback_error")
             assert sessions.deliver_teamlead_order(proof, deadline, lambda: None)
-            checked = ["live binding checked", "assignment checked", "live binding checked"]
-            assert calls == (checked + ["unsent"] if outcome == "unsent" else []) + checked + ["submitted"]
+            checked = [
+                "live binding checked",
+                "assignment checked",
+                "live binding checked",
+            ]
+            assert calls == (
+                checked + ["unsent"] if outcome == "unsent" else []
+            ) + checked + ["submitted"]
         else:
             assert calls == ["live binding checked", "assignment checked"]
         if outcome == "ready":
-            answer_proof = replace(proof, worker_delivery=replace(proof.worker_delivery, answer_only=True))
+            answer_proof = replace(
+                proof, worker_delivery=replace(proof.worker_delivery, answer_only=True)
+            )
             calls.clear()
             completed.clear()
             assert not sessions.deliver_teamlead_order(
-                answer_proof, deadline, lambda: None, completed_answer_available=lambda order, teamlead: False,
+                answer_proof,
+                deadline,
+                lambda: None,
+                completed_answer_available=lambda order, teamlead: False,
             )
             assert completed.wait(1)
             assert calls == ["live binding checked", "assignment checked"]
@@ -6634,7 +8944,10 @@ def test_managed_teamlead_delivery_uses_existing_session_and_deduplicates(monkey
             calls.clear()
             completed.clear()
             assert sessions.deliver_teamlead_order(
-                answer_proof, deadline, lambda: None, completed_answer_available=answer_available,
+                answer_proof,
+                deadline,
+                lambda: None,
+                completed_answer_available=answer_available,
             )
             assert completed.wait(1)
             assert calls == checked + ["answer requested"]
@@ -7259,7 +9572,14 @@ def test_private_root_owner_runs_one_prepared_attempt(
         expected_agent_id = selection.logical_principal_id
 
         def verify_v1_stdio(
-            stream, credentials, selection, mcs_pair, *, deadline_ns, cancelled, principal_id
+            stream,
+            credentials,
+            selection,
+            mcs_pair,
+            *,
+            deadline_ns,
+            cancelled,
+            principal_id,
         ):
             from the_hive.fleet_native_codex_readback import (
                 NativeCodexReadback,
@@ -7289,9 +9609,20 @@ def test_private_root_owner_runs_one_prepared_attempt(
         monkeypatch.setattr(system_bus, "proof_readback", verify_v1_stdio)
 
         def verify_managed_thread(
-            stream, credentials, selection, mcs_pair, *, agent_id, resume_thread_id,
-            deadline_ns, cancelled, authorize, review_workspace, worker_workspace,
-            teamlead_worker_orders, defer_worker_executor,
+            stream,
+            credentials,
+            selection,
+            mcs_pair,
+            *,
+            agent_id,
+            resume_thread_id,
+            deadline_ns,
+            cancelled,
+            authorize,
+            review_workspace,
+            worker_workspace,
+            teamlead_worker_orders,
+            defer_worker_executor,
         ):
             from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
@@ -7443,7 +9774,8 @@ def test_private_root_owner_runs_one_prepared_attempt(
                 if control2:
                     gateway = _on_dispatch(
                         dbus.bus.BusConnection,
-                        private_bus.address, mainloop=DBusGMainLoop()
+                        private_bus.address,
+                        mainloop=DBusGMainLoop(),
                     )
                     broker = _on_dispatch(
                         system_bus.HomeBrokerControlService,
@@ -7567,7 +9899,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             broker._control2 = object()
                         with pytest.raises(system_bus.RootSystemBusError):
                             broker._arm_control2(
-                                permit, activation_receipt, attempt,
+                                permit,
+                                activation_receipt,
+                                attempt,
                                 mcp_pidfd=live_mcp_pidfd,
                             )
                         with broker._host._lock:
@@ -7650,7 +9984,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         _assert_unclaimed_rejections(private_bus, broker, gateway)
                     else:
                         completion = broker._arm_control2(
-                            permit, activation_receipt, attempt, mcp_pidfd=live_mcp_pidfd
+                            permit,
+                            activation_receipt,
+                            attempt,
+                            mcp_pidfd=live_mcp_pidfd,
                         ).done
                     if outcome in fresh_control2:
                         if outcome == "pool-control2-close-fresh":
@@ -8023,7 +10360,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                     assert not manager.reference_held
                                     assert session.thread.thread_id == "managed-fixture"
                                     assert session.thread.selection == observed_stdio[0]
-                                    assert system_bus.pidfs_identity(session.pidfd) == system_bus.pidfs_identity(live_mcp_pidfd)
+                                    assert system_bus.pidfs_identity(
+                                        session.pidfd
+                                    ) == system_bus.pidfs_identity(live_mcp_pidfd)
                                     assert not os.get_inheritable(session.pidfd)
                                     assert not session.stream.get_inheritable()
                                     with pytest.raises(system_bus.RootSystemBusError):
