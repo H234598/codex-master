@@ -46,6 +46,8 @@ jobs:
     runs-on: ubuntu-24.04
     # The full Python suite can take nearly an hour before setup and later checks.
     timeout-minutes: 90
+    env:
+      STRUCTURAL_QUALIFICATION_TEST: tests/test_runtime_lifecycle_service.py::test_public_plan_accepts_current_owner_qualified_structural_profile
     steps:
       - name: Require archive mount namespace tests
         env:
@@ -293,11 +295,10 @@ jobs:
         run: |
           set -eu
           pytest_parent="$(mktemp -d "${HOME}/.the-hive-pytest-qualification.XXXXXX")"
-          chmod 700 "${pytest_parent}"
-          pytest_tmp="${pytest_parent}/basetemp"
+          trap 'rm -rf -- "${pytest_parent}"' EXIT
           PYTHONPATH="src:${THE_HIVE_TEST_CODEX_USAGE_ROOT}/src:${THE_HIVE_TEST_NATIVE_PYTHON}" \
-            python -m pytest -q -s --basetemp="${pytest_tmp}" \
-            tests/test_runtime_lifecycle_service.py::test_public_plan_accepts_current_owner_qualified_structural_profile
+            python -m pytest -q -s --basetemp="${pytest_parent}/basetemp" \
+            "${STRUCTURAL_QUALIFICATION_TEST}"
 
       - name: Run remaining unit tests with Python 3.12
         run: |
@@ -305,8 +306,10 @@ jobs:
           pytest_parent="$(mktemp -d "${HOME}/.the-hive-pytest.XXXXXX")"
           chmod 700 "${pytest_parent}"
           pytest_tmp="${pytest_parent}/basetemp"
+          # The preceding mandatory step already ran the qualification node.
           PYTHONPATH="src:${THE_HIVE_TEST_CODEX_USAGE_ROOT}/src:${THE_HIVE_TEST_NATIVE_PYTHON}" \
-            python -m pytest -q --basetemp="${pytest_tmp}" --ignore=tests/test_usage_snapshot.py \
+            python -m pytest -q --basetemp="${pytest_tmp}" \
+            --ignore=tests/test_usage_snapshot.py --deselect="${STRUCTURAL_QUALIFICATION_TEST}" \
             -m 'not archive_mount_namespace'
 
       - name: Check CLI wrapper syntax
