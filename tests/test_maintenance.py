@@ -2355,9 +2355,8 @@ def test_maintenance_summary_filters_active_producers_by_project_id(
         include_inventory=False,
     )
 
-    assert row["protected_candidates"]["state"] == "unknown"
-    assert row["protected_candidates"]["reason"] == "candidate_inventory_not_requested"
-    assert row["protected_candidates"]["value"] == {
+    observation = row["protected_candidates"]
+    expected = {
         "revision": 7,
         "candidates": [
             {
@@ -2368,6 +2367,9 @@ def test_maintenance_summary_filters_active_producers_by_project_id(
             }
         ],
     }
+    actual = (observation["state"], observation["reason"], observation["value"])
+    if actual != ("unknown", "candidate_inventory_not_requested", expected):
+        pytest.fail(f"Unexpected project producer observation: {observation}")
 
 
 @pytest.fixture
