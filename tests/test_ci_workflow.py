@@ -93,16 +93,13 @@ def test_remaining_suite_uses_private_home_pytest_basetemp() -> None:
     cleanup_temp = "trap 'rm -rf -- \"${pytest_parent}\"' EXIT"
     chmod_temp = 'chmod 700 "${pytest_parent}"'
     set_basetemp = '--basetemp="${pytest_tmp}"'
-    assert make_temp in step
-    assert cleanup_temp in step
-    assert chmod_temp in step
-    assert set_basetemp in step
-    assert (
-        step.index(make_temp)
-        < step.index(cleanup_temp)
-        < step.index(chmod_temp)
-        < step.index(set_basetemp)
-    )
+    if not (
+        0 <= step.find(make_temp)
+        < step.find(cleanup_temp)
+        < step.find(chmod_temp)
+        < step.find(set_basetemp)
+    ):
+        pytest.fail("Expected scratch creation, cleanup trap and basetemp in order")
 
 
 def test_structural_qualification_node_runs_once() -> None:
