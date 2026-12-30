@@ -10,7 +10,34 @@ from the_hive.hive.lifecycle_owner import (
     HostLifecycleSource,
     LifecycleOriginStatement,
 )
-from the_hive.hive.state import HiveStateError
+from the_hive.hive.state import HiveStateError, HiveStateStore
+
+
+def test_observation_cannot_create_a_lifecycle_source_lock(tmp_path, monkeypatch):
+    host_root = tmp_path / "host"
+    local_root = tmp_path / "local"
+    host_root.mkdir(mode=0o700)
+    local_root.mkdir(mode=0o700)
+
+    def open_host(cls, *, read_only):
+        assert read_only
+        return cls(host_root, read_only=True, create=False)
+
+    monkeypatch.setattr(HiveStateStore, "canonical_host", classmethod(open_host))
+    source = HostLifecycleSource(
+        config_path=tmp_path / "config",
+        classes_path=tmp_path / "classes",
+        native_registry_path=tmp_path / "native",
+        state_root=local_root,
+        observation=True,
+    )
+    with pytest.raises(FileNotFoundError):
+        with source.hold():
+            pytest.fail("A missing source lock cannot qualify an observation")
+    assert tuple(host_root.iterdir()) == ()
+    assert tuple(local_root.iterdir()) == ()
+    with pytest.raises(HiveStateError, match="lifecycle_read_only"):
+        source._save({"revision": 0})
 
 
 @pytest.mark.parametrize("kind", ["ENROLL", "IMPORT", "REBIND"])

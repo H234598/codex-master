@@ -17070,6 +17070,27 @@ def _read_only_maintenance_gate(runtime: HiveRuntime) -> ResourceGateRuntime:
     )
 
 
+def _build_maintenance_read_owner() -> HiveRuntime:
+    """Keep the Registry view available if the existing Lifecycle proof is unavailable."""
+    from the_hive.hive.runtime import HiveRuntimeError
+    from the_hive.hive.state import HiveStateError
+
+    try:
+        return build_current_hive_runtime(
+            repository_roots=None, read_only=True, observe_lifecycle=True
+        )
+    except (
+        AgentError,
+        HiveRuntimeError,
+        HiveStateError,
+        WorktreeLifecycleError,
+        RepositoryError,
+        HiveConfigError,
+        OSError,
+    ):
+        return build_current_hive_runtime(repository_roots=None, read_only=True)
+
+
 def _worktree_maintenance_status(*, include_inventory: bool = True) -> dict[str, object]:
     """One read-only view; preview scans and writable maintenance guards excluded."""
     from the_hive.hive.runtime import HiveRuntimeError
@@ -17170,11 +17191,7 @@ def _worktree_maintenance_status(*, include_inventory: bool = True) -> dict[str,
                     raise
     # Build only the existing read-only Hive owner; no G5 startup or adapter bind.
     try:
-        read_owner = build_current_hive_runtime(
-            repository_roots=None,
-            materialize_principals=False,
-            read_only=True,
-        )
+        read_owner = _build_maintenance_read_owner()
     except (
         AgentError,
         HiveRuntimeError,
@@ -17200,11 +17217,7 @@ def _worktree_maintenance_preview_scope() -> Iterator[None]:
         yield
         return
     try:
-        owner = build_current_hive_runtime(
-            repository_roots=None,
-            materialize_principals=False,
-            read_only=True,
-        )
+        owner = _build_maintenance_read_owner()
     except (AgentError, HiveRuntimeError, HiveStateError, RepositoryError, HiveConfigError, OSError) as exc:
         raise AgentError("maintenance_owner_unavailable") from exc
     with owner as runtime, _resource_gate_runtime_scope(_read_only_maintenance_gate(runtime)):
@@ -48503,6 +48516,7 @@ def build_current_hive_runtime(
     read_only: bool = False,
     now: Any = None,
     lifecycle_source: Any = None,
+    observe_lifecycle: bool = False,
 ) -> HiveRuntime:
     """Load the checked-in Hive contract into one explicit runtime bundle.
 
@@ -48552,7 +48566,9 @@ def build_current_hive_runtime(
             item["repo_id"]: Path(item["project_container"]) / "repo"
             for item in config.repositories
         }
-    if lifecycle_source is None and not read_only:
+    if observe_lifecycle and (not read_only or lifecycle_source is not None):
+        raise HiveRuntimeError("invalid_hive_runtime_mode")
+    if lifecycle_source is None and (not read_only or observe_lifecycle):
         from the_hive.hive.lifecycle_owner import HostLifecycleSource
 
         lifecycle_source = HostLifecycleSource(
@@ -48560,6 +48576,7 @@ def build_current_hive_runtime(
             classes_path=root / "codex-agent-classes.json",
             state_root=STATE_ROOT / "hive",
             native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
+            observation=observe_lifecycle,
             **(
                 {"runtime_inputs": runtime_inputs} if runtime_inputs is not None else {}
             ),

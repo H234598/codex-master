@@ -899,7 +899,9 @@ def test_maintenance_cli_plan_uses_read_only_owner_without_composing_launch_serv
     calls = []
 
     def open_owner(**options):
-        assert options == {"repository_roots": None, "materialize_principals": False, "read_only": True}
+        assert options == {
+            "repository_roots": None, "read_only": True, "observe_lifecycle": True,
+        }
         calls.append("read-only owner")
         return nullcontext(runtime)
 
@@ -921,6 +923,26 @@ def test_maintenance_cli_plan_uses_read_only_owner_without_composing_launch_serv
         "operation": "plan", "read_only": True, "caller_coverage": server_module._maintenance_caller_coverage(),
     }
     assert calls == ["read-only owner"]
+
+
+def test_maintenance_read_owner_preserves_registry_when_lifecycle_source_is_missing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from the_hive.hive.state import HiveStateError
+
+    registry_owner = object()
+    attempts = []
+
+    def open_owner(*, repository_roots, read_only, observe_lifecycle=False):
+        assert repository_roots is None and read_only
+        attempts.append(observe_lifecycle)
+        if observe_lifecycle:
+            raise HiveStateError("lifecycle_native_source_unavailable")
+        return registry_owner
+
+    monkeypatch.setattr(server_module, "build_current_hive_runtime", open_owner)
+    assert server_module._build_maintenance_read_owner() is registry_owner
+    assert attempts == [True, False]
 
 
 def test_maintenance_cli_approves_the_digest_from_the_same_read_only_owner(

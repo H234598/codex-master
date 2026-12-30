@@ -995,7 +995,7 @@ class HiveStateStore:
         )
 
     @classmethod
-    def canonical_host(cls) -> HiveStateStore:
+    def canonical_host(cls, *, read_only: bool = False) -> HiveStateStore:
         """Bind the existing confirmed operator's host state, never a profile root.
 
         This deliberately has no root/ENV argument. Enrollment is separate from
@@ -1016,7 +1016,7 @@ class HiveStateStore:
             ):
                 raise HiveStateError("host_state_path_untrusted")
         _validate_existing_private_directory(root)
-        return cls(root)
+        return cls(root, read_only=read_only)
 
     @property
     def physical_identity(self) -> tuple[int, int]:

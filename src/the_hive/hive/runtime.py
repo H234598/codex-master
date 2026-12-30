@@ -1362,13 +1362,21 @@ def build_hive_runtime(
         raise HiveRuntimeError("read_only_runtime_materialization_forbidden")
     lifetime = None
     runtime = None
-    if not read_only and lifecycle_source is not None:
-        from the_hive.hive.lifecycle_owner import LifecycleSourceLifetime
+    if lifecycle_source is not None:
+        from the_hive.hive.lifecycle_owner import (
+            HostLifecycleSource,
+            LifecycleSourceLifetime,
+        )
 
-        lifetime = LifecycleSourceLifetime(lifecycle_source).open()
+        observation = (
+            type(lifecycle_source) is HostLifecycleSource and lifecycle_source.observation
+        )
+        if observation and not read_only:
+            raise HiveRuntimeError("lifecycle_read_only")
+        if observation or not read_only:
+            lifetime = LifecycleSourceLifetime(lifecycle_source).open()
     try:
-        # Read-only construction explicitly borrows no Source writer, including
-        # when another productive Runtime holds the shared Vault checkpoint.
+        # A regular read-only runtime never borrows a Source writer.
         with lifecycle_source_scope(lifetime):
             runtime = _build_hive_runtime_unbound(
                 config,

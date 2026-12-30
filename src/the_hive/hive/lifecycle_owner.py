@@ -732,10 +732,11 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
     """
 
     def __init__(self, *, config_path, classes_path, state_root, native_registry_path,
-                 runtime_inputs=None):
+                 runtime_inputs=None, observation=False):
         self.config_path, self.classes_path = config_path, classes_path
         self.runtime_inputs = dict(runtime_inputs) if runtime_inputs is not None else None
         self.state_root, self.native_registry_path = state_root, native_registry_path
+        self.observation = observation
         self.active = False
         self._input_guard = threading.RLock()
         self._continuation_checkpoint = None
@@ -896,8 +897,20 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
 
         if self.active:
             raise HiveStateError("lifecycle_source_already_open")
-        self.host = HiveStateStore.canonical_host()
-        self.local_state = HiveStateStore(self.state_root, create=False)
+        if self.observation and (
+            refresh_checkpoint is not None
+            or continuation_checkpoint is not None
+            or boot_request is not None
+        ):
+            raise HiveStateError("lifecycle_read_transition_forbidden")
+        self.host = (
+            HiveStateStore.canonical_host(read_only=True)
+            if self.observation
+            else HiveStateStore.canonical_host()
+        )
+        self.local_state = HiveStateStore(
+            self.state_root, create=False, read_only=self.observation
+        )
         if self.host.physical_identity == self.local_state.physical_identity:
             raise HiveStateError("lifecycle_source_root_alias")
         self.key = digest(str(self.state_root))
@@ -907,10 +920,11 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             root = self.host._open_private_root()
             stack.callback(os.close, root)
             name = ".lifecycle-source-" + self.key + ".lock"
-            flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+            access = os.O_RDONLY if self.observation else os.O_RDWR
+            flags = access | os.O_NOFOLLOW | os.O_CLOEXEC
             checkpoint = refresh_checkpoint or continuation_checkpoint
             prepared_runtime = refresh_runtime or continuation_runtime
-            if checkpoint is None:
+            if checkpoint is None and not self.observation:
                 flags |= os.O_CREAT
             self.lock = os.open(name, flags, 0o600, dir_fd=root)
             stack.callback(os.close, self.lock)
@@ -1009,17 +1023,23 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                     raise HiveStateError("lifecycle_project_coverage_missing")
             # Native -> Pin is the existing writer's lock order. Neither lock
             # is retained across execution/IPC; pinned inputs detect changes.
-            with native_agent_registry_lock(), hold_retained_pin_bindings() as pins:
-                if pins is None:
-                    raise HiveStateError("lifecycle_pin_source_unavailable")
+            with ExitStack() as capture:
                 self.native_stack = ExitStack()
                 stack.callback(lambda: self.native_stack.close())
-                values = self._capture_native(pins, self.native_stack)
-                self.native_inputs, self.pin_directory, self.pin_stamp, native_head, self.native_certificate = values
-                self.pin_root = self.native_certificate["pin_root"]
-                # Capture and register current observations atomically with
-                # respect to the actual Native -> Pin -> Host writer sequence.
-                with self.host.locked(create=boot_request is None):
+                if not self.observation:
+                    capture.enter_context(native_agent_registry_lock())
+                    pins = capture.enter_context(hold_retained_pin_bindings())
+                    if pins is None:
+                        raise HiveStateError("lifecycle_pin_source_unavailable")
+                    values = self._capture_native(pins, self.native_stack)
+                    (
+                        self.native_inputs, self.pin_directory, self.pin_stamp,
+                        native_head, self.native_certificate,
+                    ) = values
+                    self.pin_root = self.native_certificate["pin_root"]
+                # The read-only path uses the existing Host certificate. Writers
+                # serialize Native and Pin effects through the Host lock.
+                with self.host.locked(create=boot_request is None and not self.observation):
                     if boot_request is not None:
                         from the_hive.hive.lifecycle_boot import continue_locked
 
@@ -1063,6 +1083,17 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                         raise HiveStateError("lifecycle_source_binding_changed")
                     row = previous or {**expected, "fence": 0, "committed": None, "pending": None}
                     certified = row.get("native_certificate")
+                    if self.observation:
+                        if previous is None or certified is None:
+                            raise HiveStateError("lifecycle_native_source_unavailable")
+                        _validate_native_certificate(certified)
+                        self.native_certificate = certified
+                        self.pin_root = certified["pin_root"]
+                        values = self._capture_certified_native(certified, self.native_stack)
+                        (
+                            self.native_inputs, self.pin_directory, self.pin_stamp,
+                            native_head, self.native_certificate,
+                        ) = values
                     if certified is not None and certified != self.native_certificate:
                         raise HiveStateError("lifecycle_native_source_changed")
                     rows[self.key] = row
@@ -1417,7 +1448,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         held = getattr(_PROCESS_LOCK_HELD, "values", {})
         if held and str(self.host._lock_path) not in held:
             raise HiveStateError("lifecycle_source_lock_order_violation")
-        with self.host.locked():
+        with self.host.locked(create=not self.observation):
             data = _ram_host_document(self.host.read_host_authority_locked(_HOST_RAM_PATH), self.host)
             row = data.get("lifecycle_sources", {}).get(self.key)
             if (row is None
@@ -1434,6 +1465,8 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
     def _save(self, data):
         from the_hive.worktree_lifecycle import _HOST_RAM_PATH
 
+        if self.observation:
+            raise HiveStateError("lifecycle_read_only")
         data["revision"] += 1
         self.host.replace_host_authority_locked(_HOST_RAM_PATH, data)
 
@@ -2001,7 +2034,7 @@ class LifecycleCoordinator:
         self.witness = (
             runtime.state
             if runtime.state._root == root and not runtime.state._read_only
-            else HiveStateStore(root, create=False)
+            else HiveStateStore(root, create=False, read_only=runtime.state._read_only)
         )
         self._active = ContextVar(f"lifecycle-owner-{id(self)}", default=None)
         self._prefix = ContextVar(f"lifecycle-inputs-{id(self)}", default=None)
@@ -2142,6 +2175,8 @@ class LifecycleCoordinator:
         rebind=False,
         read_only=False,
     ):
+        if self.runtime.state._read_only and not read_only:
+            raise HiveStateError("lifecycle_read_only")
         if read_only and (
             host is not None or recovery or initial or previous is not None or rebind
         ):
