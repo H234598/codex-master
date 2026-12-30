@@ -253,10 +253,12 @@ class MaintenanceTests(unittest.TestCase):
         (metadata / "actual-source.toml").write_text('source = "changed"\n')
         self.assertNotEqual(before, maintenance.source_state(repo))
 
-    def precommit_fixture(self):
+    def precommit_fixture(self, repo=None):
         self.fixture_index = getattr(self, "fixture_index", 0) + 1
-        repo = self.repository(f"-{self.fixture_index}")
-        (repo / ".git/info/exclude").write_text("/.qlty/out/\n")
+        if repo is None:
+            repo = self.repository(f"-{self.fixture_index}")
+        common = Path(maintenance.repository_identity(repo).split("\0")[0])
+        (common / "info/exclude").write_text("/.qlty/out/\n")
         (repo / "candidate.py").write_text("value=1\n")
         (repo / ".qlty/out").mkdir(parents=True)
         self.commands = []
@@ -623,14 +625,41 @@ class MaintenanceTests(unittest.TestCase):
         self.assertEqual(maintenance.registered_state(repo, self.state)["guards"], [])
 
     def test_precommit_keeps_shared_guard_with_private_project_evidence(self):
-        repo, spy = self.precommit_fixture()
-        evidence = repo.parent / "project-evidence"
-        evidence.mkdir(mode=0o700)
-        alias = repo.parent / "project-evidence-alias"
+        primary = self.repository("-primary").rename(self.root / "repo")
+        worktrees = self.root / ".hive/worktrees"
+        worktrees.mkdir(parents=True)
+        repo = worktrees / "review"
+        subprocess.run(  # nosec B603, B607 - Fixed Git command on a private fixture.
+            ["git", "-C", str(primary), "worktree", "add", "--detach", repo],
+            check=True,
+        )
+        repo, spy = self.precommit_fixture(repo)
+        evidence = self.root / ".hive/artifacts/proof"
+        evidence.mkdir(parents=True, mode=0o700)
+        alias = evidence.with_name("alias")
         alias.symlink_to(evidence, target_is_directory=True)
 
         with self.assertRaisesRegex(ValueError, "qlty_evidence_directory_invalid"):
             self.invoke_precommit(repo, evidence_directory=alias)
+
+        sibling = self.root / "other-project"
+        sibling.mkdir()
+        self.repository("-other").rename(sibling / "repo")
+        foreign = sibling / ".hive/artifacts/proof"
+        foreign.mkdir(parents=True, mode=0o700)
+        outside = self.root / "misc"
+        outside.mkdir(mode=0o700)
+        for invalid in (foreign, outside):
+            with self.assertRaisesRegex(ValueError, "qlty_evidence_directory_invalid"):
+                self.invoke_precommit(repo, evidence_directory=invalid)
+            self.assertEqual(list(invalid.iterdir()), [])
+        self.assertFalse(self.state.exists())
+        self.assertEqual(
+            maintenance.project_evidence_logs(
+                evidence, maintenance.repository_binding(primary)
+            ),
+            evidence / "qlty",
+        )
 
         overlap = repo.parent / "overlapping-evidence"
         overlap.mkdir(mode=0o700)

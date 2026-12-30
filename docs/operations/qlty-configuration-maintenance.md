@@ -89,6 +89,10 @@ Vor jedem Commit veranlasst die Königin den frischen vollständigen
 `precommit`-Lauf über den geprüften gemeinsamen Qualitätsowner.
 Der Aufruf benötigt `--evidence-directory` mit einem bereits angelegten,
 privaten Artefaktverzeichnis des Laufs im registrierten Projektcontainer.
+Der Owner prüft die Ablage unter `.hive/artifacts` und vergleicht das
+gemeinsame Git-Verzeichnis mit der Hauptquelle unter `repo/`. Damit sind
+auch verknüpfte Worktrees desselben Projekts unterstützt. Der Aufrufer
+verwendet die Projektzuordnung der Hive-Registry.
 Der gemeinsame Guard verwendet weiterhin den Zustandspfad des Owners.
 Der Owner führt nach der begrenzten Formatierung `metrics --all`,
 `smells --all --no-snippets` und
