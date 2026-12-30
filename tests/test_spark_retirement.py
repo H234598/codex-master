@@ -112,6 +112,7 @@ def test_native_resume_uses_latest_model_of_the_bound_child(
         },
         {"type": "turn_context", "payload": {"model": "gpt-6-luna"}},
         {"type": "turn_context", "payload": {"model": model}},
+        {"type": "event_msg", "payload": ["turn_context", "turn_context"]},
     ]
     transcript.write_text(
         "".join(json.dumps(record) + "\n" for record in records),
