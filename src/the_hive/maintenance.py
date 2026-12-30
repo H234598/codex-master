@@ -473,28 +473,10 @@ def _tree_manifest(
     skip_git: bool = False,
     skip_names: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
-    try:
-        root_fd = os.open(root, _TREE_FLAGS)
-        root_info = os.fstat(root_fd)
-        root_mount = _mount_id(root_fd)
-    except OSError as exc:
-        raise MaintenanceError("source_unavailable") from exc
+    root_fd, root_info, root_mount = _open_tree(root)
     owner_uid, owner_gid = os.geteuid(), os.getegid()
-    if root_info.st_uid != owner_uid or root_info.st_gid != owner_gid:
-        os.close(root_fd)
-        raise MaintenanceError("foreign_source_owner")
     root_device = root_info.st_dev
-    entries: list[dict[str, Any]] = [
-        {
-            "path": ".",
-            "mode": stat.S_IMODE(root_info.st_mode),
-            "uid": root_info.st_uid,
-            "gid": root_info.st_gid,
-            "mtime_ns": root_info.st_mtime_ns,
-            "kind": "directory",
-            "xattrs": _xattrs(root_fd),
-        }
-    ]
+    entries: list[dict[str, Any]] = []
 
     def walk(directory_fd: int, prefix: str) -> None:
         try:
@@ -578,6 +560,17 @@ def _tree_manifest(
                 raise MaintenanceError("unsupported_source_file_type")
 
     try:
+        entries.append(
+            {
+                "path": ".",
+                "mode": stat.S_IMODE(root_info.st_mode),
+                "uid": root_info.st_uid,
+                "gid": root_info.st_gid,
+                "mtime_ns": root_info.st_mtime_ns,
+                "kind": "directory",
+                "xattrs": _xattrs(root_fd),
+            }
+        )
         walk(root_fd, "")
         after = os.fstat(root_fd)
         if (after.st_dev, after.st_ino) != (root_info.st_dev, root_info.st_ino):
@@ -785,18 +778,23 @@ def _read_archive_manifest(
 def _open_tree(path: Path) -> tuple[int, os.stat_result, int]:
     try:
         fd = os.open(path, _TREE_FLAGS)
-        info = os.fstat(fd)
-        mount = _mount_id(fd)
     except OSError as exc:
         raise MaintenanceError("source_unavailable") from exc
-    if (
-        not stat.S_ISDIR(info.st_mode)
-        or info.st_uid != os.geteuid()
-        or info.st_gid != os.getegid()
-    ):
+    try:
+        info = os.fstat(fd)
+        mount = _mount_id(fd)
+        if (
+            not stat.S_ISDIR(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_gid != os.getegid()
+        ):
+            raise MaintenanceError("foreign_source_owner")
+        return fd, info, mount
+    except BaseException as exc:
         os.close(fd)
-        raise MaintenanceError("foreign_source_owner")
-    return fd, info, mount
+        if isinstance(exc, OSError):
+            raise MaintenanceError("source_unavailable") from exc
+        raise
 
 
 def _validate_private_parent_chain(path: Path) -> None:
