@@ -3884,7 +3884,7 @@ def test_preview_uses_exact_age_and_allocated_size_thresholds(
         maintenance, "_git_layout", lambda path, bound: (common, "worktrees/x")
     )
     monkeypatch.setattr(maintenance, "_tree_manifest", lambda path, **kwargs: [])
-    monkeypatch.setattr(maintenance, "_allocated_bytes", lambda path: allocated)
+    monkeypatch.setattr(maintenance, "_allocated_bytes", lambda path, entries: allocated)
     source_origins = (
         WorktreeSourceOriginSnapshot(frozenset({source}), frozenset())
         if with_snapshot else None
