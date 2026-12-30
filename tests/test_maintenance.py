@@ -3505,6 +3505,34 @@ def test_temp_recover_cli_restores_quarantined_source_by_canonical_owner(
     assert not lifecycle.snapshot().maintenance_claims
 
 
+@pytest.mark.parametrize(
+    ("probe", "reason"),
+    [
+        ("_mount_id", "source_unavailable"),
+        ("_xattrs", "extended_attribute_unavailable"),
+    ],
+)
+def test_manifest_closes_root_when_initial_probe_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, probe: str, reason: str
+) -> None:
+    opened = []
+
+    def reject_metadata(fd: int) -> None:
+        opened.append(fd)
+        if probe == "_mount_id":
+            raise OSError(errno.EIO, "mount metadata unavailable")
+        raise MaintenanceError(reason)
+
+    monkeypatch.setattr(maintenance_module, probe, reject_metadata)
+    with pytest.raises(MaintenanceError, match=reason):
+        _tree_manifest(tmp_path)
+
+    (fd,) = opened
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(fd)
+    assert exc_info.value.errno == errno.EBADF
+
+
 def test_manifest_records_posix_acl_and_sparse_extents(tmp_path: Path) -> None:
     source = tmp_path / "source"
     source.mkdir()
