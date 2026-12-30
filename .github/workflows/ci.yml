@@ -2,13 +2,19 @@ name: CI
 
 on:
   push:
+    branches:
+      - main
+      - 'ci/**'
+    tags:
+      - '**'
   pull_request:
+  workflow_dispatch:
 
-# A replacement CI run can supersede an earlier run for the same PR or Hive
-# development branch. Other refs keep an independent run for every revision.
+# A replacement CI run supersedes an earlier run for the same PR or CI branch.
+# Main pushes, tag pushes and manual runs on other refs are independent.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/hive/')) && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/hive/') }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ (github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/')) && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || startsWith(github.ref, 'refs/heads/ci/') }}
 
 permissions:
   contents: read
