@@ -1419,15 +1419,32 @@ def test_storage_accesses_share_the_registry_metadata_pin(worker_project_owner, 
         return open_metadata(metadata)
 
     monkeypatch.setattr(_PinnedMetadata, "open", observe_open)
-    with (
-        registry.storage_access(binding.repo_id, common_git_identity=common_key) as first,
-        registry.storage_access(binding.repo_id, common_git_identity=common_key) as second,
-    ):
+    shared_pin = registry._metadata_pin
+    assert shared_pin is not None
+    with registry.storage_access(binding.repo_id, common_git_identity=common_key) as first:
+        with registry.storage_access(binding.repo_id, common_git_identity=common_key) as second:
+            registry.close()
+            first.revalidate()
+            second.revalidate()
+            assert registry._metadata_pin is shared_pin
+            with pytest.raises(RepositoryError, match="repository_registry_closing"):
+                with registry.storage_access(binding.repo_id, common_git_identity=common_key):
+                    pytest.fail("a closing registry accepted a new borrower")
+            vault = worker_project_owner.root / "test-vault"
+            displaced = vault.with_name("moved-test-vault")
+            vault.rename(displaced)
+            try:
+                with pytest.raises(RepositoryError):
+                    second.revalidate()
+            finally:
+                displaced.rename(vault)
+            second.revalidate()
         first.revalidate()
-        second.revalidate()
         assert opened
         assert all(pin.source_fd is None for pin in opened)
-        assert registry._metadata_pin.source_fd is not None
+        assert shared_pin.source_fd is not None
+    assert registry._metadata_pin is None
+    assert shared_pin.source_fd is None
 
 
 def test_repeated_repository_locations_reuse_owned_descriptors(worker_project_owner):
