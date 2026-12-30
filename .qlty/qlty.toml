@@ -205,6 +205,10 @@ name = "vale"
 
 # Full repository formatting remains enabled. Only these authority files have
 # the user-imposed production-line budget; Ruff lint still checks both files.
+# Qlty runs multiple Black batches concurrently.
+[plugins.definitions.black.drivers.format]
+script = "black -q --workers 2 ${target}"
+
 [plugins.definitions.ruff.drivers.format]
 script = "ruff format --force-exclude --exclude src/the_hive/hive/authority.py --exclude src/codex_master/hive/authority.py ${target}"
 
@@ -221,7 +225,7 @@ extra_packages = ["types-PyYAML@6.0.12.20260906"]
 # Keep application imports typed when checking each entrypoint on its own.
 [plugins.definitions.mypy.drivers.format]
 batch = false
-script = "MYPYPATH=src mypy --ignore-missing-imports --output json --follow-imports=silent --no-incremental --show-error-codes --show-column-numbers ${target}"
+script = "MYPYPATH=src mypy --ignore-missing-imports --output json --follow-imports=silent --no-incremental --cache-dir=/dev/null --show-error-codes --show-column-numbers ${target}"
 runs_from = { type = "root" }
 
 [plugins.definitions.bandit]

@@ -297,3 +297,5 @@ def test_mypy_module_package_findings_are_retained_by_qlty(tmp_path):
     expected = [(path, 1, "assignment") for path in paths]
     assert sorted(targets) == sorted(paths)
     assert sorted(produced) == sorted(retained) == sorted(expected)
+    if (tmp_path / ".mypy_cache").exists():
+        pytest.fail("Qlty's non-incremental MyPy check created .mypy_cache")
