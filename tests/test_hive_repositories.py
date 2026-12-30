@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -41,6 +42,25 @@ def test_acl_identity_reuses_digest_and_reads_live_attributes(monkeypatch):
     with pytest.raises(RepositoryError, match="metadata_acl_unavailable"):
         repositories._acl_identity(42)
     assert observed == [(42, access), (42, default)] * 3 + [(42, access)]
+
+
+def test_storage_generation_reuses_only_identical_bound_inputs(tmp_path):
+    registry = RepositoryRegistry(())
+    pin = SimpleNamespace(path=tmp_path, identity=("device", 1), mount=(4,))
+    registry._root_pins["project"] = (pin,)
+    generation = registry._storage_generation("owner-record")
+    roots = (("project", ((tmp_path, pin.identity, pin.mount),)),)
+    assert generation == repositories._metadata_digest((None, None, "owner-record", roots))
+    assert registry._storage_generation("owner-record") == generation
+    assert registry._storage_generation("new-owner-record") != generation
+    pin.identity = ("device", 2)
+    assert registry._storage_generation("owner-record") != generation
+
+    witness = ((tmp_path, {"inode": 3}, {"mount_id": 4}),)
+    registry._unavailable_witnessed_roots["project"] = witness
+    assert registry._storage_generation("owner-record") == repositories._metadata_digest(
+        (None, None, "owner-record", (("project", witness),))
+    )
 
 
 def test_unique_mount_id_reuses_only_libc_binding(monkeypatch):
