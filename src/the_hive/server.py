@@ -16722,13 +16722,14 @@ def _maintenance_status_project(
         ) as access:
             repo = access.location("repo")
             try:
-                info = os.fstatvfs(repo.dir_fd)
+                repo_fd = repo.dir_fd
+                info = os.fstatvfs(repo_fd)
                 available, headroom = STORAGE_POLICY.disk_headroom_bytes(info)
                 fixed_valid = info.f_files > 0 and 0 <= info.f_favail <= info.f_files
                 row["filesystem"] = observation(
                     {
                         "scope": "shared_held_filesystem",
-                        "mount_id": _mount_id(repo.dir_fd),
+                        "mount_id": _mount_id(repo_fd),
                         "available_bytes": available,
                         "total_bytes": info.f_blocks * info.f_frsize,
                         "reserve_bytes": available - headroom,
@@ -16746,8 +16747,9 @@ def _maintenance_status_project(
                 row["filesystem"] = observation(
                     None, "held_filesystem_observation_unavailable"
                 )
+                if not include_inventory:
+                    access.revalidate()
             if not include_inventory:
-                access.revalidate()
                 runtime.config.revalidate_digest()
                 return row, paths
             occupancy = {}
