@@ -17071,7 +17071,7 @@ def _read_only_maintenance_gate(runtime: HiveRuntime) -> ResourceGateRuntime:
 
 
 def _build_maintenance_read_owner() -> HiveRuntime:
-    """Keep the Registry view available if the existing Lifecycle proof is unavailable."""
+    """Keep the Registry view available when Lifecycle proof is missing."""
     from the_hive.hive.runtime import HiveRuntimeError
     from the_hive.hive.state import HiveStateError
 

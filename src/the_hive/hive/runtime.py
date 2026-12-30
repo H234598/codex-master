@@ -1343,7 +1343,10 @@ class HiveRuntime:
 
 
 def _open_runtime_lifecycle_source(source, *, read_only: bool):
-    from the_hive.hive.lifecycle_owner import HostLifecycleSource, LifecycleSourceLifetime
+    from the_hive.hive.lifecycle_owner import (
+        HostLifecycleSource,
+        LifecycleSourceLifetime,
+    )
 
     observation = type(source) is HostLifecycleSource and source.observation
     if observation and not read_only:

@@ -899,9 +899,11 @@ def test_maintenance_cli_plan_uses_read_only_owner_without_composing_launch_serv
     calls = []
 
     def open_owner(**options):
-        assert options == {
+        expected = {
             "repository_roots": None, "read_only": True, "observe_lifecycle": True,
         }
+        if options != expected:
+            pytest.fail(f"Unexpected maintenance read owner options: {options}")
         calls.append("read-only owner")
         return nullcontext(runtime)
 
@@ -934,15 +936,18 @@ def test_maintenance_read_owner_preserves_registry_when_lifecycle_source_is_miss
     attempts = []
 
     def open_owner(*, repository_roots, read_only, observe_lifecycle=False):
-        assert repository_roots is None and read_only
+        if repository_roots is not None or not read_only:
+            pytest.fail("Maintenance fallback requested an unbound or writable owner")
         attempts.append(observe_lifecycle)
         if observe_lifecycle:
             raise HiveStateError("lifecycle_native_source_unavailable")
         return registry_owner
 
     monkeypatch.setattr(server_module, "build_current_hive_runtime", open_owner)
-    assert server_module._build_maintenance_read_owner() is registry_owner
-    assert attempts == [True, False]
+    if server_module._build_maintenance_read_owner() is not registry_owner:
+        pytest.fail("Maintenance did not return the Registry fallback")
+    if attempts != [True, False]:
+        pytest.fail(f"Unexpected Lifecycle observation attempts: {attempts}")
 
 
 def test_maintenance_cli_approves_the_digest_from_the_same_read_only_owner(

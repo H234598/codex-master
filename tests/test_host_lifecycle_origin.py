@@ -4,6 +4,8 @@ These tests deliberately avoid opening the production Host state or creating
 test doubles that could be mistaken for an authoritative origin producer.
 """
 
+import pwd
+
 import pytest
 
 from the_hive.hive.lifecycle_owner import (
@@ -13,6 +15,17 @@ from the_hive.hive.lifecycle_owner import (
 from the_hive.hive.state import HiveStateError, HiveStateStore
 
 
+def test_missing_host_operator_has_a_typed_error(monkeypatch):
+    def missing_account(account):
+        if account != "teladi":
+            pytest.fail(f"Unexpected operator lookup: {account}")
+        raise KeyError(account)
+
+    monkeypatch.setattr(pwd, "getpwnam", missing_account)
+    with pytest.raises(HiveStateError, match="host_operator_unavailable"):
+        HiveStateStore.canonical_host(read_only=True)
+
+
 def test_observation_cannot_create_a_lifecycle_source_lock(tmp_path, monkeypatch):
     host_root = tmp_path / "host"
     local_root = tmp_path / "local"
@@ -20,7 +33,8 @@ def test_observation_cannot_create_a_lifecycle_source_lock(tmp_path, monkeypatch
     local_root.mkdir(mode=0o700)
 
     def open_host(cls, *, read_only):
-        assert read_only
+        if not read_only:
+            pytest.fail("A Lifecycle observation requested the writable Host owner")
         return cls(host_root, read_only=True, create=False)
 
     monkeypatch.setattr(HiveStateStore, "canonical_host", classmethod(open_host))
@@ -34,8 +48,8 @@ def test_observation_cannot_create_a_lifecycle_source_lock(tmp_path, monkeypatch
     with pytest.raises(FileNotFoundError):
         with source.hold():
             pytest.fail("A missing source lock cannot qualify an observation")
-    assert tuple(host_root.iterdir()) == ()
-    assert tuple(local_root.iterdir()) == ()
+    if tuple(host_root.iterdir()) or tuple(local_root.iterdir()):
+        pytest.fail("The unsuccessful observation wrote to Host or local state")
     with pytest.raises(HiveStateError, match="lifecycle_read_only"):
         source._save({"revision": 0})
 

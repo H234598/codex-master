@@ -1001,7 +1001,10 @@ class HiveStateStore:
         This deliberately has no root/ENV argument. Enrollment is separate from
         opening: an absent root is not created by a resource reservation.
         """
-        operator = pwd.getpwnam("teladi")
+        try:
+            operator = pwd.getpwnam("teladi")
+        except KeyError as exc:
+            raise HiveStateError("host_operator_unavailable") from exc
         if operator.pw_uid != os.geteuid() or operator.pw_dir != "/home/teladi":
             raise HiveStateError("host_operator_unavailable")
         root = Path(operator.pw_dir) / ".local/state/codex-master-mcp"

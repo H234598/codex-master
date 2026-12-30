@@ -1039,7 +1039,9 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                     self.pin_root = self.native_certificate["pin_root"]
                 # The read-only path uses the existing Host certificate. Writers
                 # serialize Native and Pin effects through the Host lock.
-                with self.host.locked(create=boot_request is None and not self.observation):
+                with self.host.locked(
+                    create=boot_request is None and not self.observation
+                ):
                     if boot_request is not None:
                         from the_hive.hive.lifecycle_boot import continue_locked
 
@@ -1089,7 +1091,9 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                         _validate_native_certificate(certified)
                         self.native_certificate = certified
                         self.pin_root = certified["pin_root"]
-                        values = self._capture_certified_native(certified, self.native_stack)
+                        values = self._capture_certified_native(
+                            certified, self.native_stack
+                        )
                         (
                             self.native_inputs, self.pin_directory, self.pin_stamp,
                             native_head, self.native_certificate,
