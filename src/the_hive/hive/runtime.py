@@ -1342,6 +1342,17 @@ class HiveRuntime:
                 raise
 
 
+def _open_runtime_lifecycle_source(source, *, read_only: bool):
+    from the_hive.hive.lifecycle_owner import HostLifecycleSource, LifecycleSourceLifetime
+
+    observation = type(source) is HostLifecycleSource and source.observation
+    if observation and not read_only:
+        raise HiveRuntimeError("lifecycle_read_only")
+    if read_only and not observation:
+        return None
+    return LifecycleSourceLifetime(source).open()
+
+
 def build_hive_runtime(
     config: HiveConfig,
     classes: Mapping[str, AgentClassProfile],
@@ -1363,18 +1374,7 @@ def build_hive_runtime(
     lifetime = None
     runtime = None
     if lifecycle_source is not None:
-        from the_hive.hive.lifecycle_owner import (
-            HostLifecycleSource,
-            LifecycleSourceLifetime,
-        )
-
-        observation = (
-            type(lifecycle_source) is HostLifecycleSource and lifecycle_source.observation
-        )
-        if observation and not read_only:
-            raise HiveRuntimeError("lifecycle_read_only")
-        if observation or not read_only:
-            lifetime = LifecycleSourceLifetime(lifecycle_source).open()
+        lifetime = _open_runtime_lifecycle_source(lifecycle_source, read_only=read_only)
     try:
         # A regular read-only runtime never borrows a Source writer.
         with lifecycle_source_scope(lifetime):
