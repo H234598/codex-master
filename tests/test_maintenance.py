@@ -2218,6 +2218,55 @@ def test_maintenance_status_reports_signed_disk_headroom(
     assert filesystem["fixed_inode_available"] == 768
 
 
+def test_maintenance_summary_reports_positive_lifecycle_evidence(
+    registered_archive_owner: OwnerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = registered_archive_owner
+    binding = owner.binding
+    other_project = replace(
+        binding, repository_id="repo:0:0", canonical_source_path=Path("/other/worktree")
+    )
+    snapshot = SimpleNamespace(
+        revision=7,
+        active_uses=(SimpleNamespace(binding=binding),),
+        maintenance_claims=(),
+        active_producer_bindings=(binding, binding, other_project),
+    )
+    calls = []
+
+    def observe(*, include_active_producers: bool):
+        calls.append(include_active_producers)
+        return snapshot
+
+    lifecycle = SimpleNamespace(
+        hold_owner_inputs=nullcontext,
+        _owner_entry=lambda *, read_only: nullcontext(),
+        snapshot=observe,
+        maintenance_global_reference_reasons=lambda: ("native_reference_active",),
+    )
+    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda **_: lifecycle)
+    row = {"repository_id": "repo-one"}
+    gate = SimpleNamespace(now_utc=lambda: datetime(2026, 12, 30, tzinfo=timezone.utc))
+    server_module._maintenance_status_lifecycle(
+        owner.runtime, [row], {"repo-one": []}, gate, include_inventory=False,
+    )
+
+    assert calls == [True]
+    assert row["protected_candidates"]["reason"] == "candidate_inventory_not_requested"
+    assert row["protected_candidates"]["value"] == {
+        "revision": 7,
+        "candidates": [
+            {
+                "source": str(binding.canonical_source_path),
+                "reasons": ["producer_reference_active", "worktree_in_use"],
+                "last_use_ended_at": None,
+                "cleanup_eligibility": "not_evaluated",
+            }
+        ],
+    }
+    assert row["global_protection"]["value"]["reasons"] == ["native_reference_active"]
+
+
 @pytest.fixture
 def registered_archive_producer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered_archive_owner: OwnerFixture

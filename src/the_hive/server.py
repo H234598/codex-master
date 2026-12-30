@@ -16844,7 +16844,11 @@ def _maintenance_status_lifecycle(
         lifecycle = _worktree_lifecycle_store(read_only=True)
         # Existing transaction guards provide a coherent read, never a new claim.
         with lifecycle.hold_owner_inputs(), lifecycle._owner_entry(read_only=True):
-            snapshot = lifecycle.snapshot()
+            snapshot = (
+                lifecycle.snapshot()
+                if include_inventory
+                else lifecycle.snapshot(include_active_producers=True)
+            )
             global_reasons = lifecycle.maintenance_global_reference_reasons()
             producers = ()
             ram = ()
@@ -16886,7 +16890,37 @@ def _maintenance_status_lifecycle(
                     }
                 )
                 if not include_inventory:
-                    staged.append({"claims": observed_claims})
+                    protected: dict[Path, set[str]] = {}
+                    for reason, bindings in (
+                        ("worktree_in_use", (use.binding for use in snapshot.active_uses)),
+                        ("maintenance_claim_active", (claim.candidate for claim in claims)),
+                        ("producer_reference_active", snapshot.active_producer_bindings),
+                    ):
+                        for binding in bindings:
+                            if belongs(binding):
+                                protected.setdefault(
+                                    binding.canonical_source_path, set()
+                                ).add(reason)
+                    staged.append(
+                        {
+                            "claims": observed_claims,
+                            "protected_candidates": observation(
+                                {
+                                    "revision": snapshot.revision,
+                                    "candidates": [
+                                        {
+                                            "source": str(path),
+                                            "reasons": sorted(reasons),
+                                            "last_use_ended_at": None,
+                                            "cleanup_eligibility": "not_evaluated",
+                                        }
+                                        for path, reasons in sorted(protected.items())
+                                    ],
+                                },
+                                "candidate_inventory_not_requested",
+                            ),
+                        }
+                    )
                     continue
                 bindings = {
                     item.binding.canonical_source_path: item.binding
